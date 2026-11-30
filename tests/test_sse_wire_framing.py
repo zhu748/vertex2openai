@@ -134,6 +134,64 @@ class WireFramingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(IncompleteResponseError, "超过字节上限"):
             _ = [event async for event in sse_frames(chunks(parts), max_frame_bytes=len(large) - 1)]
 
+    async def test_large_frame_compacts_only_a_bounded_suffix_before_yield(self):
+        large = b'data: {"text":"' + b"x" * (64 * 1024) + b'"}\r\n\r\n'
+        usage = b'data: {"usageMetadata":{"totalTokenCount":12}}\r\n\r\n'
+        longer = b'data: {"text":"' + b"y" * (24 * 1024) + b'"}\r\n\r\n'
+        frame_bytes = streaming._frame_bytes
+        for tail, cut in ((usage, 17), (usage, len(usage)), (longer, 16 * 1024), (longer, 16 * 1024 + 1)):
+            for abandon in (False, True):
+                with self.subTest(cut=cut, abandon=abandon):
+                    prefix = tail[:cut]
+                    expected_size = cut if cut <= 16 * 1024 else len(large) + cut
+                    staged = []
+                    pulling, closing, release = (asyncio.Event() for _ in range(3))
+
+                    async def source():
+                        try:
+                            yield large[:4096]
+                            yield large[4096:] + prefix
+                            pulling.set()
+                            yield tail[cut:]
+                        finally:
+                            closing.set()
+                            await release.wait()
+
+                    def observe(buffer, start, end):
+                        staged.append(buffer)
+                        return frame_bytes(buffer, start, end)
+
+                    events = sse_frames(source(), max_frame_bytes=len(large))
+                    closer = None
+                    try:
+                        with mock.patch.object(streaming, "_frame_bytes", side_effect=observe):
+                            self.assertEqual(await anext(events), large)
+                        self.assertFalse(pulling.is_set())
+                        self.assertEqual(len(staged[0]), expected_size)
+                        self.assertTrue(staged[0].endswith(prefix))
+                        if not abandon:
+                            self.assertEqual(await anext(events), tail)
+                        closer = asyncio.create_task(events.aclose())
+                        await asyncio.wait_for(closing.wait(), 2)
+                        self.assertFalse(closer.done())
+                        self.assertEqual(pulling.is_set(), not abandon and cut < len(tail))
+                        if abandon:
+                            self.assertEqual(len(staged[0]), expected_size)
+                    finally:
+                        release.set()
+                        if closer is not None:
+                            await asyncio.wait_for(closer, 2)
+                        else:
+                            await events.aclose()
+
+        # A valid next frame still has to fit the same local wire budget.
+        next_frame = large.replace(b'"}', b'x"}', 1)
+        events = sse_frames(chunks((large[:4096], large[4096:] + next_frame[:17], next_frame[17:])),
+                            max_frame_bytes=len(large))
+        self.assertEqual(await anext(events), large)
+        with self.assertRaisesRegex(IncompleteResponseError, "超过字节上限"):
+            await anext(events)
+
     async def test_single_crlf_is_not_a_blank_line(self):
         with self.assertRaises(IncompleteResponseError):
             _ = [f async for f in sse_frames(chunks([b"data: unfinished\r", b"\n"]))]
