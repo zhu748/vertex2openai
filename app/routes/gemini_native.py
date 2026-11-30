@@ -43,10 +43,11 @@ Key 霸占）；Cookie 桥接不支持的操作在有 Key 时回退 Key 透传�
 
 import time
 import json
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import parse_qs, quote
 
 from fastapi import APIRouter, Depends, Header, Request
+from fastapi.responses import Response
 from starlette.requests import ClientDisconnect
 
 from admission import GenerationCapacityError, ManagedStreamingResponse
@@ -149,7 +150,8 @@ async def get_gemini_auth(
 
 
 
-async def _run_direct(request: Request, action: str, operation):
+async def _run_direct(request: Request, action: str, operation, *,
+                      deadline_response: Callable[[str], Response] | None = None):
     """Direct JSON/array setup follows the client up to its response handoff."""
     deadline = note_retry_deadline(request, time.monotonic() + request_timeout_seconds())
 
@@ -164,7 +166,8 @@ async def _run_direct(request: Request, action: str, operation):
             return await execute()
         return await connection.while_connected(execute, discard=close_stream_response)
     except StreamDeadlineExceeded as exc:
-        return _native_error(504, str(exc))
+        message = str(exc)
+        return _native_error(504, message) if deadline_response is None else deadline_response(message)
     except ClientDisconnect:
         return _native_error(499, "客户端已断开连接，请求已取消。", "CANCELLED")
 
@@ -185,6 +188,57 @@ def _python_sdk_error_first(request: Request) -> bool:
                for name in ("x-goog-api-client", "user-agent"))
 
 
+async def _run_express_sse(request: Request, action: str, operation: Callable) -> Response:
+    local_deadline = None
+    deadline_message = ""
+
+    def deadline_response(message: str) -> Response:
+        nonlocal local_deadline, deadline_message
+        local_deadline = _native_error(504, message)
+        deadline_message = message
+        return local_deadline
+
+    def setup_deadline_message(result: Response) -> str | None:
+        # Never infer a local deadline from an upstream HTTP 504 or its body.
+        return deadline_message if local_deadline is not None and result is local_deadline else None
+
+    async def execute():
+        return await _run_direct(request, action, operation, deadline_response=deadline_response)
+
+    def error_body(result):
+        if isinstance(result, Exception):
+            code, message = extract_upstream_error(result)
+            return _native_error(code, message).body
+        if 400 <= result.status_code <= 599:
+            return native_setup_error_body(result)
+        try:
+            if json.loads(result.body).get("error"):
+                return result.body
+        except (ValueError, TypeError, AttributeError):
+            pass
+        code = result.status_code if result.status_code >= 400 else 502
+        return _native_error(code, f"上游返回非 SSE 响应（HTTP {result.status_code}）。").body
+
+    return await prepare_sse(execute, request, error_body, stats.add_error,
+                             error_first=_python_sdk_error_first(request), setup_deadline_message=setup_deadline_message,
+                             setup_connection=ClientConnection.for_request(request))
+
+
+def _prepare_native_search_alias(model_id: str, action: str, parsed: dict,
+                                 raw_body: bytes) -> tuple[str, bytes]:
+    from model_catalog import search_variant_available
+
+    base_probe = model_id[: -len("-search")]
+    if not search_variant_available(base_probe):
+        raise SchemaValidationError(f"模型 {base_probe} 不支持 -search 变体（仅 Gemini 文本模型支持）。")
+    model_id, rebuilt = _strip_search_variant(model_id, action, parsed, raw=raw_body)
+    if rebuilt is None:
+        return model_id, raw_body
+    print(f"🔎 [Gemini 透传] {model_id} | -search 变体：已注入 google_search 工具"
+          "（body 最小重组；普通模型仍字节级透传）。")
+    return model_id, rebuilt
+
+
 def _prepare_native_thinking(request: Request, requested_model: str, model_id: str,
                              action: str, explicit: bool, raw_body: bytes, parsed: dict) -> bytes:
     if explicit or action not in ("generateContent", "streamGenerateContent"):
@@ -192,7 +246,7 @@ def _prepare_native_thinking(request: Request, requested_model: str, model_id: s
     result = forced_native_generation(model_id, app_state.get_effective_settings(requested_model), parsed)
     if result is not None:
         key, cfg = result
-        raw_body = rewrite_native_generation(raw_body, key, cfg, has_members=bool(parsed))
+        raw_body = rewrite_native_generation(raw_body, key, cfg, has_members=bool(parsed), parsed_root=parsed)
         parsed[key] = cfg
     if hasattr(request, "scope"):
         state = request.scope.setdefault("state", {})
@@ -258,16 +312,10 @@ def _passthrough_endpoint():
         # live in e.g. projects/image-studio). Resolve aliases only on its ID.
         scope, sep, model_id = model.rpartition("/")
         if model_id.lower().endswith("-search"):
-            from model_catalog import search_variant_available
-            base_probe = model_id[: -len("-search")]
-            if not search_variant_available(base_probe):
-                return _native_error(
-                    400, f"模型 {base_probe} 不支持 -search 变体（仅 Gemini 文本模型支持）。")
-            model_id, rebuilt = _strip_search_variant(model_id, action, parsed)
-            if rebuilt is not None:
-                raw_body = rebuilt
-                print(f"🔎 [Gemini 透传] {model_id} | -search 变体：已注入 google_search 工具"
-                      "（body 最小重组；普通模型仍字节级透传）。")
+            try:
+                model_id, raw_body = _prepare_native_search_alias(model_id, action, parsed, raw_body)
+            except SchemaValidationError as exc:
+                return _native_error(400, str(exc))
 
         # 生图分辨率后缀变体（-1k/-2k/-4k/-512，目录已列出）：剥后缀 +
         # 注入 imageConfig.imageSize。与 -search 互斥（生图无 -search 变体），
@@ -275,15 +323,16 @@ def _passthrough_endpoint():
         from model_capabilities import image_resolution_suffix
         if image_resolution_suffix(model_id)[1]:
             try:
-                model_id, rebuilt = _strip_image_size_variant(model_id, action, parsed)
+                model_id, rebuilt = _strip_image_size_variant(model_id, action, parsed, raw=raw_body)
             except SchemaValidationError as exc:
                 return _native_error(400, str(exc))
             if rebuilt is not None:
                 raw_body = rebuilt
+                del rebuilt
                 print(f"🔎 [Gemini 透传] {model_id} | 分辨率后缀变体：已注入"
                       " imageConfig.imageSize（body 最小重组；普通模型仍字节级透传）。")
 
-        model = scope + sep + model_id  # retain the full resource for dispatch and replay identity
+        model = scope + sep + model_id  # retain the full resource when dispatching upstream
 
         # Preserve the normalized provider query in the original replay
         # fingerprint. Credentials and replay cursors are not provider options.
@@ -303,7 +352,9 @@ def _passthrough_endpoint():
         if buffer_allowed:
             # A cursor or eligible retry of a retained generation needs no live
             # provider. A miss does not reserve anything or redirect fresh work.
-            fingerprint = native_replay_fingerprint(model, action, query, raw_body)
+            # Alias/console rewrites are provider details, not retry identity.
+            # Request.body() returns the original cached bytes without a read or copy.
+            fingerprint = native_replay_fingerprint(requested_model, action, query, await request.body())
             replay = await _resumable_native(request, _auth, model, action, query, raw_body,
                                              fingerprint=fingerprint, allow_admit=False)
             if replay is not None:
@@ -343,6 +394,9 @@ def _passthrough_endpoint():
                                     stream=is_stream, mode="stream" if is_stream else "json")
                     print(f"🔁 [Gemini 透传] {requested_model}:{action} | {'流式' if is_stream else '非流式'}"
                           f" | Cookie 通道协议级桥接（{mode} 模式）")
+                    # The bridge only needs the validated tree. A rewrite may
+                    # have produced another whole body, unused during I/O.
+                    del raw_body
                     response = await _run_direct(request, action, lambda: handle_native_request(
                         request, model, action, parsed, requested_model=requested_model))
                     return _direct_sender(request, response)
@@ -365,8 +419,8 @@ def _passthrough_endpoint():
 
         if is_stream and not explicit and hasattr(request, "scope"):
             request.scope.setdefault("state", {})["native_single_candidate"] = native_expects_one_candidate(parsed)
-        # The Express hop, retries and replay fingerprint need only the final wire
-        # bytes. Cookie dispatch and any variant rewrites above consumed the tree.
+        # Express dispatch and its retries use the final wire bytes.
+        # The original-input replay fingerprint is already computed.
         parsed = None
         track_configure(model=requested_model, protocol="gemini", channel="express", stream=is_stream,
                         mode="stream" if is_stream else "json")
@@ -379,27 +433,11 @@ def _passthrough_endpoint():
             if buffer_allowed:
                 return await _resumable_native(request, _auth, model, action, query, raw_body,
                                                fingerprint=fingerprint)
-            async def execute():
-                return await _run_direct(request, action, lambda: _passthrough_request(
-                    request, model, action, query, raw_body))
+            def operation():
+                return _passthrough_request(request, model, action, query, raw_body)
 
-            def error_body(result):
-                if isinstance(result, Exception):
-                    code, message = extract_upstream_error(result)
-                    return _native_error(code, message).body
-                if 400 <= result.status_code <= 599:
-                    return native_setup_error_body(result)
-                try:
-                    if json.loads(result.body).get("error"):
-                        return result.body
-                except (ValueError, TypeError, AttributeError):
-                    pass
-                code = result.status_code if result.status_code >= 400 else 502
-                return _native_error(code, f"上游返回非 SSE 响应（HTTP {result.status_code}）。").body
-
-            response = (await prepare_sse(execute, request, error_body, stats.add_error,
-                                          error_first=_python_sdk_error_first(request))
-                        if sse else await execute())
+            response = (await _run_express_sse(request, action, operation)
+                        if sse else await _run_direct(request, action, operation))
             return _direct_sender(request, response)
         except ResumeRequestError as exc:
             return _native_error(exc.code, str(exc))

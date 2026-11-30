@@ -6,9 +6,6 @@ FastAPI 依赖；透传编排在 upstreams/native_passthrough.py，路由装配�
 routes/gemini_native.py（兼容 re-export 层）。
 """
 
-import json
-from typing import Optional
-
 import config as app_config
 from catalog_availability import NativeMethods
 from express_endpoint import resolve_express_model_path
@@ -16,6 +13,7 @@ from runtime_state import app_state
 from schema_validation import SchemaValidationError
 from model_catalog import native_catalog_ids as _native_catalog_ids  # noqa: F401
 from model_catalog import search_variant_available
+from native_thinking import rewrite_native_alias
 
 EXPRESS_BASE = app_config.VERTEX_BASE_URL or "https://aiplatform.googleapis.com"
 
@@ -63,7 +61,9 @@ def _split_model_action(model_action: str) -> tuple[str, str]:
     return name.strip(), ""
 
 
-def _strip_search_variant(model: str, action: str, parsed: dict) -> tuple[str, Optional[bytes]]:
+def _strip_search_variant(
+    model: str, action: str, parsed: dict, *, raw: bytes | None = None,
+) -> tuple[str, bytes | None]:
     """-search 变体的最小改写：返回 (基础模型名, 重组后的请求体或 None)。
 
     与 OpenAI / Claude 端点对齐：三套协议的模型目录都列出 -search 变体，
@@ -95,8 +95,7 @@ def _strip_search_variant(model: str, action: str, parsed: dict) -> tuple[str, O
         parsed["tools"] = [*tools, {"google_search": {}}]
     else:
         return base, None  # tools 非法：原样透传，让上游报真实错误
-    body = json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return base, body
+    return base, rewrite_native_alias(raw, parsed, ("tools",), append_to_array=True)
 
 
 def _variant_field(obj: dict, camel: str, snake: str, *, prefer_snake: bool = False) -> str:
@@ -107,7 +106,9 @@ def _variant_field(obj: dict, camel: str, snake: str, *, prefer_snake: bool = Fa
     return camel
 
 
-def _strip_image_size_variant(model: str, action: str, parsed: dict) -> tuple[str, Optional[bytes]]:
+def _strip_image_size_variant(
+    model: str, action: str, parsed: dict, *, raw: bytes | None = None,
+) -> tuple[str, bytes | None]:
     """生图分辨率后缀变体的最小改写：返回 (基础模型名, 重组后的请求体或 None)。
 
     与 -search 变体同一模式（目录列出 -1k/-2k/-4k/-512 别名，本服务扩展名、
@@ -145,8 +146,7 @@ def _strip_image_size_variant(model: str, action: str, parsed: dict) -> tuple[st
         # not silently replace it or reserialize a perfectly valid raw body.
         return base, None
     img_cfg[size_key] = tier
-    body = json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return base, body
+    return base, rewrite_native_alias(raw, parsed, (gen_key, image_key, size_key))
 
 
 def _resolve_upstream_model_path(model: str, key_project_id: str,

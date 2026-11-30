@@ -127,7 +127,10 @@ class FirstReplyGuard:
     def _timeout_error(self) -> FirstReplyTimeout:
         message = f"等待模型首回复超过 {self.seconds:g} 秒（思考、正文、工具调用或图片均算回复）"
         if self.trace:
-            self.trace.event("first_reply_timeout", message + "，本次上游读取已中断，稍后自动重试。")
+            with self.trace._lock:
+                self.trace.data["first_reply_deadline"] = None
+            # Only the attempt's owner knows whether there will be a retry.
+            self.trace.event("first_reply_timeout", message + "。")
         return FirstReplyTimeout(message + "。", seconds=self.seconds)
 
     async def wait(self, operation: Awaitable) -> Any:

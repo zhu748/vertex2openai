@@ -1,6 +1,6 @@
 """统一 SDK 与原生 usageMetadata 的 OpenAI 用量映射。"""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 import json
 import re
 from typing import Any
@@ -41,7 +41,7 @@ def estimate_token_count(text: str | Iterable[str]) -> int:
     return cjk + (size - cjk + 3) // 4
 
 
-def estimate_usage(prompt_text: str, completion_text: str | Iterable[str]) -> dict[str, Any]:
+def estimate_usage(prompt_text: str | Iterable[str], completion_text: str | Iterable[str]) -> dict[str, Any]:
     """上游未回传 usageMetadata 时的粗估（usage_estimation 开关控制启用）。
 
     返回值携带 "estimated": true，客户端可区分真实计量与估算。
@@ -56,36 +56,40 @@ def estimate_usage(prompt_text: str, completion_text: str | Iterable[str]) -> di
     }
 
 
-def messages_prompt_text(messages: Any) -> str:
-    """把 OpenAI messages 里全部文本内容拼成一段（估算 prompt 用量用）。"""
-    parts: list[str] = []
-
-    def _walk(content: Any) -> None:
-        if content is None:
-            return
+def _message_prompt_parts(messages: Any) -> Iterator[str]:
+    for message in messages or []:
+        content = getattr(message, "content", None)
+        if content is None and isinstance(message, dict):
+            content = message.get("content")
         if isinstance(content, str):
-            parts.append(content)
-            return
-        if isinstance(content, list):
+            yield content
+        elif isinstance(content, list):
             for item in content:
                 item = normalize_content_part(item)
                 if isinstance(item, dict) and item.get("type") == "text":
                     text = item.get("text")
                     if isinstance(text, str):
-                        parts.append(text)
-
-    for message in messages or []:
-        content = getattr(message, "content", None)
-        if content is None and isinstance(message, dict):
-            content = message.get("content")
-        _walk(content)
+                        yield text
         calls = message.get("tool_calls") if isinstance(message, dict) else getattr(message, "tool_calls", None)
         for tc in calls or []:
             fn = (tc or {}).get("function") or {}
             args = fn.get("arguments")
             if isinstance(args, str):
-                parts.append(args)
-    return "\n".join(parts)
+                yield args
+
+
+def messages_prompt_text(messages: Any) -> str:
+    """把 OpenAI messages 里全部文本内容拼成一段（估算 prompt 用量用）。"""
+    return "\n".join(_message_prompt_parts(messages))
+
+
+def messages_prompt_fragments(messages: Any) -> Iterator[str]:
+    """Yield the exact joined prompt without allocating a full history string."""
+    for index, piece in enumerate(_message_prompt_parts(messages)):
+        if index:
+            yield "\n"
+        # str.join reads the underlying text without calling subclass overrides.
+        yield piece if type(piece) is str else str.__str__(piece)
 
 
 def map_usage(metadata: Any) -> dict[str, int]:

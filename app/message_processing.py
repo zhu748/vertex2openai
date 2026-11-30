@@ -20,9 +20,10 @@ from image_processing import (
 )
 from tool_arguments import parse_tool_arguments
 from tool_history import current_signature_turn_start, first_wire_call_index, gemini_history_with_ids, history_call_signature
-from models import OpenAIMessage, file_data_markdown, message_text, normalize_content_part
+from models import OpenAIMessage, file_data_is_image, file_data_markdown, message_text, normalize_content_part
 from response_validation import (
     complete_function_arguments,
+    has_native_tool_payload,
     map_finish_reason_to_openai,
     require_unique_tool_call_ids,
     sdk_function_call,
@@ -33,6 +34,7 @@ from runtime_state import app_state
 from thought_signatures import (
     replay_tool_call_id,
     attach_signature_extra,
+    mark_partial_projection,
     PendingCallSignatures,
     publish_tool_call_signatures,
     stage_tool_call_id,
@@ -40,6 +42,7 @@ from thought_signatures import (
     merge_replayed_parts,
     ordinary_part_metadata,
     ordinary_parts_from_extra,
+    ordinary_signature,
     requires_signature,
     signature_bytes,
     standalone_message_signature,
@@ -927,18 +930,42 @@ def _convert_image_to_markdown(image_data: bytes, mime_type: str) -> str:
         return "[Image could not be displayed]"
 
 
-def sdk_ordinary_part_fields(part: Any, signature: Optional[bytes]) -> Optional[tuple[str, str]]:
+def _sdk_ordinary_part_fields(part: Any, signature: Optional[bytes], omitted: bool) -> Optional[tuple[str, str]]:
     """Use the same topology for completed and streamed SDK replies."""
-    if sdk_media_payload(part) is not None:
-        return "image", ""  # Wire content already carries the actual media.
     text = getattr(part, "text", None)
+    if omitted and not text:
+        return None  # Not a stand-alone blank; the invisible native arm owns this slot.
     if text is None and (getattr(part, "inline_data", None) is not None
                          or getattr(part, "file_data", None) is not None):
+        # A default media shell cannot own or retype a genuinely signed thought.
+        if getattr(part, "thought", None) is True and ordinary_signature(signature):
+            return "thought", ""
         return ("signature_only", "") if signature else None
     text = "" if text is None else str(text)
     if getattr(part, "thought", None) is True:
         return "thought", text
     return ("signature_only" if not text and signature else "text"), text
+
+
+def sdk_chat_part(part: Any) -> tuple[types.FunctionCall | None, bytes | None, tuple[str, str] | None, bool]:
+    """Project a Part without transferring a signature to a different payload."""
+    omitted = has_native_tool_payload(part)
+    fc = sdk_function_call(part)
+    media = sdk_media_payload(part) if fc is None else None
+    if media is not None and media[0] == "file" and getattr(part, "text", None) is None:
+        file = media[1]
+        mime = getattr(file, "mime_type", None)
+        if not file_data_is_image(mime):
+            # Chat displays this as a literal text link, not as fileData. Keep
+            # the rendered text in exact history but never attach the file's bytes.
+            kind = "thought" if getattr(part, "thought", None) is True else "text"
+            return None, None, (kind, file_data_markdown(file.file_uri, mime)), True
+    sig = None if omitted else signature_bytes(part, fc)
+    if fc is not None:
+        return fc, sig, None, omitted
+    if media is not None:
+        return None, sig, ("image", ""), omitted  # Content already carries the actual media.
+    return None, sig, _sdk_ordinary_part_fields(part, sig, omitted), omitted
 
 
 def parse_gemini_response_for_reasoning_and_content(
@@ -1038,11 +1065,12 @@ def process_gemini_response_to_openai_dict(
             tool_index = 0
             ordinary_metadata = []
             order_descriptors = []
+            partial_projection = False
             message_signature = None
             message_signature_kind = None
             for part in parts_in_order:
-                fc = sdk_function_call(part)
-                sig = signature_bytes(part, fc)
+                fc, sig, fields, omitted = sdk_chat_part(part)
+                partial_projection |= omitted
                 if fc is not None:
                     arguments = complete_function_arguments(fc)
                     tool_call_id = stage_tool_call_id(
@@ -1065,7 +1093,6 @@ def process_gemini_response_to_openai_dict(
                     )
                     continue
 
-                fields = sdk_ordinary_part_fields(part, sig)
                 if fields is None:
                     continue
                 ordinary_kind, text_value = fields
@@ -1100,6 +1127,8 @@ def process_gemini_response_to_openai_dict(
                     "google", {}
                 )
                 google["part_order"] = order_descriptors
+            if partial_projection:
+                message_payload["extra_content"] = mark_partial_projection(message_payload.get("extra_content"))
 
             choice_item = {
                 "index": candidate.index if getattr(candidate, "index", None) is not None else i,

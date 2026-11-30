@@ -52,7 +52,9 @@ from impersonate import open_upstream_client
 from logger import stats
 from proxy_failover import ProxyChain
 from protojson import int32_value, standard_base64
+from request_connection import ClientConnection
 from request_tracking import configure as track_configure
+from request_tracking import current_trace
 from native_thinking import native_destination_fields, native_generation_fields
 from response_validation import IncompleteResponseError, PendingMetadataGate
 from resumable import request_timeout_seconds
@@ -656,9 +658,10 @@ def _part_json_size(part: dict) -> int:
     """Measure the existing JSON wire format without copying giant string values.
 
     JSON string escaping is additive across chunks. Replace large values with
-    empty strings in a small skeleton, then count their escaped UTF-8 contents
-    in 64 KiB slices. Quotes, separators, and non-string values are still
-    measured by the standard encoder, preserving the response budget exactly.
+    empty strings in a small skeleton, then count unescaped printable ASCII
+    bytes directly and measure other contents in 64 KiB slices. Quotes,
+    separators, and non-string values are still measured by the standard
+    encoder, preserving the response budget exactly.
     """
     extra = 0
     chunk_chars = 64 * 1024
@@ -666,6 +669,10 @@ def _part_json_size(part: dict) -> int:
     def shrink(value: str):
         nonlocal extra
         if isinstance(value, str) and len(value) > chunk_chars:
+            if (type(value) is str and value.isascii()
+                    and '"' not in value and "\\" not in value and value.isprintable()):
+                extra += len(value)
+                return ""
             for start in range(0, len(value), chunk_chars):
                 extra += len(json.dumps(value[start:start + chunk_chars], ensure_ascii=False).encode("utf-8")) - 2
             return ""
@@ -1064,6 +1071,12 @@ async def _handle_native_request_impl(fastapi_request: Request, model: str, acti
                     return
                 stats.add_error()
                 for chunk in encode(_google_error_body(exc.code, exc.message, retry_after=exc.retry_after)):
+                    if (use_sse and type(exc.code) is int and 400 <= exc.code <= 599
+                            and (connection := ClientConnection.for_request(fastapi_request)) is not None
+                            and not connection.closed and connection.delivery_possible
+                            and (trace := current_trace.get()) is not None):
+                        # This typed terminal doesn't depend on payload inspection.
+                        trace.note_error("上游原生流式请求失败。", exc.code)
                     yield chunk
             except IncompleteResponseError as exc:
                 stats.add_error()

@@ -11,6 +11,7 @@ import re
 import time
 from collections import deque
 from contextlib import suppress
+from types import AsyncGeneratorType
 from typing import Optional
 
 import httpx
@@ -24,14 +25,16 @@ from channel_capabilities import CookieModelScopeError, cookie_feature_error, co
 from credential_manager import CookiePoolCoolingDown, credential_manager
 from logger import StreamCounts, discard_current_stream_attempt, stats
 from models import OpenAIRequest
+from replay_event import ReplayEvent
+from request_tracking import current_trace
 from retry_policy import (advisory_headers, bounded_sse_advisory, exception_retry_after, note_retry_deadline,
                           response_requests_delay, response_retry_after, retry_after_seconds)
 from request_connection import ClientConnection
 from stream_cleanup import await_owned_close
-from resumable import DONE_FRAME, DetachedRequest, request_timeout_seconds
+from resumable import DONE_FRAME, DetachedRequest, ReplaySourceTerminal, request_timeout_seconds
 from runtime_state import app_state
-from streaming import (SSE_NO_BUFFER_HEADERS, StreamDeadlineExceeded, close_setup_task, close_stream_response,
-                       keepalive_sse, reads_before_deadline, response_before_deadline)
+from streaming import (SSE_NO_BUFFER_HEADERS, StreamDeadlineExceeded, StreamReadDeadline, close_setup_task,
+                       close_stream_response, keepalive_sse, reads_before_deadline, response_before_deadline)
 from upstream_errors import create_openai_error_response, extract_upstream_error
 from upstreams.cookie_proxy import CookieProxyUpstream
 from upstreams.express_sdk import ExpressSDKUpstream
@@ -77,11 +80,52 @@ def _fallback_eligible_response(response, default_code: int) -> bool:
             and not response_requests_delay(response))
 
 
+def _standby_delay(value):
+    hint = bounded_sse_advisory(value)
+    return hint if retry_after_seconds(hint) else None
+
+
 def _carry_standby_delay(primary, value):
     """Retain the primary status/body; the last provider can still advise a delay."""
-    hint = bounded_sse_advisory(value)
-    if retry_after_seconds(hint):
+    if (hint := _standby_delay(value)) is not None:
         primary.headers["Retry-After"] = hint
+
+
+def _error_payload_from_response(response):
+    try:
+        payload = json.loads(response.body)
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        return None
+    return payload if isinstance(payload, dict) and payload.get("error") else None
+
+
+def _carry_stream_setup_standby_delay(primary, value):
+    hint = _standby_delay(value)
+    # Zero or an elapsed HTTP date does not impose a wait.
+    if hint is None or response_requests_delay(primary):
+        return
+    error = (_error_payload_from_response(primary) or {}).get("error")
+    if not isinstance(error, dict) or not retry_after_seconds(error.get("retry_after")):
+        primary.headers["Retry-After"] = hint
+
+
+def _stream_error_with_standby_delay(frame, value):
+    hint = _standby_delay(value)
+    if hint is None:
+        return frame
+    binary = isinstance(frame, (bytes, bytearray))
+    try:
+        raw = frame.decode("utf-8") if binary else frame
+        payload = json.loads(ReplayEvent(raw).data())
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if not isinstance(error, dict) or retry_after_seconds(error.get("retry_after")):
+            return frame
+        # Only the staged error changes, never previously accepted or ordinary data.
+        error["retry_after"] = hint
+        updated = f"data: {json.dumps(payload)}\n\n"
+    except (ValueError, RecursionError):
+        return frame
+    return updated.encode("ascii") if binary else updated
 
 
 def _structured_locks_express(request_obj: OpenAIRequest) -> bool:
@@ -307,9 +351,16 @@ async def _stream_with_fallback_frames(
     # The primary error has not escaped this iterator. Keep its accounting
     # with the staged frame, never with the standby generation.
     primary_failure = discard_current_stream_attempt()
+    standby_hint = None
+
+    def record_failure(exc):
+        nonlocal standby_hint
+        standby_hint = exception_retry_after(exc)
+
     alt = await _try_channel_fallback(
         request_obj, fastapi_request, fallback_channel, primary_label,
-        f"流式失败（HTTP {pending_error_code}）且尚未输出内容", deadline)
+        f"流式失败（HTTP {pending_error_code}）且尚未输出内容", deadline,
+        record_failure=record_failure)
     if isinstance(alt, StreamingResponse):
         try:
             async for frame in alt.body_iterator:
@@ -322,10 +373,12 @@ async def _stream_with_fallback_frames(
     # A standby that cannot start a stream keeps the primary error visible.
     if alt is not None:
         alt_code = getattr(alt, "status_code", 502)
+        if alt_code >= 400:
+            standby_hint = response_retry_after(alt)
         print(f"ℹ️ [跨通道兜底] 备用通道[{fallback_label}]未返回流式响应（HTTP {alt_code}），回放主通道错误。")
     if primary_failure is not None:
         primary_failure.add_error()  # restores the proposal on this pull
-    yield pending_error_frame
+    yield _stream_error_with_standby_delay(pending_error_frame, standby_hint)
     yield DONE_FRAME
 
 
@@ -370,7 +423,8 @@ async def _apply_stream_fallback(
     code = getattr(result, "status_code", 502)
     alt = await _try_channel_fallback(
         request_obj, fastapi_request, fallback_channel, _channel_label(primary_channel),
-        f"请求初始化失败（HTTP {code}）", deadline)
+        f"请求初始化失败（HTTP {code}）", deadline,
+        record_failure=lambda exc: _carry_stream_setup_standby_delay(result, exception_retry_after(exc)))
     if alt is None:
         return result
     if isinstance(alt, StreamingResponse):
@@ -378,6 +432,7 @@ async def _apply_stream_fallback(
     if getattr(alt, "status_code", 502) < 400:
         return alt
     print(f"ℹ️ [跨通道兜底] 备用通道也未能接手（HTTP {getattr(alt, 'status_code', 502)}），返回主通道错误。")
+    _carry_stream_setup_standby_delay(result, response_retry_after(alt))
     return result
 
 
@@ -429,20 +484,83 @@ class _AccountedStream:
 def _relay_upstream_stream(response, request_obj, fastapi_request, deadline):
     """Preserve public SSE framing and the accepted producer terminal."""
     original = response.body_iterator
+    close_original = getattr(response, "aclose", original.aclose)
     proof = request_obj._chat_origin_delivery
+    timeout_close = None
+
+    async def cleanup():
+        try:
+            if timeout_close is not None:
+                await await_owned_close(timeout_close)
+        finally:
+            await close_original()
 
     async def relay():
+        nonlocal timeout_close
         counts = StreamCounts()
-        stream = keepalive_sse(_AccountedStream(original, counts), fastapi_request)
+        # Only direct Chat binds this relay as its ASGI sender. The app's
+        # async generators finish their own teardown before exposing EOF or
+        # errors; keep the legacy timeout for other iterators with arbitrary
+        # standalone aclose() behavior.
+        read_deadline = (StreamReadDeadline(deadline)
+                         if managed.client_connection is not None and isinstance(original, AsyncGeneratorType)
+                         else None)
+        stream = keepalive_sse(_AccountedStream(original, counts), fastapi_request, read_deadline=read_deadline)
         error = terminal = None
+        total_timeout = False
         saw_error = clean_terminal = False
+        probe = None
+
+        def accept_terminal(clean):
+            if proof is not None and clean and not saw_error and counts.failure is None:
+                proof.confirm_stream_terminal()
+            counts.commit_terminal()
+
+        async def verify_replay_terminal():
+            # This pull only supplies extra proof/bookkeeping. A late/malformed
+            # trailer is not an event and cannot replace the accepted wire terminal.
+            wait_seconds = _TERMINAL_FINALIZE_TIMEOUT_SECONDS
+            verify_by = time.monotonic() + wait_seconds
+            done, _ = await asyncio.wait({probe}, timeout=wait_seconds)
+            clean = False
+            if done and time.monotonic() < verify_by and not probe.cancelled():
+                with suppress(Exception):
+                    clean = probe.result() is _STREAM_EOF
+            accept_terminal(clean)
+
+        async def close_after_probe():
+            if not probe.done() and not probe.cancelling():
+                probe.cancel()
+            await asyncio.gather(probe, return_exceptions=True)
+            await stream.aclose()
+
         try:
-            async for frame in reads_before_deadline(stream, deadline):
+            async for frame in reads_before_deadline(stream, deadline, handoff=read_deadline):
+                if read_deadline is not None and frame is read_deadline:
+                    # The iterator is paused, but its one pending read can
+                    # still own the transport. Cancel it now and let the
+                    # response cleanup join it; only the SSE error goes early.
+                    await read_deadline.stop_pending()
+                    timeout_close = asyncio.create_task(read_deadline.close_paused(stream))
+                    managed.join_cleanup_on_cancel = True
+                    if trace := current_trace.get():
+                        with trace._lock:
+                            trace.data["first_reply_deadline"] = None
+                    raise StreamDeadlineExceeded()
                 # The pending pull can mark an error before keepalive
                 # emits a comment. Comments never settle a generation.
-                if counts.failure is not None and _sse_frame_kind(frame)[0] != "keepalive":
-                    saw_error = True
-                    counts.commit_error()
+                if counts.failure is not None:
+                    kind, code = _sse_frame_kind(frame)
+                    if kind != "keepalive":
+                        saw_error = True
+                        counts.commit_error()
+                        connection = managed.client_connection
+                        if (kind in ("error", "advisory_error") and type(code) is int and 400 <= code <= 599
+                                and connection is not None and not connection.closed and connection.delivery_possible
+                                and (trace := current_trace.get())):
+                            # This accepted producer status is already known;
+                            # diagnostics need no extra parse or provider text.
+                            trace.note_error("上游流式请求失败。", code)
                 # The translated producers' public error object always
                 # starts with this prefix. Don't reparse large data frames.
                 if proof is not None and not saw_error:
@@ -453,10 +571,18 @@ def _relay_upstream_stream(response, request_obj, fastapi_request, deadline):
                     else:
                         saw_error = True  # not a proved source frame
                 if frame == DONE_FRAME or frame == _DONE_FRAME_BYTES:
+                    if isinstance(fastapi_request, DetachedRequest):
+                        # Transfer the terminal before waiting for speculative EOF
+                        # or any transport close. Start the pull in the lease's context.
+                        probe = asyncio.create_task(anext(stream, _STREAM_EOF))
+                        yield ReplaySourceTerminal(verify_replay_terminal)
+                        return
                     # Complete the producer's normal bookkeeping before handing
                     # off [DONE]: downstream adapters may stop reading there.
                     # The result is final, so do not apply the generation
                     # deadline to this single cleanup pull or forward a trailer.
+                    if read_deadline is not None:
+                        read_deadline.at = None
                     with suppress(Exception):
                         async with asyncio.timeout(_TERMINAL_FINALIZE_TIMEOUT_SECONDS) as timer:
                             trailer = await anext(stream, _STREAM_EOF)
@@ -469,29 +595,41 @@ def _relay_upstream_stream(response, request_obj, fastapi_request, deadline):
         except Exception as exc:
             counts.commit_error(stats)
             code, message = extract_upstream_error(exc)
+            total_timeout = code == 504 and isinstance(exc, StreamDeadlineExceeded)
             # 裸 TimeoutError 的 str() 是空串，客户端会收到不可排障的空
             # message 错误帧；对齐 resumable 路径的固定文案。
             if not message and isinstance(exc, TimeoutError):
                 message = "本轮请求超过总执行期限。"
             print(f"❌ [流式转发] {request_obj.model} | HTTP {code} | {message[:200]}")
             error = create_openai_error_response(code, message[:1024], "upstream_error")
+            if (hint := bounded_sse_advisory(exception_retry_after(exc))) is not None:
+                error["error"]["retry_after"] = hint
             terminal = DONE_FRAME
         finally:
-            await stream.aclose()
+            if probe is not None:
+                await await_owned_close(close_after_probe())
+            elif timeout_close is None:
+                await stream.aclose()
         if error is not None:
-            yield f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
+            frame = f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
+            connection = managed.client_connection
+            if total_timeout and connection is not None and not connection.closed and connection.delivery_possible:
+                if trace := current_trace.get():
+                    # The relay knows this status independently of optional
+                    # payload inspection. Do not duplicate its events or counters.
+                    trace.note_error(error["error"]["message"], error["error"]["code"])
+            yield frame
         if terminal is not None:
             if error is None:
-                if proof is not None and clean_terminal and not saw_error and counts.failure is None:
-                    proof.confirm_stream_terminal()
-                counts.commit_terminal()
+                accept_terminal(clean_terminal)
             yield terminal
     headers = dict(response.headers)
     headers.pop("content-length", None)
     headers.update(SSE_NO_BUFFER_HEADERS)
-    return ManagedStreamingResponse(
+    managed = ManagedStreamingResponse(
         relay(), status_code=response.status_code, headers=headers, background=response.background,
-        cleanup=getattr(response, "aclose", original.aclose))
+        cleanup=cleanup)
+    return managed
 
 
 async def _dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Request):
@@ -584,11 +722,8 @@ async def _dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Reques
                         await await_owned_close(close_stream_response(result))
                 else:
                     stats.add_error()
-                    try:
-                        payload = json.loads(result.body)
-                    except (ValueError, TypeError, AttributeError):
-                        payload = None
-                    if not isinstance(payload, dict) or not payload.get("error"):
+                    payload = _error_payload_from_response(result)
+                    if payload is None:
                         payload = create_openai_error_response(
                             result.status_code if result.status_code >= 400 else 502,
                             "上游未返回流式响应。", "upstream_error")

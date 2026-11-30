@@ -8,7 +8,9 @@ from google.genai import types
 
 from first_reply import FirstReplyGuard, FirstReplyTimeout, sdk_has_reply
 from message_processing import process_gemini_response_to_openai_dict
+from test_empty_signed_cookie_parts import INPUT, MODEL, assistant, signed_shape
 from test_req_round15_contracts import Round15Harness, chunks, content, request, response
+from test_schema_contract_fidelity import SchemaRouteHarness
 from upstreams.express_response import _build_chunk_payload, is_gemini_response_valid
 
 
@@ -69,3 +71,45 @@ class SDKMediaPresence(Round15Harness):
                 parts = rendered["extra_content"]["google"]["ordinary_parts"]
                 self.assertEqual([p["kind"] for p in parts], ["image", "signature_only"])
                 self.assertEqual(parts[1]["thought_signature"], "c2ln")
+
+
+class SDKEmptyThoughtMediaShell(SchemaRouteHarness):
+    async def test_unused_proto_shell_does_not_retype_signed_empty_thought_on_exact_echo(self):
+        path = "/v1/chat/completions"
+        inline = {"thought": True, "thoughtSignature": "+/8=", "inlineData": {"mimeType": "image/png"}}
+        file = {"text": None, "thought": True, "thoughtSignature": "AQI=", "fileData": {"mimeType": "image/png"}}
+        unsigned = {"thought": True, "fileData": {"fileUri": ""}}
+        plain = {"thoughtSignature": "AgM=", "inlineData": {"data": ""}}
+        standalone = {"thoughtSignature": "AwQ="}
+        for mode in ("json", "true", "fake"):
+            with self.subTest(mode=mode):
+                stream = mode != "json"
+                self.settings["fake_streaming"] = mode == "fake"
+                self.reply = [{"text": "first"}, inline, file, unsigned, plain, standalone, {"text": "last"}]
+                self.sent.clear()
+                start = await self.client.post(path, json={"model": MODEL, "messages": [INPUT], "stream": stream})
+                self.assertEqual(start.status_code, 200, start.text)
+                msg = assistant(start, stream)
+                self.assertEqual(msg["content"], "firstlast")
+                self.assertFalse(msg.get("reasoning_content"))
+                self.assertEqual(msg["extra_content"]["google"]["ordinary_parts"], [
+                    {"kind": "text", "text": "first"},
+                    {"kind": "thought", "text": "", "thought_signature": "+/8="},
+                    {"kind": "thought", "text": "", "thought_signature": "AQI="},
+                    {"kind": "signature_only", "text": "", "thought_signature": "AgM="},
+                    {"kind": "signature_only", "text": "", "thought_signature": "AwQ="},
+                    {"kind": "text", "text": "last"},
+                ])
+
+                self.reply = {"text": "continued"}
+                second = await self.client.post(path, json={"model": MODEL, "messages": [
+                    INPUT, msg, {"role": "user", "content": "continue"}]})
+                self.assertEqual(second.status_code, 200, second.text)
+                self.assertEqual(len(self.sent), 2)
+                parts = self.sent[-1]["contents"][1]["parts"]
+                self.assertEqual(signed_shape(parts), [
+                    ("", True, b"\xfb\xff"), ("", True, b"\x01\x02"),
+                    ("", False, b"\x02\x03"), ("", False, b"\x03\x04"),
+                ])
+                self.assertEqual([part.get("text") for part in parts], ["first", "", "", "", "", "last"])
+                self.assertFalse(any("inlineData" in part or "fileData" in part for part in parts))

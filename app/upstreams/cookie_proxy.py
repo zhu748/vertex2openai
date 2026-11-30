@@ -315,7 +315,13 @@ def _prepare_cookie_generation(
     _tk = mc.resolve_thinking(
         base_model_name, request_obj, _eff_settings, prefill_active=prefill_active
     )
-    strip_thoughts = bool(_tk.get("mode") and not _tk.get("include_thoughts", True))
+    # The Claude translator is the final filter for an explicit disabled
+    # request. Keep the original internal Part topology until that stage:
+    # stripping a signed thinking Part here would leave an opaque slot and
+    # prevent the translator from proving an otherwise valid tool batch.
+    strip_thoughts = bool(
+        _tk.get("mode") and not _tk.get("include_thoughts", True) and not request_obj._claude_disable_thinking
+    )
     if strip_thoughts and cookie_debug:
         print(
             "🔎 [Studio 调试] 已启用响应侧思考剥离（batchGraphql 不支持 includeThoughts=false）。"

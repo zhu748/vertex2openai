@@ -336,13 +336,13 @@ class CookieImageSignatureTests(unittest.IsolatedAsyncioTestCase):
             {"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105,
              "prompt_tokens_details": {"cached_tokens": 20}}])
 
-    async def test_standalone_opaque_parts_stay_after_tool_in_collect_and_stream(self):
+    async def test_standalone_and_empty_thought_parts_stay_after_tool_in_collect_and_stream(self):
         signature = [base64.b64encode(value).decode() for value in
                      (b"text sign", b"call sign", bytes([0, 255, 128]), bytes([254, 3]))]
         raw = wire({"text": "before", "thoughtSignature": signature[0]},
                    {"functionCall": {"id": "t", "name": "f", "args": {}}, "thoughtSignature": signature[1]},
                    {"fileData": {"mimeType": "application/pdf", "fileUri": "gs://bucket/test.pdf"},
-                    "thoughtSignature": signature[0]},
+                    "thoughtSignature": "cGRmLW93bmVy"},
                    {"thoughtSignature": signature[2]}, {"thought": True, "thoughtSignature": signature[3]})
 
         @asynccontextmanager
@@ -376,9 +376,9 @@ class CookieImageSignatureTests(unittest.IsolatedAsyncioTestCase):
                              for line in frame.splitlines() if line.startswith("data: {")]
                 google = next(p["extra_content"]["google"] for p in parts
                               if "ordinary_parts" in p.get("extra_content", {}).get("google", {}))
-                self.assertEqual([(p["kind"], p["thought_signature"]) for p in google["ordinary_parts"]],
-                                 [("text", signature[0]), ("text", signature[0]), ("signature_only", signature[2]),
-                                  ("signature_only", signature[3])])
+                self.assertEqual([(p["kind"], p.get("thought_signature")) for p in google["ordinary_parts"]],
+                                 [("text", signature[0]), ("text", None), ("signature_only", signature[2]),
+                                  ("thought", signature[3])])
                 self.assertEqual(google["part_order"], [
                     {"type": "ordinary", "index": 0}, {"type": "tool_call", "index": 0},
                     {"type": "ordinary", "index": 1}, {"type": "ordinary", "index": 2},

@@ -58,7 +58,7 @@ class NativeSDKReplay(NativeSDKHarness):
         tail = encoded(TAIL, studio=False).replace(b"data:  ", b"data:", 1)
         sdk_tail = tail.replace(b"data:", b"data: ", 1)
         controls = b": provider note\r\nevent: message\r\nretry: 8\r\n"
-        upstream_wire = b"id: provider-cursor\r\n" + controls + head + tail
+        upstream_wire = b"id: provider-cursor\r\n" + controls + head + b": provider idle\r\n\r\n" + tail
 
         async with self.provider(lambda *_: httpx.Response(200, content=upstream_wire, headers=mime(False))) as requests:
             sent, starts = [], []
@@ -113,6 +113,34 @@ class NativeSDKReplay(NativeSDKHarness):
             self.assertEqual(by_api_client.content, PADDING + head + sdk_tail)
             self.assertEqual((tuple(buf.events), self.store._bytes_used), snapshot)
             self.assertEqual((buf.fully_delivered, buf.has_live_delivery, len(requests)), (True, False, 1))
+
+    async def test_sdk_empty_data_padding_keeps_the_original_numbered_replay_event(self):
+        head, tail = (encoded(item, studio=False) for item in (HEAD, TAIL))
+        idle = b"event: message\r\ndata\r\n\r\n"
+        wire = head + b"id: provider-idle\r\n" + idle + tail
+        async with self.provider(lambda *_: httpx.Response(200, content=wire, headers=mime(False))) as requests:
+            sent, starts = [], []
+            first = await self.receive(self.sdk_reader(self.KEY, sent, starts))
+            self.assert_success(first)
+            self.assertEqual(sent, [PADDING, head, PADDING, tail])
+            rid = first[0].sdk_http_response.headers["x-resume-id"]
+            buf, = self.store._buffers.values()
+            numbered = tuple(f"id: {rid}:{seq}\n".encode() + frame for seq, frame in enumerate((head, idle, tail)))
+            self.assertEqual(tuple(buf.events), tuple(event.decode() for event in numbered))
+            snapshot = self.store._bytes_used
+
+            sent, starts = [], []
+            replayed = await self.receive(self.sdk_reader({"Last-Event-ID": f"{rid}:0"}, sent, starts))
+            self.assertEqual(sent, [PADDING, PADDING, tail])
+            self.assertEqual(len(replayed), 1)
+            self.assertEqual(replayed[0].candidates[0].finish_reason, types.FinishReason.STOP)
+            self.assertEqual(dict(starts[0]["headers"])[b"x-resumable-replay"], b"1")
+
+            raw = await self.raw_reader(requests[0], {"Last-Event-ID": f"{rid}:0"})
+            self.assertEqual((raw.status_code, raw.content), (200, self.RAW_PING + b"".join(numbered[1:])))
+            self.assertEqual(tuple(buf.events), tuple(event.decode() for event in numbered))
+            self.assertEqual(self.store._bytes_used, snapshot)
+            self.assertEqual(len(requests), 1)
 
     async def test_running_sdk_and_standard_reader_keep_the_same_pump_when_sdk_peer_drops(self):
         head, tail = (encoded(op, studio=False) for op in (HEAD, TAIL))

@@ -9,12 +9,12 @@ from typing import Any, AsyncGenerator, AsyncIterator, Callable, Iterator, Optio
 
 import httpx
 from image_delivery import has_inline_image
-from models import file_data_markdown
+from models import file_data_is_image, file_data_markdown
 from message_processing import iter_giant_content
 from protojson import standard_base64
 
 from response_validation import (IncompleteResponseError, ResponsesMediaError, StreamToolCallIds, complete_function_arguments,
-                                 has_finish_reason, require_responses_supported_part, responses_partial_call,
+                                 has_finish_reason, has_native_tool_payload, require_responses_supported_part, responses_partial_call,
                                  responses_prompt_block_reason, validate_generation_finish_reason)
 from json_stream import MAX_JSON_OBJECT_BYTES, JsonObjects as _JsonObjects
 from signature_store import signature_store
@@ -26,6 +26,9 @@ from thought_signatures import (
     is_thought_part,
     ordinary_part_metadata,
 )
+
+
+FILE_LINK_PROJECTION = "file_link"
 
 
 def _provider_signature_base64(value: object) -> str | None:
@@ -367,6 +370,17 @@ def _inline_wire_fields(blob: dict, *, responses_output: bool) -> tuple[str, str
     return mime, data
 
 
+def _file_wire_fields(file_data: dict, *, responses_output: bool) -> tuple[str, str]:
+    uri, mime = file_data.get("fileUri", ""), file_data.get("mimeType", "")
+    uri = "" if uri is None else uri
+    mime = "" if mime is None else mime
+    if not isinstance(uri, str) or not isinstance(mime, str):
+        raise IncompleteResponseError("上游 fileData 的 fileUri / mimeType 必须是字符串。")
+    if responses_output and uri.strip():
+        raise ResponsesMediaError()
+    return uri, mime
+
+
 def _finish_native_part(native_part: dict, signature: str | None, *, empty_text: bool, thought: bool) -> None:
     if signature:
         # Signed standalone empty text is data, unlike proto defaults on
@@ -464,6 +478,11 @@ def extract_events(obj: dict, *, preserve_parts: bool = False, strip_thoughts: b
                 # any call. Native delivery keeps the original valid spelling.
                 signature = part.get("thoughtSignature")
                 _provider_signature_base64(signature)
+                if not preserve_parts and not responses_output and has_native_tool_payload(part):
+                    # Chat cannot echo native tool/code output. Its bytes do
+                    # not belong to text, a blank, or a client function call.
+                    signature = None
+                    yield "unprojected_native_part", True
                 native_part = {}
                 ordinary_kind = "signature_only"  # changed only by an ordinary event emitted for this Part
                 thought = is_thought_part(part)
@@ -502,18 +521,16 @@ def extract_events(obj: dict, *, preserve_parts: bool = False, strip_thoughts: b
 
                 file_data = _wire_object(part.get("fileData"), "fileData")
                 if file_data:
-                    uri, mime_type = file_data.get("fileUri", ""), file_data.get("mimeType", "")
-                    uri = "" if uri is None else uri
-                    mime_type = "" if mime_type is None else mime_type
-                    if not isinstance(uri, str) or not isinstance(mime_type, str):
-                        raise IncompleteResponseError("上游 fileData 的 fileUri / mimeType 必须是字符串。")
-                    if responses_output and uri.strip():
-                        raise ResponsesMediaError()
+                    uri, mime_type = _file_wire_fields(file_data, responses_output=responses_output)
                     if uri and not responses_output:
                         native_part["fileData"] = dict(file_data)
                         if not preserve_parts and not hidden:
-                            is_image = not mime_type or mime_type.startswith("image/")
+                            is_image = file_data_is_image(mime_type)
                             ordinary_kind = "image" if is_image else ("thought" if thought else "text")
+                            if not is_image and uri.strip():
+                                # Preserve the link, not the signature of the fileData it replaces.
+                                signature = None
+                                yield "unprojected_native_part", FILE_LINK_PROJECTION
                             yield "thought_image" if thought and is_image else ordinary_kind, file_data_markdown(uri, mime_type)
 
                 if hidden and any(key in native_part for key in ("text", "inlineData", "fileData")):
@@ -524,7 +541,7 @@ def extract_events(obj: dict, *, preserve_parts: bool = False, strip_thoughts: b
                 if signature and function_call is None and not partial_call and not preserve_parts:
                     # A genuine empty thought has no public delta, but its signed
                     # Part still has the thought bit and owns its own position.
-                    if not native_part and thought and part.get("text") == "":
+                    if not native_part and thought and text in (None, ""):
                         yield "thought_signature", {"value": signature, "part_kind": "thought", "empty_part": True}
                     else:
                         # Emit attached signatures immediately after their own

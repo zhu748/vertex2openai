@@ -18,7 +18,7 @@ current_trace = ContextVar("request_trace", default=None)
 _attempt_started = ContextVar("attempt_started", default=None)
 MAX_INSPECTION_BYTES = 2 * 1024 * 1024
 
-from response_validation import native_function_call_has_reply, native_other_part_has_reply
+from response_validation import KNOWN_PROMPT_BLOCK_REASONS, native_function_call_has_reply, native_other_part_has_reply
 from streaming import sse_separator
 from usage import NATIVE_USAGE_COUNTERS, merge_usage_metadata
 
@@ -233,12 +233,16 @@ class RequestTrace:
             self.timings["last_upstream"] = {"at": time.time(), "elapsed_ms": round((time.monotonic() - self.started) * 1000)}
         self.milestone("first_upstream", "收到首个上游分片；它可能仅包含思考、签名或用量。", phase="receiving")
 
-    def fail(self, message, code=None):
+    def note_error(self, message, code=None):
+        """Record a known failure without adding a payload observation event."""
         with self._lock:
             self.data["outcome"] = "error"
             self.data["last_error"] = redact(str(message)[:2000])[:1200]
             if isinstance(code, int) and 400 <= code <= 599:
                 self.data["error_code"] = code
+
+    def fail(self, message, code=None):
+        self.note_error(message, code)
         self.event("error", f"请求失败：{redact(str(message)[:900])[:600]}", phase="error")
 
     def cancel(self, message):
@@ -289,6 +293,10 @@ class RequestTrace:
             self.data["connection"] = "disconnected" if disconnected else "completed"
             if disconnected:
                 self.data["disconnected_at"] = time.time()
+                # The direct wait is over even if transport cleanup still owns
+                # a lease. A detached generation still has its own live wait.
+                if not self.data["detached"] and self.data.get("first_reply_deadline") is not None:
+                    self.data["first_reply_deadline"] = None
             if disconnected and not self.data["generation_active"] and not self.data["outcome"]:
                 self.data["outcome"] = "cancelled"
             self._settle()
@@ -310,6 +318,15 @@ class RequestTrace:
             previous = self.data["usage"] if self._native_usage else {}
             counts = {k: previous[k] for k in NATIVE_USAGE_COUNTERS.values() if k in previous}
             snapshot = merge_usage_metadata(counts, snapshot)
+        elif self.data["path"] == "/v1/chat/completions" and usage.get("estimated") is not True:
+            # Only these measured leaves belong in translated Chat diagnostics.
+            for group, counter in (("prompt_tokens_details", "cached_tokens"),
+                                   ("completion_tokens_details", "reasoning_tokens")):
+                details = usage.get(group)
+                if isinstance(details, dict):
+                    value = details.get(counter)
+                    if type(value) is int and value >= 0:
+                        snapshot[group] = {counter: value}
         self.data["usage"] = snapshot
         self._native_usage = native
 
@@ -366,6 +383,10 @@ class RequestTrace:
             self.data["reasoning_chars"] += reasoning
             self.data["tool_deltas"] += tools
             self.data["finish_reasons"] = sorted(set(self.data["finish_reasons"] + reasons))
+            if self.data["protocol"] == "gemini" and isinstance(feedback := payload.get("promptFeedback"), dict):
+                reason = feedback.get("blockReason")
+                if type(reason) is str and reason in KNOWN_PROMPT_BLOCK_REASONS:
+                    self.data["prompt_block_reason"] = reason
             if isinstance(usage := payload.get("usage"), dict) and usage:
                 self._set_usage_locked(usage)
             elif isinstance(usage := payload.get("usageMetadata"), dict):
@@ -428,6 +449,11 @@ class PayloadObserver:
                 self._skipped(len(raw) + len(self.buffer))
                 self.buffer.clear()
                 self.skipping = True
+                return
+            if final and not self.buffer and type(raw) is bytes:
+                # Whole plain bytes need no assembly copy. Keep the old
+                # normalization for fragments and custom byte types.
+                self._payload(raw)
                 return
             self.buffer.extend(raw)
             if final:

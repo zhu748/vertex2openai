@@ -886,7 +886,7 @@ class RouteStreamingTests(unittest.IsolatedAsyncioTestCase):
     """/v1/messages 路由层：空闲 ping 保活、流事件完整性、错误体 request_id。"""
 
     def _request(self, body):
-        namespace = SimpleNamespace(json=mock.AsyncMock(return_value=body),
+        namespace = SimpleNamespace(body=mock.AsyncMock(return_value=json.dumps(body).encode("utf-8")),
                                     headers={}, query_params={})
         namespace.app = SimpleNamespace()  # 直调路由不会触碰 app.state
         return namespace

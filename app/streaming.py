@@ -7,8 +7,9 @@ from contextlib import suppress
 from typing import Any, AsyncIterable, AsyncIterator, Callable, Optional
 
 import anyio
-from fastapi.responses import StreamingResponse
-from stream_cleanup import await_owned_close
+from fastapi.responses import Response, StreamingResponse
+from request_connection import ClientConnection
+from stream_cleanup import AttemptCancellation, await_owned_close
 
 
 SETUP_CLOSE_TIMEOUT_SECONDS = 5.0
@@ -21,26 +22,70 @@ class StreamDeadlineExceeded(TimeoutError):
         super().__init__("本轮请求超过总执行期限。")
 
 
-async def reads_before_deadline(iterator: AsyncIterator, deadline: float) -> AsyncIterator:
+class StreamReadDeadline:
+    """A heartbeat read cutoff and private handoff marker, never a wire frame."""
+
+    def __init__(self, at: float) -> None:
+        self.at: float | None = at
+        self.pending: asyncio.Future | None = None
+        self.cancel_requested = False
+        self.cancellation = AttemptCancellation()
+
+    async def pull(self, iterator: AsyncIterator) -> Any:
+        # The child may not be scheduled until after the cutoff.
+        if self.at is not None and time.monotonic() >= self.at:
+            return self
+        return await anext(iterator)
+
+    async def stop_pending(self) -> None:
+        await self.cancellation.check()
+        if self.cancel_requested:
+            return
+        self.cancel_requested = True
+        pending = self.pending
+        if pending is not None and not pending.done():
+            # This is the absolute owner's cancellation, distinct from an
+            # attempt's timer, which might otherwise consume its own cancel
+            # and retry. Physical closure is shielded by the adapters. The
+            # heartbeat finalizer must not issue our cancellation a second time.
+            pending.cancel()
+
+    async def close_paused(self, iterator: AsyncIterator) -> None:
+        """Only after its current pull has returned a frame or the marker."""
+        with anyio.CancelScope(shield=True):
+            await iterator.aclose()
+
+
+async def reads_before_deadline(iterator: AsyncIterator, deadline: float, *,
+                                handoff: StreamReadDeadline | None = None) -> AsyncIterator:
     """Bound each upstream pull, never the consumer's work between pulls.
 
     Keepalive wrappers may request each item from a different task. A timeout
     spanning a yield would cancel the *previous* reader rather than the current
     one (or cancel the ASGI sender). The caller owns and closes the iterator.
+    With a heartbeat handoff, its existing pending read owns the active wait.
+    Cancelling this outer pull instead would block in the heartbeat's teardown.
     """
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise StreamDeadlineExceeded()
+            if handoff is None:
+                raise StreamDeadlineExceeded()
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            yield handoff
+            return
         # Each pull may run in a different task. An adapter can swallow its
         # cancellation, or decode/finalize synchronously past the deadline
         # before the timer gets a turn. Check all outcomes, including EOF.
         owner = asyncio.current_task()
         cancellations = owner.cancelling()
-        timer = asyncio.timeout(remaining)
+        timer = asyncio.timeout(remaining) if handoff is None else None
         try:
-            async with timer:
+            if timer is None:
                 item = await anext(iterator)
+            else:
+                async with timer:
+                    item = await anext(iterator)
         except Exception as exc:
             # An inner receive or transport can translate a peer cancellation
             # into EOF/error. Let an active AnyIO scope raise its own marked
@@ -48,7 +93,7 @@ async def reads_before_deadline(iterator: AsyncIterator, deadline: float) -> Asy
             await anyio.lowlevel.checkpoint_if_cancelled()
             if owner.cancelling() > cancellations:
                 raise asyncio.CancelledError() from exc
-            if timer.expired() or time.monotonic() >= deadline:
+            if (timer is not None and timer.expired()) or time.monotonic() >= deadline:
                 raise StreamDeadlineExceeded() from exc
             if isinstance(exc, StopAsyncIteration):
                 return
@@ -56,7 +101,12 @@ async def reads_before_deadline(iterator: AsyncIterator, deadline: float) -> Asy
         if owner.cancelling() > cancellations:
             await anyio.lowlevel.checkpoint_if_cancelled()
             raise asyncio.CancelledError()
-        if timer.expired() or time.monotonic() >= deadline:
+        if handoff is not None:
+            if item is handoff or time.monotonic() >= deadline:
+                del item
+                yield handoff
+                return
+        elif timer.expired() or time.monotonic() >= deadline:
             raise StreamDeadlineExceeded()
         yield item
 
@@ -310,7 +360,8 @@ async def disconnected(request: Optional[Any]) -> bool:
         return False
 
 
-async def with_heartbeats(source: AsyncIterable, request: Optional[Any]=None, interval: Optional[float]=None) -> AsyncIterator:
+async def with_heartbeats(source: AsyncIterable, request: Optional[Any]=None, interval: Optional[float]=None,
+                          *, read_deadline: StreamReadDeadline | None = None) -> AsyncIterator:
     """Keep exactly one pending read; closing the consumer closes the producer.
 
     wait_for(anext(...)) would cancel the upstream read on every heartbeat.
@@ -325,20 +376,39 @@ async def with_heartbeats(source: AsyncIterable, request: Optional[Any]=None, in
         while True:
             if request is not None and await disconnected(request):
                 return
-            pending = asyncio.ensure_future(anext(iterator))
+            if read_deadline is not None and read_deadline.at is not None and time.monotonic() >= read_deadline.at:
+                yield read_deadline
+                return
+            pending = asyncio.ensure_future(
+                read_deadline.pull(iterator) if read_deadline is not None else anext(iterator))
+            if read_deadline is not None:
+                read_deadline.pending = pending
             deadline = loop.time() + interval
             while True:
                 remaining = max(0, deadline - loop.time())
                 # Detached producers have no disconnect observer to poll. A
                 # ready upstream still wakes asyncio.wait immediately.
                 timeout = remaining if request is None else min(0.5, remaining)
+                cutoff = read_deadline.at if read_deadline is not None else None
+                if cutoff is not None:
+                    available = cutoff - time.monotonic()
+                    if available <= 0:
+                        yield read_deadline
+                        return
+                    timeout = min(timeout, available)
                 # Do not retain either wait set: a finished Task owns its result.
-                if (await asyncio.wait({pending}, timeout=timeout))[0]:
+                ready = bool((await asyncio.wait({pending}, timeout=timeout))[0])
+                if cutoff is not None and time.monotonic() >= cutoff:
+                    yield read_deadline
+                    return
+                if ready:
                     try:
                         item = pending.result()
                     except StopAsyncIteration:
                         return
                     pending = None
+                    if read_deadline is not None:
+                        read_deadline.pending = None
                     try:
                         yield item
                     finally:
@@ -351,10 +421,13 @@ async def with_heartbeats(source: AsyncIterable, request: Optional[Any]=None, in
                     deadline = loop.time() + interval
     finally:
         if pending is not None:
-            if not pending.done():
+            if not pending.done() and not (read_deadline is not None and read_deadline.cancel_requested):
                 pending.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await pending
+            pending = None  # don't retain a late result through a slow close
+        if read_deadline is not None:
+            read_deadline.pending = None
         close = getattr(iterator, "aclose", None)
         if close is not None:
             # 清理期间可能再来一次取消（外层超时叠加/停机 gather）：
@@ -365,8 +438,9 @@ async def with_heartbeats(source: AsyncIterable, request: Optional[Any]=None, in
 
 async def keepalive_sse(source: AsyncIterable, request: Optional[Any] = None,
                         interval: Optional[float] = None, *,
-                        heartbeat_frame: str = HEARTBEAT_FRAME) -> AsyncIterator:
-    events = with_heartbeats(source, request, interval)
+                        heartbeat_frame: str = HEARTBEAT_FRAME,
+                        read_deadline: StreamReadDeadline | None = None) -> AsyncIterator:
+    events = with_heartbeats(source, request, interval, read_deadline=read_deadline)
     started = False
     try:
         yield heartbeat_frame
@@ -393,7 +467,10 @@ def _sse_json_error(payload: bytes) -> bytes:
 
 async def prepare_sse(operation: Callable, request: Optional[Any],
                       error_body: Optional[Callable], on_error: Optional[Callable], *,
-                      error_first: bool = False) -> StreamingResponse:
+                      error_first: bool = False,
+                      setup_deadline_message: Callable[[Response], str | None] | None = None,
+                      setup_connection: ClientConnection | None = None,
+                      ) -> StreamingResponse:
     """Keep native Gemini preparation and first-reply retries alive.
 
     快窗口（_FAST_ERROR_WINDOW，250ms）：上游立即拒绝（DNS 失败/401/429 等
@@ -404,27 +481,50 @@ async def prepare_sse(operation: Callable, request: Optional[Any],
     # ManagedStreamingResponse 依赖 admission → proxy_resolver 链，保持惰性
     # 导入让 streaming 维持轻量（close_setup_task 只需要 fastapi 的类）。
     from admission import ManagedStreamingResponse
+    from native_sse import NativeSSEDeadlineReceipt, NativeSSEReceiptResponse
     from retry_policy import bounded_sse_advisory
 
     _FAST_ERROR_WINDOW = 0.25
 
     setup = asyncio.create_task(operation())
 
+    def setup_peer_lost(gone: bool) -> None:
+        if gone and not setup.done():
+            # The observed peer loss owns one cancellation, independent of
+            # an attempt timer that may already be unwinding the same read.
+            setup.cancel()
+
+    def stop_watching_setup() -> None:
+        if setup_connection is not None and setup_peer_lost in setup_connection.listeners:
+            setup_connection.listeners.remove(setup_peer_lost)
+
+    if setup_connection is not None:
+        setup_connection.listen(setup_peer_lost)
+
     async def cleanup():
+        stop_watching_setup()
         await close_setup_task(setup, join=True)
 
     try:
         done, _ = await asyncio.wait({setup}, timeout=_FAST_ERROR_WINDOW)
-        if done:
+        if done and (setup_connection is None or not setup_connection.disconnected):
+            stop_watching_setup()
             return setup.result()
     except BaseException:
+        stop_watching_setup()
         await close_setup_task(setup)
         raise
+
+    receipt = NativeSSEDeadlineReceipt(setup_connection)
 
     async def frames():
         try:
             response = await setup
             if isinstance(response, StreamingResponse):
+                if isinstance(response, NativeSSEReceiptResponse):
+                    # Only this outer ASGI sender runs; the selected inner
+                    # response's body/cleanup still have their original owner.
+                    receipt.adopt(response.deadline_receipt)
                 async for frame in response.body_iterator:
                     yield frame
             else:
@@ -440,13 +540,20 @@ async def prepare_sse(operation: Callable, request: Optional[Any],
                     advisory += f": retry-after {retry_after}\n"
                 comments = advisory.encode("ascii")
                 frame = _sse_json_error(error_body(response))
-                yield frame + comments + b"\n" if error_first and comments else comments + frame
+                wire = frame + comments + b"\n" if error_first and comments else comments + frame
+                if setup_deadline_message is not None and (message := setup_deadline_message(response)) is not None:
+                    receipt.stage(wire, message)
+                yield wire
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             on_error()
             yield _sse_json_error(error_body(exc))
 
-    return ManagedStreamingResponse(
-        keepalive_sse(frames(), request, heartbeat_frame=GEMINI_HEARTBEAT_FRAME),
-        media_type="text/event-stream", headers=SSE_NO_BUFFER_HEADERS, cleanup=cleanup)
+    body = keepalive_sse(frames(), request, heartbeat_frame=GEMINI_HEARTBEAT_FRAME)
+    options = dict(media_type="text/event-stream", headers=SSE_NO_BUFFER_HEADERS, cleanup=cleanup)
+    if setup_deadline_message is not None or setup_connection is not None:
+        # Transfer peer watching at actual ASGI entry, with no await between
+        # removing the setup listener and installing the existing sender's.
+        return NativeSSEReceiptResponse(body, deadline_receipt=receipt, before_stream=stop_watching_setup, **options)
+    return ManagedStreamingResponse(body, **options)

@@ -412,7 +412,7 @@ def base_body(**overrides):
 
 class ClaudeCompletionLogTests(unittest.IsolatedAsyncioTestCase):
     def _request(self, body):
-        namespace = SimpleNamespace(json=mock.AsyncMock(return_value=body),
+        namespace = SimpleNamespace(body=mock.AsyncMock(return_value=json.dumps(body).encode("utf-8")),
                                     headers={}, query_params={})
         namespace.app = SimpleNamespace()
         return namespace

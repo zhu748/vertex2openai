@@ -213,7 +213,9 @@ class ClaudeRouteContractTests(unittest.IsolatedAsyncioTestCase):
         from fastapi.responses import JSONResponse
 
         tool = {"type": "web_search_20250305", "name": "web_search", "max_uses": 3}
-        request = SimpleNamespace(json=mock.AsyncMock(return_value=claude_body(tools=[tool])), headers={})
+        body = claude_body(tools=[tool])
+        request = SimpleNamespace(body=mock.AsyncMock(return_value=json.dumps(body).encode("utf-8")),
+                                  json=mock.AsyncMock(return_value=body), headers={})
         with (mock.patch.object(claude_api, "_available_models", mock.AsyncMock(return_value=[])),
               mock.patch.object(claude_api, "call_upstream",
                                 mock.AsyncMock(return_value=JSONResponse(content={}))) as generate,
@@ -236,7 +238,7 @@ class ClaudeRouteContractTests(unittest.IsolatedAsyncioTestCase):
             body = claude_body(messages=[{"role": "user", "content": [{
                 "type": "tool_result", "tool_use_id": "t", "content": invalid
             }]}])
-            request = SimpleNamespace(json=mock.AsyncMock(return_value=body))
+            request = SimpleNamespace(body=mock.AsyncMock(return_value=json.dumps(body).encode("utf-8")))
             with self.subTest(invalid=invalid), \
                  mock.patch.object(claude_api, "_available_models", mock.AsyncMock(return_value=[])), \
                  mock.patch.object(claude_api, "call_upstream", mock.AsyncMock()) as call:

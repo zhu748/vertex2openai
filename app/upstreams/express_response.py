@@ -19,7 +19,7 @@ from message_processing import (
     safety_ratings_presentation,
     iter_giant_content,
     logprobs_payload_from_candidate,
-    sdk_ordinary_part_fields,
+    sdk_chat_part,
     parse_gemini_response_for_reasoning_and_content,
 )
 from prefill import PrefillDeduper, strip_prefill_overlap
@@ -38,7 +38,7 @@ from thought_signatures import (
     publish_tool_call_signatures,
     stage_tool_call_id,
     ordinary_part_metadata,
-    signature_bytes,
+    mark_partial_projection,
     thought_signature_extra,
 )
 
@@ -169,6 +169,7 @@ class ToolCallIndexer:
         self._next: Dict[int, int] = {}
         self._seen_tool_calls: set[int] = set()
         self.signature_origins: dict = {}
+        self.partial_projection: set[int] = set()
         self._ordinary_parts: Dict[int, list] = {}
         self._part_order: Dict[int, list] = {}
 
@@ -242,6 +243,7 @@ def _build_chunk_payload(
         tool_call_deltas = []
         ordinary_metadata = []
         part_order = []
+        partial_projection = False
         ordinary_signature = None
         ordinary_signature_kind = None
         if (
@@ -250,10 +252,9 @@ def _build_chunk_payload(
             and candidate.content.parts
         ):
             for part in candidate.content.parts:
-                fc = sdk_function_call(part)
-                sig = signature_bytes(part, fc)
+                fc, sig, fields, omitted = sdk_chat_part(part)
+                partial_projection |= omitted
                 if fc is None:
-                    fields = sdk_ordinary_part_fields(part, sig)
                     if fields is None:
                         continue
                     kind, text_value = fields
@@ -361,6 +362,13 @@ def _build_chunk_payload(
             google_extra["part_order"] = order_to_emit
         if google_extra:
             delta_payload["extra_content"] = {"google": google_extra}
+        # An empty finish frame can arrive later than the omitted Part. Keep a
+        # byte-free, candidate-local fence in the authoritative final snapshot.
+        if indexer and partial_projection:
+            indexer.partial_projection.add(output_index)
+        if ((not indexer and partial_projection)
+                or (indexer and openai_finish_reason and output_index in indexer.partial_projection)):
+            delta_payload["extra_content"] = mark_partial_projection(delta_payload.get("extra_content"))
 
     if not delta_payload and openai_finish_reason is None:
         delta_payload["content"] = ""

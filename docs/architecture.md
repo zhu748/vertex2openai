@@ -50,6 +50,7 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
 | `app/media_tasks.py` | 有界线程任务入口；将包含图片处理的同步请求准备移出事件循环 |
 | `app/json_encoding.py` | 大字符串的有界 JSON 转义/UTF-8 编码；大图片整包响应保持 JSONResponse 的状态、响应头与消息体语义 |
 | `app/thought_signatures.py`、`app/signature_store.py`、`app/signature_origin.py` | 思考签名编码与回放；有界 TTL/LRU 保存来源摘要及拓扑，冲突不选择最后写入者 |
+| `app/tool_history.py`、`app/parallel_result_order.py` | 两条转译通道共用的工具历史遍历、调用 ID 关联与并行结果排序 |
 | `app/prefill.py` | 消息注入、预填充兼容、标签守卫与输出去重 |
 | `app/api_helpers.py` | SDK 调用与重试编排；`SDKGeneration` 管理单次请求、流式与非流式交付 |
 | `app/retry_policy.py`、`app/streaming.py` | 重试配置、可重试性、等待、断连检查和流式心跳 |
@@ -81,7 +82,9 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
 这些对象只服务一次请求，不注册为全局单例，也不拥有共享连接池的关闭权限。
 
 `create_gemini_prompt()` 只负责角色分流和轮次组装：工具结果、assistant 工具调用、
-普通消息分别由独立函数转换，最后统一合并相邻轮次。签名和 Part 顺序规则仍在各自转换函数中。
+普通消息分别由独立函数转换，最后统一合并相邻轮次。Express 与 Cookie 都用
+`tool_history.gemini_history_with_ids()` 遍历工具历史，并用 `parallel_result_order.order_parallel_results()`
+把紧邻、完整且唯一匹配的结果批次排回实际调用顺序；不会猜测不完整或不匹配的批次，也不改输入历史。
 
 已有的 `proxy_resolver` 公共解析入口和 `api_helpers` 响应转换入口以显式导入方式保留，
 避免现有调用方随内部拆分失效；新增内部调用优先引用实际归属模块。

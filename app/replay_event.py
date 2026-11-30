@@ -1,22 +1,27 @@
 """Inspect one complete SSE frame for buffering or protocol conversion."""
 import json
 from itertools import chain
+from typing import TypeVar
+
+
+_WireFrame = TypeVar("_WireFrame", str, bytes)
 
 
 def _lines(text):
     """Yield (start, end, next_start), recognizing only SSE's CR, LF and CRLF."""
+    cr_token, lf_token = (b"\r", b"\n") if isinstance(text, bytes) else ("\r", "\n")
     start, size = 0, len(text)
-    cr, lf = text.find("\r"), text.find("\n")
+    cr, lf = text.find(cr_token), text.find(lf_token)
     while start < size:
         if cr != -1 and (lf == -1 or cr < lf):
             end = cr
             after = cr + (2 if lf == cr + 1 else 1)
-            cr = text.find("\r", after)
+            cr = text.find(cr_token, after)
             if lf == end + 1:
-                lf = text.find("\n", after)
+                lf = text.find(lf_token, after)
         elif lf != -1:
             end, after = lf, lf + 1
-            lf = text.find("\n", after)
+            lf = text.find(lf_token, after)
         else:
             end = after = size
         yield start, end, after
@@ -25,25 +30,53 @@ def _lines(text):
 
 def _append_lines(parts, raw, start, end):
     if start < end:
-        # Cutting out an ID can put two formerly separate bare endings next
+        # Cutting out a control line can put two formerly separate bare endings next
         # to each other (CR + LF). Keep both logical lines on the wire.
-        if parts and parts[-1].endswith("\r") and raw[start] == "\n":
-            parts.append("\n")
-        parts.append(raw[start:end])
+        if isinstance(raw, bytes):
+            if parts and parts[-1][-1] == 13 and raw[start] == 10:
+                parts.append(b"\n")
+            # Join selected immutable ranges once, even for a giant data line.
+            parts.append(memoryview(raw)[start:end])
+        else:
+            if parts and parts[-1].endswith("\r") and raw[start] == "\n":
+                parts.append("\n")
+            parts.append(raw[start:end])
 
 
-def data_only_frame(raw: str) -> str:
-    """Remove SSE control lines, preserving the exact data values and dispatch."""
+def data_only_frame(raw: _WireFrame) -> _WireFrame:
+    """Project native SSE to the pinned SDK's JSON-only data view."""
+    field, colon, prefix, empty, heartbeat = (b"data", b"data:", b"data: ", b"", b"\n\n") if isinstance(raw, bytes) else (
+        "data", "data:", "data: ", "", "\n\n")
     parts = []
+    keep_from = 0
+    data_fields = 0
+    empty_field = False
     for start, end, after in _lines(raw):
-        if start == end or raw.startswith("data: ", start, end):
-            _append_lines(parts, raw, start, after)
-        elif raw.startswith("data:", start, end) or (end == start + 4 and raw.startswith("data", start)):
+        if start == end:
+            continue
+        if raw.startswith(prefix, start, end):
+            data_fields += 1
+            empty_field = end == start + len(prefix)
+            continue
+        _append_lines(parts, raw, keep_from, start)
+        if raw.startswith(colon, start, end) or (end == start + 4 and raw.startswith(field, start)):
             # The pinned SDK only recognizes "data: ". A missing colon or
             # optional separator space changes no part of the SSE field value.
-            parts.append("data: ")
-            _append_lines(parts, raw, min(start + 5, end), after)
-    return "".join(parts)
+            parts.append(prefix)
+            keep_from = min(start + 5, end)
+            data_fields += 1
+            empty_field = end == keep_from
+        else:
+            keep_from = after
+    # The SDK tries to decode even an empty event as JSON. Only suppress the
+    # exact empty value: a newline joining two fields is already nonempty.
+    if data_fields == 1 and empty_field:
+        return heartbeat
+    # Standard provider frames (including large inline data) need no copy.
+    if not keep_from:
+        return raw
+    _append_lines(parts, raw, keep_from, len(raw))
+    return empty.join(parts)
 
 
 class ReplayEvent:

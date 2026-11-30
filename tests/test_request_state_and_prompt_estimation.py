@@ -17,7 +17,7 @@ from models import OpenAIRequest
 from resumable import DetachedRequest
 from routes import chat_api
 from runtime_state import app_state
-from usage import messages_prompt_text
+from usage import estimate_token_count, messages_prompt_fragments, messages_prompt_text
 
 
 class RequestStateFallbackTests(unittest.TestCase):
@@ -129,9 +129,35 @@ class PromptEstimationTests(unittest.TestCase):
         ]
         request = OpenAIRequest(model="gemini-3.6-flash", messages=messages)
         expected = '你好\n世界\n{"city": "Shanghai"}'
-        self.assertEqual(messages_prompt_text(request.messages), expected)
-        self.assertEqual(messages_prompt_text(messages), expected)
-        self.assertNotIn("hidden", messages_prompt_text(request.messages))
+        for history in (request.messages, messages):
+            self.assertEqual(messages_prompt_text(history), expected)
+            self.assertEqual("".join(messages_prompt_fragments(history)), expected)
+
+    def test_fragments_keep_every_empty_boundary_and_underlying_string_text(self):
+        class TextWithOverrides(str):
+            def __str__(self):
+                raise AssertionError("the join does not call __str__")
+
+            def __len__(self):
+                raise AssertionError("the join does not call __len__")
+
+            def isascii(self):
+                raise AssertionError("the join does not call isascii")
+
+        messages = [
+            SimpleNamespace(
+                content=[{"type": "text", "text": ""}, {"type": "text", "text": TextWithOverrides("汉a")}],
+                tool_calls=[{"function": {"arguments": ""}}, {"function": {"arguments": {"ignored": True}}},
+                            {"function": {"arguments": TextWithOverrides("{}")}}],
+            ),
+            {"content": None, "reasoning_content": "not prompt text"},
+            {"content": ""},
+        ]
+        fragments = list(messages_prompt_fragments(messages))
+        self.assertEqual(fragments, ["", "\n", "汉a", "\n", "", "\n", "{}", "\n", ""])
+        self.assertTrue(all(type(piece) is str for piece in fragments))
+        self.assertEqual("".join(fragments), messages_prompt_text(messages))
+        self.assertEqual(estimate_token_count(fragments), estimate_token_count(messages_prompt_text(messages)))
 
 
 if __name__ == "__main__":

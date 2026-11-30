@@ -12,12 +12,13 @@ from starlette.requests import ClientDisconnect
 
 import config
 import middleware
+import responses_protocol
 from admission import ManagedStreamingResponse, generation_limiter
 from auth import get_api_key
 from main import app
 from request_ingress import ingress_budget
 from routes import chat_api, responses_api
-from test_schema_contract_fidelity import SchemaRouteHarness
+from test_schema_contract_fidelity import SchemaRouteHarness, property_of
 
 
 PATH = "/v1/responses"
@@ -91,7 +92,125 @@ def responses_asgi(body, send, disconnected):
                 "client": ("offline", 0), "server": ("offline", 0)}, receive, send)
 
 
+class ResponsesTextTests(unittest.TestCase):
+    def test_exact_ascii_alone_skips_surrogate_check_and_returns_original_text(self):
+        class Text(str):
+            def isascii(self):
+                raise AssertionError("do not call a subclass override")
+
+        for value, scanned in (("", False), ("Local action items", False), ("Note: 已核对。🌱", True),
+                               ("会议纪要。", True), (Text("Original subclass"), True)):
+            with self.subTest(value=value, kind=type(value).__name__), patch.object(
+                responses_protocol, "SURROGATE_RE", wraps=responses_protocol.SURROGATE_RE
+            ) as check:
+                result = responses_protocol._text(value, "input", maximum=len(value))
+                self.assertIs(result, value)
+                if scanned:
+                    check.search.assert_called_once_with(value)
+                else:
+                    check.search.assert_not_called()
+
+    def test_length_and_required_text_checks_still_precede_surrogate_check(self):
+        with patch.object(responses_protocol, "SURROGATE_RE", wraps=responses_protocol.SURROGATE_RE) as check:
+            with self.assertRaisesRegex(responses_protocol.ResponsesRequestError, "must be a valid string"):
+                responses_protocol._text("计划", "input", maximum=1)
+            with self.assertRaisesRegex(responses_protocol.ResponsesRequestError, "must not be empty"):
+                responses_protocol._text("", "input", nonempty=True)
+            check.search.assert_not_called()
+
+
 class ResponsesWireTests(SchemaRouteHarness):
+    async def test_invalid_function_schemas_fail_before_sse_or_upstream(self):
+        examples = (
+            ({"type": "object", "properties": {"shade": {"$ref": "#/$defs/Missing"}}}, "#/$defs/Missing"),
+            ({"type": "object", "properties": {"shades": {"type": "array",
+              "items": [{"type": "string"}, {"type": "integer"}]}}}, "positional tuple items"),
+        )
+        with patch.object(responses_api, "call_upstream", new_callable=AsyncMock) as upstream:
+            for schema, error in examples:
+                with self.subTest(error=error):
+                    reply = await self.client.post(PATH, json=request(
+                        tools=[{**TOOLS[0], "parameters": schema}], stream=True))
+                    self.assertEqual(reply.status_code, 400, reply.text)
+                    self.assertTrue(reply.headers["content-type"].startswith("application/json"))
+                    self.assertIn(error, reply.json()["error"]["message"])
+            upstream.assert_not_awaited()
+        self.assertEqual(self.sent, [])
+
+    async def test_valid_function_schema_reference_reaches_both_wires(self):
+        schema = {"type": "object", "properties": {"shade": {"$ref": "#/$defs/Shade"}},
+                  "$defs": {"Shade": {"type": "string", "enum": ["blue", "gold"]}}}
+        for channel in ("api_key", "web_proxy"):
+            with self.subTest(channel=channel):
+                self.channel = channel
+                self.sent.clear()
+                reply = await self.client.post(PATH, json=request(
+                    tools=[{**TOOLS[0], "parameters": schema}], stream=True))
+                self.assertEqual(reply.status_code, 200, reply.text)
+                envelope = event_list(reply.text)[-1]["response"]
+                self.assertEqual(envelope["tools"][0]["parameters"], schema)
+                sent, = self.sent
+                tools = sent.get("variables", sent)["tools"]
+                wire = tools[0]["functionDeclarations"][0]["parameters"]
+                self.assertEqual(property_of(wire, "shade"), {"type": "STRING", "enum": ["blue", "gold"]})
+
+    async def test_named_choice_selects_only_the_second_declared_function_on_both_wires(self):
+        name = TOOLS[0]["name"]
+        tools = [{**TOOLS[0], "name": "list_colors"}, TOOLS[0]]
+        choice = {"type": "function", "name": name}
+        for self.channel in ("api_key", "web_proxy"):
+            with self.subTest(channel=self.channel):
+                self.sent.clear()
+                call_id = f"named-color-{self.channel}"
+                self.reply = assistant(call_id, shade="gold")
+                reply = await self.client.post(PATH, json=request(
+                    model="gemini-2.5-flash", tools=tools, tool_choice=choice))
+                self.assertEqual(reply.status_code, 200, reply.text[:360])
+                sent, = self.sent
+                wire = sent.get("variables", sent)
+                declarations = [fn["name"] for group in wire["tools"] for fn in group["functionDeclarations"]]
+                self.assertEqual(declarations, ["list_colors", name])
+                config = wire["toolConfig"]["functionCallingConfig"]
+                self.assertEqual(config["mode"], "ANY")
+                self.assertEqual(config.get("allowedFunctionNames", config.get("allowed_function_names")), [name])
+
+                envelope = reply.json()
+                self.assertEqual((envelope["status"], envelope["tool_choice"]), ("completed", choice))
+                item, = envelope["output"]
+                self.assertEqual((item["type"], item["status"], item["call_id"], item["name"]),
+                                 ("function_call", "completed", call_id, name))
+                self.assertEqual(json.loads(item["arguments"]), {"shade": "gold"})
+                self.assertTrue(item["id"].startswith("fc_"))
+                self.assertNotEqual(item["id"], call_id)
+
+    async def test_large_ascii_and_unicode_tool_history_keeps_results_on_both_wires(self):
+        history, results = [], []
+        for index in range(48):
+            call_id = f"note_{index}"
+            output = ("The review owner checked the release calendar and recorded the next checkpoint. " * 18)
+            if index % 3 == 0:
+                output += "复核会议纪要。🌱"
+            history.extend([
+                {"role": "user", "content": f"Read the checkpoint for project note {index}."},
+                {"type": "function_call", "call_id": call_id, "name": TOOLS[0]["name"], "arguments": "{}"},
+                {"type": "function_call_output", "call_id": call_id, "output": output},
+            ])
+            results.append((call_id, {"result": output}))
+        history.append({"role": "user", "content": "汇总已经确认的事项。"})
+        body = request(model="gemini-2.5-flash", input=history)
+        self.assertGreater(len(json.dumps(body).encode()), responses_api._PARSE_INLINE_BYTES)
+        self.reply = {"text": "已核对。"}
+        for self.channel in ("api_key", "web_proxy"):
+            with self.subTest(channel=self.channel):
+                self.sent.clear()
+                reply = await self.client.post(PATH, json=body)
+                self.assertEqual(reply.status_code, 200, reply.text[:160])
+                self.assertEqual(reply.json()["output"][0]["content"][0]["text"], "已核对。")
+                sent, = self.sent
+                parts = calls_in_wire(sent, "functionResponse")
+                self.assertEqual([(part["functionResponse"]["id"], part["functionResponse"]["response"])
+                                  for part in parts], results)
+
     async def test_text_and_real_tool_roundtrip_over_express_and_cookie(self):
         for channel in ("api_key", "web_proxy"):
             self.channel = channel

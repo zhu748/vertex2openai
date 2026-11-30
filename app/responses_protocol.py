@@ -62,8 +62,10 @@ def _fields(obj, allowed, param):
 
 
 def _text(value, param, *, nonempty=False, maximum=None):
+    # Exact built-in ASCII strings cannot contain surrogate code points.
     if (not isinstance(value, str) or (nonempty and not value)
-            or (maximum is not None and len(value) > maximum) or SURROGATE_RE.search(value)):
+            or (maximum is not None and len(value) > maximum)
+            or (not (type(value) is str and value.isascii()) and SURROGATE_RE.search(value))):
         _field_error(param, "must be a valid string" + (" and must not be empty" if nonempty else ""))
     return value
 

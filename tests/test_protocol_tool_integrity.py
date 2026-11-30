@@ -265,9 +265,10 @@ class ClaudeRouteErrors(unittest.IsolatedAsyncioTestCase):
     async def test_bad_nonstream_tool_reply_is_an_anthropic_502(self):
         body = {"model": MODEL, "max_tokens": 10, "messages": [{"role": "user", "content": "x"}]}
         response = JSONResponse({"choices": [{"message": {"tool_calls": [call('not-json')]}, "finish_reason": "tool_calls"}]})
+        request = SimpleNamespace(body=mock.AsyncMock(return_value=json.dumps(body).encode("utf-8")))
         with mock.patch.object(claude_api, "_available_models", mock.AsyncMock(return_value=[])), \
                 mock.patch.object(claude_api, "call_upstream", mock.AsyncMock(return_value=response)):
-            result = await claude_api.claude_messages(SimpleNamespace(json=mock.AsyncMock(return_value=body)), "offline")
+            result = await claude_api.claude_messages(request, "offline")
         self.assertEqual(result.status_code, 502)
         self.assertEqual(json.loads(result.body)["error"]["type"], "api_error")
 

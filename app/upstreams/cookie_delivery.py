@@ -43,6 +43,8 @@ from signature_destination import UNQUALIFIED, note_accepted_destination
 from signature_origin import OriginBatch, is_unrestorable_tool_terminal, publish_completed_origins
 from prefill import PrefillDeduper, strip_prefill_overlap
 from request_tracking import (
+    current_trace,
+    record_usage,
     upstream_attempt,
     upstream_chunk,
 )
@@ -62,11 +64,13 @@ from streaming import HEARTBEAT, HEARTBEAT_FRAME, with_heartbeats
 from tool_policy import requires_tool_call
 from thought_signatures import (
     ordinary_part_metadata,
+    mark_partial_projection,
     thought_signature_extra,
 )
 from upstream_errors import create_openai_error_response, extract_upstream_error
 from upstreams.cookie_response import (
     BODY_EVENT_TYPES,
+    FILE_LINK_PROJECTION,
     CompleteTextObjectCursor,
     RawSampler,
     apply_wire_signature,
@@ -86,11 +90,12 @@ from upstreams.cookie_transport import (
     stream_events,
 )
 from usage import (
+    NATIVE_USAGE_COUNTERS,
     estimate_usage,
     make_usage_chunk,
     map_usage,
     merge_usage_metadata,
-    messages_prompt_text,
+    messages_prompt_fragments,
 )
 
 _THINKING_RUNAWAY_HINT = (
@@ -276,9 +281,9 @@ def _final_usage(
     usage_meta: Optional[dict], request_obj: "OpenAIRequest",
     completion_text: str | Iterable[str], reasoning_text: str = "",
 ) -> dict:
-    """Prefer provider usage; only consume completion fragments if estimating."""
+    """Prefer provider usage; only walk text fragments if estimating."""
     if usage_meta is None and app_state.get_setting("usage_estimation", False):
-        prompt = messages_prompt_text(getattr(request_obj, "messages", None) or [])
+        prompt = messages_prompt_fragments(getattr(request_obj, "messages", None) or [])
         if reasoning_text:
             fragments = (completion_text,) if isinstance(completion_text, str) else completion_text
             completion_text = chain(fragments, ("\n", reasoning_text))
@@ -286,6 +291,13 @@ def _final_usage(
         if estimated["total_tokens"]:
             return estimated
     return map_usage(usage_meta)
+
+
+def _has_traced_chat_usage(metadata: dict | None) -> bool:
+    """Only normalized provider counters, including explicit zero, are measured."""
+    trace = current_trace.get()
+    return bool(metadata and trace and trace.data["path"] == "/v1/chat/completions"
+                and any(key in metadata for key in NATIVE_USAGE_COUNTERS.values()))
 
 
 def _stream_usage_fragments(prefix: str, ordinary: list) -> Iterator[str]:
@@ -412,6 +424,7 @@ async def _collect_full_response(
             text_pieces: list[str] = []
             thought_pieces: list[str] = []
             ordinary_metadata, part_order, signature_extra = [], [], None
+            partial_projection = partial_file_link = False
 
             # 拉取式游标：生成器形态在 yield 挂起期间其帧局部会把解析出的
             # 巨型 dict（含整份 base64）钉到本对象消费完之后，del 也无济于事；
@@ -444,6 +457,9 @@ async def _collect_full_response(
                         pieces = thought_pieces if et in ("thought", "thought_image") else text_pieces
                         pieces.append(data)
                         _record_output_slot(ordinary_metadata, part_order, et, data)
+                    elif et == "unprojected_native_part":
+                        partial_projection = True
+                        partial_file_link |= data == FILE_LINK_PROJECTION
                     elif et == "thought_signature":
                         signature = apply_wire_signature(data, ordinary_metadata, part_order)
                         if signature:
@@ -499,8 +515,12 @@ async def _collect_full_response(
                 }
 
             require_finish_reason(finish_raw)
-            if signature_extra:
+            if signature_extra is not None or partial_file_link:
+                if signature_extra is None:
+                    signature_extra = {"google": {}}
                 signature_extra["google"]["ordinary_parts"] = ordinary_metadata
+            if partial_projection:
+                signature_extra = mark_partial_projection(signature_extra)
             return {
                 "kind": "ok",
                 "extra_content": signature_extra,
@@ -655,6 +675,7 @@ class _StreamAttemptState:
         self.got_tool_call = False
         self.got_wire_signature = False  # 是否收到过 thoughtSignature 事件
         self.tool_call_index = 0
+        self.partial_projection = self.partial_file_link = False
         self.signature_origin = OriginBatch(gen.request_obj._signature_output_prefix)
         self.ordinary_metadata = []
         self.part_order = []
@@ -833,6 +854,11 @@ async def _stream_attempt_frames(gen: "CookieGeneration", events: AsyncIterator,
             st.tool_call_index += 1
             st.got_tool_call = True
 
+        elif status == "unprojected_native_part":
+            st.partial_projection = True
+            st.partial_file_link |= data == FILE_LINK_PROJECTION
+            st.signature_origin.reject_topology()
+
         elif status == "thought_signature":
             # extract_events emits a part's signature immediately after its
             # source. A filtered thought has no visible slot to attach to.
@@ -974,7 +1000,8 @@ async def _finalize_cookie_stream(gen: "CookieGeneration", st: _StreamAttemptSta
         credential_manager.record_cookie_success(
             gen.account_id, credential=gen.record
         )
-        if st.ordinary_metadata and (st.got_tool_call or st.got_wire_signature):
+        extra = None
+        if st.ordinary_metadata and (st.got_tool_call or st.got_wire_signature or st.partial_file_link):
             google = {
                 "ordinary_parts": list(st.ordinary_metadata),
                 "part_order": list(st.part_order),
@@ -990,7 +1017,11 @@ async def _finalize_cookie_stream(gen: "CookieGeneration", st: _StreamAttemptSta
             if last_signed:
                 google["thought_signature"] = last_signed["thought_signature"]
                 google["thought_signature_part"] = last_signed["kind"]
-            yield _choice_frame(gen, extra_content={"google": google})
+            extra = {"google": google}
+        if st.partial_projection:
+            extra = mark_partial_projection(extra)
+        if extra:
+            yield _choice_frame(gen, extra_content=extra)
         finish_reason = map_finish_reason_to_openai(st.finish_raw, has_tool_calls=st.got_tool_call)
         yield _choice_frame(gen, finish_reason=finish_reason)
     else:
@@ -1028,6 +1059,10 @@ async def _finalize_cookie_stream(gen: "CookieGeneration", st: _StreamAttemptSta
         st.signature_origin.finish_plain_parts(st.ordinary_metadata, st.part_order, finish_reason=finish_reason,
                                                stage_origin=gen.request_obj._stage_signature_origin,
                                                destination=destination)
+    if _has_traced_chat_usage(st.usage_meta):
+        # This attempt reached its normal terminal. The SSE usage chunk is
+        # optional, but measured usage is upstream trace evidence either way.
+        record_usage(usage if gen.want_usage else map_usage(st.usage_meta))
     yield "data: [DONE]\n\n"
 
     elapsed = time.time() - gen.start_time
@@ -1151,6 +1186,7 @@ class _WholeBodyState:
     safety_html: str = ""
     tool_calls: list = field(default_factory=list)
     partial_response_call: bool = False
+    partial_projection: bool = False
     ordinary_metadata: list = field(default_factory=list)
     part_order: list = field(default_factory=list)
     message_extra: Optional[dict] = None
@@ -1198,6 +1234,8 @@ def _apply_whole_body_event(gen: "CookieGeneration", st: _WholeBodyState, event_
         else:
             st.text_pieces.append(data)
         _record_output_slot(st.ordinary_metadata, st.part_order, event_type, data)
+    elif event_type == "unprojected_native_part":
+        st.partial_projection = True
     elif event_type == "responses_discard_direct":
         _discard_responses_direct_text(st)
     elif event_type == "responses_partial_call":
@@ -1386,6 +1424,8 @@ def _assemble_whole_response(gen: "CookieGeneration", st: _WholeBodyState) -> "R
         google["ordinary_parts"] = st.ordinary_metadata
         if st.tool_calls:
             google["part_order"] = st.part_order
+    if st.partial_projection:
+        st.message_extra = mark_partial_projection(st.message_extra)
     if st.message_extra:
         message_obj["extra_content"] = st.message_extra
 
@@ -1410,6 +1450,10 @@ def _assemble_whole_response(gen: "CookieGeneration", st: _WholeBodyState) -> "R
         publish_completed_origins(gen.request_obj._signature_output_prefix, payload["choices"],
                                   stage_origin=gen.request_obj._stage_signature_origin,
                                   destination=gen.signature_destination)
+    elif not gen.is_image and _has_traced_chat_usage(st.usage_meta):
+        # Private to this buffered rendering; nothing is recorded until its
+        # order selection and rendering reach the normal terminal.
+        response._cookie_measured_usage = usage
     return response
 
 
@@ -1441,7 +1485,7 @@ async def _collect_with_tool_fallback(
             if st.api_error is not None:
                 st.api_error_hint = hint
             if (fallback_body is None or not st.tool_rejection or retry_after_seconds(st.api_error_hint) or st.part_order
-                    or st.partial_response_call or st.got_thought or st.message_extra or st.finish_raw or st.blocked_msg):
+                    or st.partial_response_call or st.partial_projection or st.got_thought or st.message_extra or st.finish_raw or st.blocked_msg):
                 return None, st, decoder
         elif (fallback_body is None or response_requests_delay(response)
               or not is_native_tool_error_response(response.status_code, response.text)):
@@ -1609,6 +1653,8 @@ async def deliver_buffered_frames(gen: "CookieGeneration") -> AsyncIterator[str]
                     publish_completed_origins(gen.request_obj._signature_output_prefix, payload["choices"],
                                               stage_origin=gen.request_obj._stage_signature_origin,
                                               destination=gen.signature_destination)
+                    if (measured := getattr(result, "_cookie_measured_usage", None)) is not None:
+                        record_usage(measured)
                 yield frame
     except asyncio.CancelledError:
         raise

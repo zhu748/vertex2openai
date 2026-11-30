@@ -22,6 +22,7 @@ from response_validation import (
     FINISH_KNOWN,
     FINISH_TRUNCATING,
     ResponsesTextCallOwner,
+    has_native_tool_payload,
     sdk_function_call,
 )
 
@@ -263,6 +264,16 @@ class TextDecoder:
                 if self.finish_reason:
                     raise AntiTruncationError("抗截断：结束标记之后仍有输出。")
                 call = sdk_function_call(part, active=self.seen and not self.closed)
+                if self.response_owner is None and has_native_tool_payload(part):
+                    # Chat cannot project this native owner. Keep the fence
+                    # even when a contradictory text/private-call arm on the
+                    # same Part is suppressed by this decoder. Do not invent
+                    # payloads or expose a signature on generated text.
+                    if call is None and not part.text:
+                        out.append(part)
+                        continue
+                    out.append(part.model_copy(update={"text": None, "function_call": None, "inline_data": None,
+                                                       "file_data": None, "thought_signature": None}))
                 if call is not None:
                     text = self.call(call.name, call.args, getattr(call, "partial_args", None),
                                      getattr(call, "will_continue", None))

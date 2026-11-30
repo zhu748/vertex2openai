@@ -7,6 +7,7 @@ import httpx
 from fastapi.responses import JSONResponse
 
 from main import app
+from models import OpenAIRequest
 from resumable import ResumableStore
 from routes import chat_api
 
@@ -21,7 +22,6 @@ class ResumeIntegrityTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.client.aclose)
 
     def test_inline_and_streaming_encoders_select_the_same_canonical_generation(self):
-        from models import OpenAIRequest
         request = OpenAIRequest(model="m", messages=[{"role": "user", "content": '"你好" 🐈\n'}],
                                 metadata={"z": ["a", 0.5, True, None], "a": {"Z": 1}})
         self.assertEqual(chat_api._request_fingerprint(request, small=True),
@@ -55,6 +55,48 @@ class ResumeIntegrityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(upstream.await_count, 2)
         self.assertTrue(workers)
         self.assertNotIn(main_thread, workers)
+
+    async def test_dense_tool_history_replays_with_the_canonical_fingerprint(self):
+        messages = []
+        for index in range(48):
+            call_id = f"call_note_{index}"
+            messages.extend([
+                {"role": "user", "content": [{"type": "text", "text": f'Check note "{index}".\n'}]},
+                {"role": "assistant", "content": None, "tool_calls": [{
+                    "type": "function", "id": call_id,
+                    "function": {"name": "read_note", "arguments": f'{{"number":{index}}}'},
+                }]},
+                {"role": "tool", "tool_call_id": call_id, "content": (
+                    "The team reviewed the handoff and recorded the next checkpoint in the project calendar. " * 18
+                ) + "结论：继续核对。🌱"},
+            ])
+        messages.append({"role": "user", "content": "Summarize the remaining action items."})
+        body = {"model": "gemini-3.6-flash", "messages": messages,
+                "metadata": {"z": [True, None, False, -0.0], "a": {"source": "notes"}}}
+        reordered = dict(reversed(body.items()))
+        reordered["metadata"] = dict(reversed(body["metadata"].items()))
+        fingerprint = chat_api._request_fingerprint
+        expected = fingerprint(OpenAIRequest.model_validate(body), small=True)
+        observed = []
+
+        def observe(request):
+            digest = fingerprint(request)
+            observed.append(digest)
+            return digest
+
+        upstream = mock.AsyncMock(return_value=JSONResponse({"answer": "Local notes checked."}))
+        headers = {"X-Resumable": "true", "Idempotency-Key": "note-review"}
+        with (mock.patch.object(chat_api, "_call_upstream", upstream),
+              mock.patch.object(chat_api, "_request_fingerprint", side_effect=observe),
+              mock.patch.object(chat_api, "resumable_enabled", return_value=True)):
+            first = await self.client.post("/v1/chat/completions", headers=headers, json=body)
+            replay = await self.client.post("/v1/chat/completions", headers=headers, json=reordered)
+        self.assertEqual((first.status_code, replay.status_code), (200, 200))
+        self.assertEqual(observed, [expected, expected])
+        self.assertEqual(first.content, replay.content)
+        self.assertEqual(first.headers["x-resume-id"], replay.headers["x-resume-id"])
+        self.assertEqual(replay.headers["x-resumable-replay"], "1")
+        upstream.assert_awaited_once()
 
     async def test_explicit_reconnect_never_becomes_a_fresh_generation(self):
         from routes import gemini_native

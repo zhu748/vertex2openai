@@ -1,4 +1,4 @@
-"""Bounded, Claude-only fallback for thinking.display=omitted tool turns.
+"""Bounded, Claude-only fallback for explicitly hidden thinking in tool turns.
 
 The regular origin includes the visible thinking text. For explicit omission
 the Claude adapter can instead prove exactly the text and complete tool batch
@@ -36,8 +36,9 @@ _LENGTH_BYTES = 4
 _PUBLIC_FINISH = {"tool_calls": "tool_use", "length": "max_tokens", "content_filter": "refusal"}
 
 
-def _batch_key(scope, slots, shape):
-    return origins._hash(b"claude-omit-v1", scope, shape, *slots)
+def _batch_key(scope, slots, shape, *, disabled=False):
+    domain = b"claude-off-v1" if disabled else b"claude-omit-v1"
+    return origins._hash(domain, scope, shape, *slots)
 
 
 def _shape_field(hasher, piece):
@@ -79,12 +80,12 @@ def _unpack_slot(data, count, slot):
     return item if offset == len(data) else None
 
 
-def bind_omitted_claude_projection(request, metadata):
-    """Replay only a delivered projection in the same explicit display mode.
+def bind_omitted_claude_projection(request, metadata, *, disabled=False):
+    """Replay only a delivered projection in the same explicit suppression mode.
 
-    A currently omitted request does not silently treat an edited previous
-    visible thinking block as omitted. A hit must come from a Claude response
-    produced under the same omission policy. Standard origins are still safe
+    Do not silently treat an edited previous visible thinking block as hidden.
+    A hit must come from a Claude response produced under the same policy
+    (disabled or display=omitted). Standard origins are still safe
     when the client actually echoes its thinking block unchanged.
     """
     scope = _scope(metadata)
@@ -98,7 +99,8 @@ def bind_omitted_claude_projection(request, metadata):
         message._signature_slots = ()
         # Keep inferred values private until the actual outbound attempt. Do
         # not make recovered bytes look like a genuine caller-carried field.
-        message._omitted_signature_key = _batch_key(scope, slots, shape) if shape is not None else None
+        message._omitted_signature_key = (
+            _batch_key(scope, slots, shape, disabled=disabled) if shape is not None else None)
 
 
 def omitted_signature_record(message, index):
@@ -119,9 +121,10 @@ class OmittedClaudeProjection:
     """Staging area owned by a single actual public response."""
     max_encoded_signature = origins._MAX_ENCODED_SIGNATURE
 
-    def __init__(self, prefix, metadata):
+    def __init__(self, prefix, metadata, *, disabled=False):
         self.scope = _scope(metadata)
         self.prefix = prefix if self.scope is not None else None
+        self.disabled = disabled
         self.text = origins.VisibleText()
         self._text_block = None
         self._shape = origins._digest(b"claude-shape-v1")
@@ -290,7 +293,7 @@ class OmittedClaudeProjection:
         if self._text_block is not None:
             _shape_field(self._shape, self._text_block.result())
             self._text_block = None
-        key = _batch_key(self.scope, origins._slot_keys(prefix, tags), self._shape.digest())
+        key = _batch_key(self.scope, origins._slot_keys(prefix, tags), self._shape.digest(), disabled=self.disabled)
         proof = (None if self._withheld else
                  b"".join(len(signature).to_bytes(_LENGTH_BYTES, "big") + signature for signature in signatures))
         self._proof = key, proof

@@ -40,9 +40,27 @@
   };
   const duration = (ms) =>
     ms == null ? '—' : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} 秒`;
-  const date = (seconds) =>
-    seconds == null ? '—' : new Date(seconds * 1000).toLocaleString('zh-CN', { hour12: false });
+  const dateForRender = () => {
+    // Share locale setup within one render, not across changes in local time zone.
+    let formatter;
+    return (seconds) => {
+      if (seconds == null) return '—';
+      const value = new Date(seconds * 1000);
+      if (Number.isNaN(value.getTime())) return value.toLocaleString('zh-CN', { hour12: false });
+      formatter ??= new Intl.DateTimeFormat('zh-CN', {
+        year: 'numeric',
+        month: 'numeric',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: 'numeric',
+        second: 'numeric',
+        hour12: false
+      });
+      return formatter.format(value);
+    };
+  };
   const timing = (r, key) => duration(r.timings?.[key]?.elapsed_ms);
+  const nativeSetting = (r, key) => (Object.hasOwn(r, key) ? (r[key] ?? '未指定') : '未记录');
   const badge = (r) =>
     `<span class="request-status ${esc(r.status)}">${esc(phases[r.phase] || r.phase)}</span>`;
   const metric = (name, value, primary = false) => ({
@@ -121,6 +139,7 @@
       state.loaded = true;
       const focusedRequest = document.activeElement.closest('#request-rows [data-request]')?.dataset
         .request;
+      const date = dateForRender();
       const rowsHTML = data.items.length
         ? data.items
             .map(
@@ -240,6 +259,9 @@
       const focused = document.activeElement;
       const focusId = $('request-detail-content').contains(focused) ? focused.id : null;
       const focusSummary = focused.matches('#request-advanced > summary');
+      const promptBlock = r.protocol === 'gemini' ? r.prompt_block_reason : null;
+      const finishPending = r.active === true && r.outcome === null && !r.parent_id && !promptBlock;
+      const date = dateForRender();
       const metrics = [
         metric('开始时间', date(r.created_at), true),
         metric('结束时间', date(r.finished_at)),
@@ -264,11 +286,12 @@
         ),
         metric('生成 / 发送事件', `${r.generated_frames} / ${r.sent_frames}`),
         metric('生成 / 发送字节', `${fmt(r.generated_bytes)} / ${fmt(r.sent_bytes)}`),
-        metric('结束原因', r.finish_reasons.join(', ') || '尚未结束'),
+        metric('结束原因', r.finish_reasons.join(', ') || (finishPending ? '尚未结束' : '未记录')),
+        ...(promptBlock ? [metric('提示词拦截原因', promptBlock)] : []),
         metric(
           '思考档位 / 输出上限',
           r.protocol === 'gemini'
-            ? `${r.thinking_level ?? (r.thinking_source ? '未指定' : '未记录')} / ${r.max_output_tokens ?? (r.thinking_source ? '未指定' : '未记录')}`
+            ? `${nativeSetting(r, 'thinking_level')} / ${nativeSetting(r, 'max_output_tokens')}`
             : `${r.thinking_level ?? '默认'} / ${r.max_output_tokens ?? '默认'}`
         ),
         ...(r.protocol === 'gemini'
@@ -307,7 +330,7 @@
           ? '<p class="lbl mt-2">部分超大响应事件超过诊断解析上限，只计字节数，不计入正文字数与首字时间。</p>'
           : '') +
         (Object.keys(r.usage).length
-          ? `<p class="lbl mt-3">上游用量：${esc(JSON.stringify(r.usage))}</p>`
+          ? `<p class="lbl mt-3">${r.usage.estimated === true ? '估算用量' : '用量'}：${esc(JSON.stringify(r.usage))}</p>`
           : '') +
         `<h3 class="request-section-title">阶段时间线</h3><ol class="request-timeline">${r.events.map((e) => `<li><span style="color:var(--accent);margin-right:10px">+${duration(e.elapsed_ms)}</span><span class="lbl">${esc(date(e.at))}</span><div style="margin-top:4px">${esc(e.message)}</div></li>`).join('')}</ol>` +
         `<h3 class="request-section-title">关联日志</h3><div id="request-detail-logs" class="request-detail-logs" tabindex="0" aria-label="此请求的关联日志">${esc(r.logs.map((l) => `[${date(l.at)}] ${l.message}`).join('\n') || '暂无关联日志')}</div>`;

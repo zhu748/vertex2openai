@@ -26,6 +26,7 @@ import httpx
 import unittest.mock as mock
 
 from routes import gemini_native
+from settings_fixture import saved_settings
 from upstreams import native_passthrough
 
 PROJECT = "141662177969"
@@ -133,9 +134,8 @@ def run_passthrough(model, action, query, payload, records, responder, settings)
     req = StubRequest(StubManager(records))
 
     async def _run():
-        with mock.patch.object(native_passthrough, "passthrough_client_pool", slot), \
-             mock.patch.object(gemini_native.app_state, "get_settings",
-                               return_value=dict(settings)):
+        with (mock.patch.object(native_passthrough, "passthrough_client_pool", slot),
+              saved_settings(gemini_native.app_state, settings)):
             resp = await gemini_native._passthrough_request(
                 req, model, action, query, payload)
             if hasattr(resp, "body_iterator"):

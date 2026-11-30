@@ -99,6 +99,18 @@ class TestFailedBodyRoute(NativeSDKHarness):
         self.assertEqual((await self.set_capture(False)).status_code, 200)
         self.assertEqual((await self.client.get(base + "/raw-body")).status_code, 404)
 
+    async def test_whole_json_error_still_exports_with_only_error_inspection_enabled(self):
+        self.channel = "api_key"
+        self.assertEqual((await self.set_capture(True)).status_code, 200)
+        raw_body = b' { "contents": [{"role":"user","parts":[{"text":"Check the local note."}]}] }\n'
+        wire = b'{"error":{"code":503,"message":"non-live-fixture","status":"UNAVAILABLE"}}'
+        async with self.provider(lambda *_: httpx.Response(
+                200, content=wire, headers={"content-type": "application/json"})) as calls:
+            reply = await self.request("/v1beta/models/gemini-2.5-flash:generateContent", body=raw_body)
+            self.assertEqual((reply.status_code, reply.content), (200, wire))
+            self.assertEqual([call.content for call in calls], [raw_body])
+        await self.check_export(reply, True, body=raw_body)
+
     async def test_detached_native_error_without_reader_still_exports(self):
         self.settings.update(resumable_enabled=True, resumable_disconnect_grace_seconds=5)
         store = ResumableStore()

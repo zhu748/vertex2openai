@@ -5,8 +5,8 @@ import config as app_config
 from claude_signature_projection import omitted_signature_record
 from models import OpenAIMessage, normalize_content_part
 from parallel_result_order import order_parallel_results
-from signature_origin import origin_slot, responses_item_record
-from thought_signatures import (google_metadata, historical_literal_id, merge_by_order, replay_tool_call_id,
+from signature_origin import UNRESTORABLE_ORIGIN, origin_slot, responses_item_record
+from thought_signatures import (google_metadata, has_partial_projection, historical_literal_id, merge_by_order, replay_tool_call_id,
                                 resolve_tool_call_signature, signature_from_extra)
 
 
@@ -53,7 +53,11 @@ def history_call_signature(message, index, current_required, literal_ids, *, fir
     required = current_required and first
     literal = ident in literal_ids
     origin = None
-    if not defer_recovery or strict:
+    if has_partial_projection(message.extra_content):
+        # The client can veto guessing, never prove a signature by marking a
+        # turn. Genuine explicit call bytes still win in the normal resolver.
+        scope, origin = b"", UNRESTORABLE_ORIGIN
+    elif not defer_recovery or strict:
         origin = (omitted_signature_record(message, index) if message._responses_item_witness is None
                   else responses_item_record(scope, len(message.tool_calls), index))
     if defer_recovery and strict and required:

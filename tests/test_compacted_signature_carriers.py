@@ -1,7 +1,10 @@
 """Real outgoing Google SDK and Studio requests keep signatures on their own Parts."""
 import base64
 import copy
+import os
+from unittest.mock import patch
 
+from test_generated_image_history import BLUE, RED
 from test_responses_api import MODEL, assistant, continuation, request, signature
 from test_schema_contract_fidelity import SchemaRouteHarness
 
@@ -95,6 +98,67 @@ class CompactedSignatureCarriers(SchemaRouteHarness):
         self.reply = {"text": "done"}
         await self.chat([*prompt, emitted, {"role": "user", "content": "Next question."}])
         self.assertEqual(self.model_parts(), [{"text": "visible text"}])
+
+    async def test_compacted_chat_image_signature_requires_exact_carrier(self):
+        caption = "Caption from the model."
+        image_sig = b"opaque image signature"
+        tool_sig = b"independent function signature"
+        encoded = base64.b64encode(image_sig).decode()
+        for self.channel in ("api_key", "web_proxy"):
+            for with_tool in (False, True):
+                ident = f"image-tool-{self.channel}"
+                prompt = [{"role": "user", "content": f"Offline image fixture: {self.channel}/{with_tool}."}]
+                self.reply = [{"inlineData": {"mimeType": "image/png", "data": RED},
+                               "thoughtSignature": encoded}, {"text": caption}]
+                if with_tool:
+                    self.reply.append(assistant(ident, tool_sig))
+                with patch.dict(os.environ, {"IMAGE_OUTPUT_MODE": "inline"}):
+                    emitted = await self.chat(prompt, with_tool=with_tool)
+                self.assertIn(RED, emitted["content"])
+                google = emitted["extra_content"]["google"]
+                self.assertEqual(google["thought_signature_part"], "image")
+                self.assertEqual(google["thought_signature"], encoded)
+
+                for case in ("exact", "compacted", "replacement", "caption", "empty"):
+                    with self.subTest(channel=self.channel, with_tool=with_tool, case=case):
+                        message = copy.deepcopy(emitted)
+                        if case != "exact":
+                            hints = message["extra_content"]["google"]
+                            hints.pop("ordinary_parts")
+                            hints.pop("part_order", None)
+                        if case == "replacement":
+                            message["content"] = message["content"].replace(RED, BLUE)
+                        elif case == "caption":
+                            message["content"] = caption
+                        elif case == "empty":
+                            message["content"] = None
+                        history = [*prompt, message]
+                        if with_tool:
+                            history.append({"role": "tool", "tool_call_id": ident, "content": "output"})
+                        history.append({"role": "user", "content": "Continue this fixture."})
+                        self.reply = {"text": "done"}
+                        self.sent.clear()
+                        await self.chat(history, with_tool=with_tool)
+                        self.assertEqual(len(self.sent), 1)
+                        parts = [part for part in self.model_parts() if "functionCall" not in part]
+                        media = [part["inlineData"] for part in parts if "inlineData" in part]
+                        texts = [part["text"] for part in parts if "text" in part]
+                        signed = [part for part in parts if "thoughtSignature" in part]
+                        if case in ("exact", "compacted", "replacement"):
+                            blob, = media
+                            expected = BLUE if case == "replacement" else RED
+                            self.assertEqual(base64.urlsafe_b64decode(blob["data"]), base64.b64decode(expected))
+                        else:
+                            self.assertEqual(media, [])
+                        if case == "exact":
+                            self.assertEqual(signed, [parts[0]])
+                            self.assertEqual(signed[0]["inlineData"], media[0])
+                            self.assertEqual(signature(signed[0]), image_sig)
+                        else:
+                            self.assertEqual(signed, [])
+                        self.assertEqual(texts, [] if case == "empty" else [caption])
+                        if with_tool:
+                            self.assert_tool(ident, tool_sig)
 
     async def test_compacted_responses_text_signature_does_not_move_to_reasoning_or_blank(self):
         for self.channel in ("api_key", "web_proxy"):

@@ -132,7 +132,33 @@ class ReplayDispatchTests(unittest.TestCase):
                'data:  {\rdata\rdata:"text":"中文\u2028🌱"}\rretry: 2\n\n')
         projected = data_only_frame(raw)
         self.assertEqual(projected, 'data:  {\rdata: \rdata: "text":"中文\u2028🌱"}\r\n\n')
+        self.assertEqual(data_only_frame(raw.encode()), projected.encode())
         self.assertEqual(ReplayEvent(projected).data(), ReplayEvent(raw).data())
+
+    def test_standard_data_only_frame_is_reused_without_copy_for_either_reader(self):
+        from replay_event import data_only_frame
+
+        standard = 'data: {"inlineData":{"data":"' + "A" * (2 * 1024 * 1024) + '"}}\r\n\r\n'
+        for frame in (standard, standard.encode()):
+            self.assertIs(data_only_frame(frame), frame)
+
+    def test_sdk_view_pads_only_a_single_exact_empty_data_value(self):
+        from replay_event import ReplayEvent, data_only_frame
+
+        for field in ('data', 'data:', 'data: '):
+            for ending in ('\r', '\n', '\r\n'):
+                raw = ending.join((': upstream keepalive', 'id: upstream', field, '', ''))
+                with self.subTest(raw=raw):
+                    self.assertEqual(data_only_frame(raw), '\n\n')
+                    self.assertEqual(data_only_frame(raw.encode()), b'\n\n')
+
+        for raw in ('data:  \n\n', 'data:\t\n\n', 'data: [DONE]\n\n', 'data:\ndata: \n\n'):
+            with self.subTest(raw=raw):
+                projected = data_only_frame(raw)
+                event = ReplayEvent(projected)
+                self.assertTrue(event.has_data)
+                self.assertEqual(event.data(), ReplayEvent(raw).data())
+                self.assertEqual(data_only_frame(raw.encode()), projected.encode())
 
     def test_data_bearing_dispatch_owns_the_only_server_cursor(self):
         from replay_event import ReplayEvent

@@ -1,7 +1,9 @@
 """Encode large inline media without full-size JSON text/UTF-8 temporaries."""
 import asyncio
+from functools import partial
 import io
 import json
+from json.encoder import encode_basestring
 import threading
 
 from fastapi.responses import JSONResponse
@@ -64,12 +66,26 @@ def iter_json_bytes(value, *, compact=False, allow_nan=True, sort_keys=False):
 
     def string_chunks(text):
         if len(text) <= JSON_STRING_CHARS:
-            yield json.dumps(text, ensure_ascii=False).encode("utf-8")
+            # JSONEncoder.encode already takes this path for ensure_ascii=False.
+            yield encode_basestring(text).encode("utf-8")
             return
+        # A str subclass can override slicing, even returning a non-string.
+        exact_str = type(text) is str
+        quote = encode_basestring if exact_str else partial(json.dumps, ensure_ascii=False)
         yield b'"'
         for start in range(0, len(text), JSON_STRING_CHARS):
-            escaped = json.dumps(text[start:start + JSON_STRING_CHARS], ensure_ascii=False)
-            yield escaped[1:-1].encode("utf-8")
+            if exact_str:
+                fragment = text[start:start + JSON_STRING_CHARS]
+                # No escape work is needed for this slice (e.g. inline Base64).
+                if (fragment.isascii() and '"' not in fragment and "\\" not in fragment
+                        and fragment.isprintable()):
+                    yield fragment.encode("utf-8")
+                else:
+                    yield quote(fragment)[1:-1].encode("utf-8")
+                del fragment
+            else:
+                escaped = quote(text[start:start + JSON_STRING_CHARS])
+                yield escaped[1:-1].encode("utf-8")
         yield b'"'
 
     def encode(node):
@@ -100,6 +116,12 @@ def iter_json_bytes(value, *, compact=False, allow_nan=True, sort_keys=False):
                 yield b"}" if is_dict else b"]"
             finally:
                 active.remove(ident)
+        elif node is None:
+            yield b"null"
+        elif node is True:
+            yield b"true"
+        elif node is False:
+            yield b"false"
         else:
             yield json.dumps(node, ensure_ascii=False, allow_nan=allow_nan).encode("utf-8")
 

@@ -21,6 +21,7 @@ from signature_store import (
 
 LEGACY_THOUGHT_SEP = "__thought__"
 _LITERAL_ID_KEY = "literal_call_id_sha256_v1"
+_PARTIAL_PROJECTION = "partial_part_projection"
 
 
 _URL_TO_STANDARD = str.maketrans("-_", "+/")
@@ -144,6 +145,23 @@ def thought_signature_extra(signature: Optional[bytes], part_kind: Optional[str]
     return {"google": google}
 
 
+def mark_partial_projection(extra: dict | None = None) -> dict:
+    """Only a loss marker, never a carrier or proof of the omitted native Part.
+
+    The plain-origin checker rejects bridge metadata. Thin clients may strip
+    it, so producers must still fence the visible turn when accepting delivery.
+    """
+    if extra is None:
+        extra = {}
+    extra.setdefault("vertex2openai", {})[_PARTIAL_PROJECTION] = True
+    return extra
+
+
+def has_partial_projection(extra) -> bool:
+    bridge = extra.get("vertex2openai") if isinstance(extra, dict) else None
+    return isinstance(bridge, dict) and bridge.get(_PARTIAL_PROJECTION) is True
+
+
 def attach_signature_extra(payload: dict, signature: Optional[bytes]) -> None:
     """Attach real Google bytes and disambiguate only literal IDs that need it.
 
@@ -177,11 +195,15 @@ def signature_from_extra(value: Any, *, strict_encoding=False) -> Tuple[Optional
 
 
 def standalone_message_signature(message: Any) -> Tuple[Optional[bytes], Optional[str]]:
-    """A standalone assistant signature is usable; a rejected topology's duplicate is not."""
+    """Only fall back to an assistant signature when its carrier can be replayed."""
     role = message.get("role") if isinstance(message, dict) else getattr(message, "role", None)
     if role not in ("assistant", "model") or "ordinary_parts" in google_metadata(message):
         return None, None
     signature, kind = signature_from_extra(message)
+    # An image signature belongs to a specific Part. Without its ordinary
+    # descriptor, neither the caption nor a remaining image identifies it.
+    if kind == "image":
+        return None, None
     return _original_signature(signature), kind
 
 

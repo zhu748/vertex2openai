@@ -39,6 +39,7 @@ from admission import (count_slow_setup_failure, GenerationCapacityError, limit_
                        run_with_image_limit, SETUP_FAST_WINDOW_SECONDS)
 from logger import stats
 from request_tracking import configure as track_configure, current_trace, upstream_attempt, upstream_chunk
+from native_sse import NativeSSEDeadlineReceipt, NativeSSEReceiptResponse
 from native_thinking import native_destination_fields
 from native_signature_fallback import (fallback_supported, missing_signature_error,
                                        with_missing_native_signatures)
@@ -71,7 +72,7 @@ _PROMPT_BLOCK_REASONS = frozenset(reason.value for reason in BlockedReason
 _UPSTREAM_TIMEOUT = httpx.Timeout(connect=30.0, read=600.0, write=60.0, pool=10.0)
 # The audited client parser treats non-data SSE lines as JSON. This is a
 # client-version match, not the server's installed SDK version or an identity.
-_DATA_ONLY_REPLAY_SDK = "google-genai-sdk/2.31.0"
+_DATA_ONLY_PYTHON_SDK = "google-genai-sdk/2.31.0"
 _PYTHON_RUNTIME_LABEL = re.compile(r"gl-python/[0-9]+\.[0-9]+\.[0-9]+(?:(?:a|b|rc)[0-9]+)?\+?")
 
 
@@ -280,10 +281,9 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
     # 三处分支不再重复 parse_qs 同一字符串。
     is_sse_request = "sse" in parse_qs(query).get("alt", [])
     retry_max, backoff_seconds, jitter_seconds = get_retry_settings()
-    # 请求级设置快照：重试循环内 _resolve_upstream_model_path 每次都
-    # get_settings()（锁内全量深拷贝），最多 51 次；拍一次快照复用，
-    # 与 models_api/settings_api 已有 base= 模式一致。
-    base_settings = app_state.get_settings()
+    # Pin the committed location once across retries. Path resolution uses
+    # only this setting from the snapshot and still selects each Key's project.
+    base_settings = app_state.get_committed_settings("express_location")
     # 首回复窗口同样预读一次：FirstReplyGuard(model) 裸构造在每次换 Key
     # 重试时都会走 timeout_seconds → get_effective_settings 的全量深拷贝
     #（与 cookie_proxy/api_helpers 的 fr_seconds 预读模式对齐，2026-10 优化）。
@@ -384,7 +384,9 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
             if not is_stream:
                 upstream_chunk()
                 if upstream.status_code < 400:
-                    first_reply.accept()
+                    # A whole HTTP success just releases the wait. The bounded
+                    # generation observer records a first reply only for model output.
+                    first_reply.accept(generated=False)
             elif upstream.status_code < 400:
                 # state 由本层创建并共享给帧源与 _relay_stream：帧源负责
                 # 契约校验（含首回复 guard 的 accept），收尾时从同一 state
@@ -465,11 +467,16 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
 
         # 成功 / 不可重试错误 / Key 轮换预算耗尽 → 透传
         if is_stream and upstream.status_code < 400:
+            # Match the existing replay reader profile, but do not project a
+            # detached producer: its receipt must still serve raw readers.
+            direct_sse = is_sse_request and not isinstance(fastapi_request, DetachedRequest)
             return await _relay_stream(
                 upstream, keepalive=is_sse_request,
                 deadline=deadline, source=prefetched,
                 model=model, started_at=started_at,
-                state=stream_state if stream_state is not None else None)
+                state=stream_state if stream_state is not None else None,
+                data_only=direct_sse and _sdk_native_data_only_view(fastapi_request),
+                connection=ClientConnection.for_request(fastapi_request) if direct_sse else None)
 
         # 错误（或非流式响应）：缓冲 body 再透传，顺带供钉定失败判定
         status, ctype, headers, body = await _buffered_upstream_result(upstream)
@@ -517,6 +524,7 @@ class NativeStreamError(RuntimeError):
         error = payload.get("error")
         code = error.get("code") if isinstance(error, dict) else None
         self.code = code if isinstance(code, int) and 400 <= code <= 599 else 502
+        self.provider_code = code if type(code) is int and 400 <= code <= 599 else None
         super().__init__(str(error))
 
 
@@ -691,7 +699,8 @@ def _native_body_usage(body: bytes) -> Optional[dict]:
 
 async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, deadline: float=None, source: Optional[AsyncIterator]=None,
                         model: str = "", started_at: Optional[float] = None,
-                        state: Optional[_NativeStreamState] = None) -> StreamingResponse:
+                        state: Optional[_NativeStreamState] = None, data_only: bool = False,
+                        connection: ClientConnection | None = None) -> StreamingResponse:
     """把上游 SSE（或 JSON array 流）以解压后的字节转发给客户端。
 
     用 aiter_bytes()（透明解压）：上游可能按我们的 accept-encoding
@@ -706,6 +715,7 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
     """
 
     started = False
+    receipt = NativeSSEDeadlineReceipt(connection) if keepalive and connection is not None else None
 
     async def _relay():
         nonlocal started
@@ -714,6 +724,8 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
         completed = False
         events = None
         error_frame = None
+        provider_code = None
+        deadline_message = None
         try:
             end = deadline if deadline is not None else time.monotonic() + request_timeout_seconds()
             if source is not None:
@@ -729,15 +741,27 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
                 if item is HEARTBEAT:
                     yield GEMINI_HEARTBEAT_FRAME.encode()
                 elif item:
+                    if data_only:
+                        # Here the original event has already passed validation.
+                        # Preserve a transport write even for control-only events.
+                        item = data_only_frame(item) or GEMINI_HEARTBEAT_FRAME.encode()
                     total += len(item)
                     yield item
             completed = True
         except Exception as exc:
             if not keepalive:
                 raise
-            code, _ = extract_upstream_error(exc)
-            message = str(exc) if isinstance(exc, StreamDeadlineExceeded) else "上游流未完整传输，请重新生成或检查网络。"
-            body = (exc.payload if isinstance(exc, NativeStreamError) else _native_error(code, message).body)
+            if isinstance(exc, NativeStreamError):
+                body, provider_code = exc.payload, exc.provider_code
+            else:
+                code, _ = extract_upstream_error(exc)
+                if isinstance(exc, StreamDeadlineExceeded):
+                    message = str(exc)
+                    if code == 504:
+                        deadline_message = message
+                else:
+                    message = "上游流未完整传输，请重新生成或检查网络。"
+                body = _native_error(code, message).body
             error_frame = b"data: " + body + b"\n\n"
         finally:
             if events:
@@ -760,6 +784,15 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
                       "（客户端断开或上游/网络异常）。")
             await _close_upstream(upstream)
         if error_frame is not None:
+            if (provider_code is not None and connection is not None and not connection.closed
+                    and connection.delivery_possible and (trace := current_trace.get()) is not None):
+                # Offer the known terminal only after cleanup. No extra payload
+                # inspection or claim of a successful write to the peer.
+                with trace._lock:
+                    if trace.data["outcome"] != "error" or trace.data.get("error_code") != provider_code:
+                        trace.note_error("上游原生流式请求失败。", provider_code)
+            if receipt is not None and deadline_message is not None:
+                receipt.stage(error_frame, deadline_message)
             yield error_frame
 
     async def cleanup():
@@ -777,8 +810,12 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
                    if k.lower() == "retry-after"}
     if keepalive:
         passthrough.update(SSE_NO_BUFFER_HEADERS)
-    return ManagedStreamingResponse(_relay(), status_code=upstream.status_code, cleanup=cleanup,
-                                    media_type=media_type, headers=passthrough or None)
+    body = _relay()
+    options = dict(status_code=upstream.status_code, cleanup=cleanup, media_type=media_type,
+                   headers=passthrough or None)
+    if receipt is not None:
+        return NativeSSEReceiptResponse(body, deadline_receipt=receipt, **options)
+    return ManagedStreamingResponse(body, **options)
 
 
 # Error terminals must fit even when the normal replay event budget is exhausted.
@@ -901,10 +938,11 @@ def native_replay_fingerprint(model: str, action: str, query: str, payload: byte
         ensure_ascii=False, separators=(",", ":"))
 
 
-def _sdk_native_replay_view(request: Request) -> bool:
+def _sdk_native_data_only_view(request: Request) -> bool:
+    headers = getattr(request, "headers", {})
     for name in ("x-goog-api-client", "user-agent"):
-        labels = request.headers.get(name, "").split()
-        if _DATA_ONLY_REPLAY_SDK in labels and any(_PYTHON_RUNTIME_LABEL.fullmatch(label) for label in labels):
+        labels = headers.get(name, "").split()
+        if _DATA_ONLY_PYTHON_SDK in labels and any(_PYTHON_RUNTIME_LABEL.fullmatch(label) for label in labels):
             return True
     return False
 
@@ -1016,7 +1054,7 @@ async def _resumable_native(request: Request, api_key: str, model: str, action: 
             # still addresses the numbered SSE event, not a brand-new HTTP result.
             return _acknowledge_native_http(
                 JSONResponse(buf.payload, status_code=buf.status_code, headers=headers), request, buf)
-    if _sdk_native_replay_view(request):
+    if _sdk_native_data_only_view(request):
         return ReplayStreamResponse(request, buf, start, headers=headers, heartbeat_frame=GEMINI_HEARTBEAT_FRAME,
                                     render_frame=data_only_frame)
     return ReplayStreamResponse(request, buf, start, headers=headers)

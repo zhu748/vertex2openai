@@ -241,6 +241,8 @@ class ManagedStreamingResponse(StreamingResponse):
 
     # Bound only by direct routes: detached pumps iterate the body independently.
     client_connection = None
+    # A direct relay opts in only after transferring a still-owned read.
+    join_cleanup_on_cancel = False
 
     async def stream_response(self, send):
         connection = self.client_connection
@@ -296,10 +298,11 @@ class ManagedStreamingResponse(StreamingResponse):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            if self.client_connection is not None and self.client_connection.disconnected:
-                # A direct sender can already be unwinding due to peer loss.
-                # Let a second, independent server cancellation interrupt this
-                # waiter, not an adapter's best-effort physical close.
+            connection = self.client_connection
+            if self.join_cleanup_on_cancel or (connection is not None and connection.disconnected):
+                # A lost peer or an adopted deadline read can already be
+                # unwinding. Preserve independent cancellation after joining
+                # physical cleanup, rather than leaving the close behind.
                 await await_owned_close(self.aclose())
             else:
                 await self.aclose()

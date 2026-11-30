@@ -33,6 +33,7 @@ _UNSUPPORTED_ASSERTIONS = {
 # "missing field"）。此处用全类型联合展开；OBJECT 不带 properties、ARRAY 不带
 # items 在 Gemini 里都是"无约束"（两字段均为 Optional），因此无需人工递归截断。
 _GEMINI_ANY_TYPES = ("string", "number", "integer", "boolean", "null", "object", "array")
+_JSON_STRING_ESCAPES = re.compile(r'[\x00-\x1f"\\]')
 
 
 class SchemaValidationError(ValueError):
@@ -252,7 +253,12 @@ class _ExpansionBudget:
             raise SchemaValidationError("Schema 展开超过节点数上限。")
 
     def charge(self, value):
-        self.bytes += len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+        if type(value) is str and value.isascii() and _JSON_STRING_ESCAPES.search(value) is None:
+            # With ensure_ascii=False these bytes are unchanged between the quotes.
+            size = len(value) + 2
+        else:
+            size = len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+        self.bytes += size
         if self.bytes > MAX_SCHEMA_SERIALIZED_BYTES:
             raise SchemaValidationError("Schema 展开超过字节上限。")
 

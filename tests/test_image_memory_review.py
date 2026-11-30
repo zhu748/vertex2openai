@@ -1,7 +1,11 @@
 """Image OOM regressions for pixel copies and large response serialization."""
 import asyncio
+import base64
+import hashlib
 import io
+from itertools import product
 import json
+import random
 import tracemalloc
 from types import SimpleNamespace
 import unittest
@@ -59,19 +63,98 @@ class ImageOrientationMemoryTests(unittest.TestCase):
 class JSONEncodingTests(unittest.TestCase):
     def test_wire_bytes_match_the_standard_encoder(self):
         fixtures = [
-            {"text": '中文😀\n\t"\\\x00' * 20000, "array": [True, None, 1.2, -4]},
-            {1: "int", None: "null", False: "bool", 1.5: "float"},
+            {"text": '中文😀\n\t"\\\x00' * 20000, "array": [True, False, None, 1.2, -4]},
             {"text": "x" * (JSON_STRING_CHARS - 1) + '"😀\\' + "y" * JSON_STRING_CHARS},
             {"text": "", "repeat": [{"x": [1, 2]}, {"x": [1, 2]}]},
-            ([], {}, (), [None], 7, "text"),
+            ([], {}, (), [None], 7, -0.0, "text"),
         ]
-        for compact in (True, False):
-            for fixture in fixtures:
-                with self.subTest(compact=compact, kind=type(fixture).__name__):
-                    expected = json.dumps(fixture, ensure_ascii=False,
-                                          separators=(",", ":") if compact else (", ", ": ")).encode()
-                    actual = b"".join(iter_json_bytes(fixture, compact=compact))
+        for compact, sort_keys, allow_nan in product((False, True), repeat=3):
+            cases = list(fixtures)
+            if not sort_keys:  # heterogeneous non-string keys cannot be sorted together
+                cases.append({1: "int", None: "null", False: "bool", 1.5: "float"})
+            if allow_nan:
+                cases.append({"values": [float("inf"), -float("inf"), float("nan")]})
+            for fixture in cases:
+                flags = dict(compact=compact, sort_keys=sort_keys, allow_nan=allow_nan)
+                with self.subTest(**flags, kind=type(fixture).__name__):
+                    expected = json.dumps(fixture, ensure_ascii=False, sort_keys=sort_keys, allow_nan=allow_nan,
+                                          separators=(",", ":") if compact else None).encode()
+                    actual = b"".join(iter_json_bytes(fixture, **flags))
                     self.assertEqual(actual, expected)
+
+    def test_short_strings_and_singletons_keep_exact_fragments(self):
+        class Text(str):
+            def __str__(self):
+                raise AssertionError("quote the original string without stringifying it")
+
+        value = {"z": [None, True, False, Text('\x00\x1f\x7f"\\\n中🌱')], Text("a"): ""}
+        quoted = b'"' + rb'\u0000\u001f' + b"\x7f" + rb'\"\\\n' + "中🌱".encode() + b'"'
+        expected = [
+            b"{", b'"a"', b":", b'""', b",", b'"z"', b":", b"[",
+            b"null", b",", b"true", b",", b"false", b",", quoted, b"]", b"}",
+        ]
+        self.assertEqual(list(iter_json_bytes(value, compact=True, sort_keys=True, allow_nan=False)), expected)
+
+    def test_long_string_fragments_keep_quotes_and_subclass_slices(self):
+        slices = []
+
+        class Text(str):
+            def __getitem__(self, key):
+                slices.append(key)
+                return super().__getitem__(key)
+
+        class NumericSliceText(str):
+            def __getitem__(self, key):
+                return 1234
+
+        with mock.patch("json_encoding.JSON_STRING_CHARS", 4):
+            self.assertEqual(list(iter_json_bytes(Text('a\\\t"'))), [rb'"a\\\t\""'])
+            text = 'a\\\t"中🌱"'
+            expected = [b'"', rb'a\\\t\"', "中🌱".encode() + rb'\"', b'"']
+            self.assertEqual(list(iter_json_bytes(text)), expected)
+            self.assertEqual(list(iter_json_bytes(Text(text))), expected)
+            self.assertEqual(slices, [slice(0, 4), slice(4, 8)])
+            # Preserve the old fragment behavior even for non-string slice results.
+            self.assertEqual(list(iter_json_bytes(NumericSliceText("abcdefgh"))), [b'"', b"23", b"23", b'"'])
+            with mock.patch("json_encoding.json.dumps", wraps=json.dumps) as quote:
+                self.assertEqual(list(iter_json_bytes(Text("abcdefgh"))), [b'"', b"abcd", b"efgh", b'"'])
+            self.assertEqual(quote.call_args_list, [
+                mock.call("abcd", ensure_ascii=False), mock.call("efgh", ensure_ascii=False)])
+
+    def test_long_mixed_strings_keep_every_fragment_and_escape_path(self):
+        width = JSON_STRING_CHARS
+        line = "Quarterly balance and approved figures 0123456789. "
+        plain = (line * ((width + len(line) - 1) // len(line)))[:width]
+        prefixes = ('"Approved" ', r"C:\Reports ", "Report:\n\t", "Résumé 🌱 ", "Terminal DEL:\x7f ")
+        escaped = [prefix + plain[len(prefix):] for prefix in prefixes]
+        slices = [plain, *escaped, "Closing report."]
+        expected = [b'"', *(json.dumps(part, ensure_ascii=False)[1:-1].encode("utf-8")
+                            for part in slices), b'"']
+        with mock.patch("json_encoding.encode_basestring", wraps=json.encoder.encode_basestring) as quote:
+            # The cutoff itself is still one quoted frame.
+            self.assertEqual(list(iter_json_bytes(plain)), [json.dumps(plain).encode("utf-8")])
+            self.assertEqual(list(iter_json_bytes(plain + ".")), [b'"', plain.encode("utf-8"), b".", b'"'])
+            self.assertEqual(list(iter_json_bytes("".join(slices))), expected)
+        self.assertEqual(quote.call_args_list, [mock.call(plain), *(mock.call(part) for part in escaped)])
+
+    def test_real_inline_png_keeps_response_body_and_canonical_digest(self):
+        shape = (352, 288)
+        pixels = random.Random(42).randbytes(shape[0] * shape[1])
+        with Image.frombytes("L", shape, pixels) as image, io.BytesIO() as buffer:
+            image.save(buffer, format="PNG")
+            data = base64.b64encode(buffer.getvalue()).decode("ascii")
+        self.assertGreater(len(data), 2 * JSON_STRING_CHARS)
+        payload = {"modelVersion": "image-model", "candidates": [{
+            "content": {"role": "model", "parts": [{"inlineData": {"mimeType": "image/png", "data": data}}]},
+            "finishReason": "STOP",
+        }]}
+        self.assertEqual(LargeJSONResponse(content=payload).body, JSONResponse(content=payload).body)
+        digest = hashlib.sha256()
+        for fragment in iter_json_bytes(payload, compact=True, sort_keys=True, allow_nan=False):
+            digest.update(fragment)
+        canonical = json.dumps(payload, ensure_ascii=False, separators=(",", ":"),
+                               sort_keys=True, allow_nan=False).encode("utf-8")
+        self.assertEqual(digest.digest(), hashlib.sha256(canonical).digest())
 
     def test_strict_numbers_bad_types_and_cycles_keep_json_response_errors(self):
         loop = []

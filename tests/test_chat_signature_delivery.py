@@ -445,44 +445,126 @@ class ChatSignatureDeliveryRoutes(SchemaRouteHarness):
     async def test_abnormal_sse_terminal_paths_do_not_publish_staged_signature(self):
         upstream = channel_dispatch.express_upstream
         real = upstream.chat_completions
-        for defect in ("drop_done", "earlier_error", "later_error", "later_raise", "second_done", "no_eof"):
-            with self.subTest(defect=defect), ExitStack() as stack:
-                new_cache(stack)
+        for buffered in (False, True):
+            for defect in ("drop_done", "earlier_error", "later_error", "later_raise", "second_done", "no_eof"):
+                async with self.retained_case(defect=defect, buffered=buffered) as stack:
+                    new_cache(stack)
+                    store = self.retained_store(stack) if buffered else None
+                    path, body = self.turn("stream")
+                    prior = await self.issue(path, body, "stream", A)
+
+                    async def replace_iterator(*args, **kwargs):
+                        response = await real(*args, **kwargs)
+                        source = response.body_iterator
+
+                        async def frames():
+                            async with aclosing(source):
+                                async for frame in source:
+                                    if frame == DONE_FRAME:
+                                        if defect == "drop_done":
+                                            return
+                                        if defect == "earlier_error":
+                                            yield ERROR_FRAME
+                                    yield frame
+                                if defect == "later_error":
+                                    yield ERROR_FRAME
+                                elif defect == "later_raise":
+                                    raise RuntimeError("fixture post-terminal error")
+                                elif defect == "second_done":
+                                    yield DONE_FRAME
+                                elif defect == "no_eof":
+                                    await asyncio.Event().wait()
+
+                        response.body_iterator = frames()
+                        return response
+
+                    with patch.object(upstream, "chat_completions", side_effect=replace_iterator):
+                        self.reply = [provider_call(CALL_ID, B)]
+                        headers = {"X-Resumable": "true" if buffered else "false"}
+                        response = await asyncio.wait_for(self.client.post(path, json=body, headers=headers), 2)
+                        self.assertEqual(response.status_code, 200)
+                        self.assertIn(CALL_ID, response.text)
+                        self.assertEqual(response.text.count(DONE_FRAME), int(buffered or defect != "drop_done"))
+                        self.assertEqual(response.text.count(ERROR_FRAME), int(defect == "earlier_error"))
+                        if store is not None:
+                            receipt = await store.get_exact(response.headers["x-resume-id"])
+                            self.assertEqual(receipt.status_code, 503 if defect == "earlier_error" else 200)
+                    self.assertEqual(await self.replay(path, body, prior), [A])
+
+    async def test_direct_absolute_timeout_only_loses_unaccepted_source_terminal(self):
+        upstream = channel_dispatch.express_upstream
+        real = upstream.chat_completions
+        self.settings["request_timeout_seconds"] = .20
+        for variant in ("clean_eof", "late_trailer", "late_done"):
+            async with self.retained_case(variant=variant) as stack:
+                cache = new_cache(stack)
+                commits = stack.enter_context(patch.object(cache, "register_origin_batches",
+                                                          wraps=cache.register_origin_batches))
+                # Leave enough of the separate proof window to cross the
+                # generation deadline and release its post-terminal pull.
+                stack.enter_context(patch.object(channel_dispatch, "_TERMINAL_FINALIZE_TIMEOUT_SECONDS", 1))
                 path, body = self.turn("stream")
-                prior = await self.issue(path, body, "stream", A)
+                paused, release, timeout_sent, closed = (asyncio.Event() for _ in range(4))
 
                 async def replace_iterator(*args, **kwargs):
                     response = await real(*args, **kwargs)
                     source = response.body_iterator
 
                     async def frames():
-                        async with aclosing(source):
-                            async for frame in source:
-                                if frame == DONE_FRAME:
-                                    if defect == "drop_done":
-                                        return
-                                    if defect == "earlier_error":
-                                        yield ERROR_FRAME
-                                yield frame
-                            if defect == "later_error":
-                                yield ERROR_FRAME
-                            elif defect == "later_raise":
-                                raise RuntimeError("fixture post-terminal error")
-                            elif defect == "second_done":
-                                yield DONE_FRAME
-                            elif defect == "no_eof":
-                                await asyncio.Event().wait()
+                        try:
+                            async with aclosing(source):
+                                async for frame in source:
+                                    if frame != DONE_FRAME:
+                                        yield frame
+                                    elif variant == "late_done":
+                                        paused.set()
+                                        try:
+                                            await release.wait()
+                                        except asyncio.CancelledError:
+                                            # Simulate an in-flight read that
+                                            # reports its abandoned result.
+                                            await release.wait()
+                                        yield frame
+                                    else:
+                                        yield frame
+                                        paused.set()
+                                        await release.wait()
+                                        if variant == "late_trailer":
+                                            yield ERROR_FRAME
+                        finally:
+                            closed.set()
 
                     response.body_iterator = frames()
                     return response
 
-                with patch.object(upstream, "chat_completions", side_effect=replace_iterator):
-                    self.reply = [provider_call(CALL_ID, B)]
-                    response = await asyncio.wait_for(self.client.post(path, json=body), 2)
-                    self.assertEqual(response.status_code, 200)
-                    self.assertIn(CALL_ID, response.text)
-                    self.assertEqual(response.text.count(DONE_FRAME), 0 if defect == "drop_done" else 1)
-                self.assertEqual(await self.replay(path, body, prior), [A])
+                async def observe(message):
+                    if b'"code": 504' in message.get("body", b""):
+                        timeout_sent.set()
+
+                stack.enter_context(patch.object(upstream, "chat_completions", side_effect=replace_iterator))
+                self.reply = [provider_call(CALL_ID, A)]
+                self.sent.clear()
+                peer = Peer(path, payload=body, headers=[(b"x-resumable", b"false")])
+                sender = asyncio.create_task(peer.run(observe))
+                try:
+                    await asyncio.wait_for(paused.wait(), 1)
+                    if variant == "late_done":
+                        await asyncio.wait_for(timeout_sent.wait(), 1)
+                    else:
+                        await asyncio.sleep(.21)
+                        self.assertFalse(timeout_sent.is_set())
+                    self.assertFalse(closed.is_set() or sender.done())
+                    self.assertEqual(commits.call_count, 0)
+                finally:
+                    release.set()
+                    await asyncio.wait_for(asyncio.shield(sender), 2)
+                self.assertTrue(closed.is_set())
+                raw = b"".join(message.get("body", b"") for message in peer.messages)
+                self.assertIn(CALL_ID.encode(), raw)
+                self.assertEqual((raw.count(DONE_FRAME.encode()), raw.count(b'"code": 504')),
+                                 (1, int(variant == "late_done")))
+                self.assertNotIn(ERROR_FRAME.encode(), raw)
+                self.assertEqual((len(self.sent), commits.call_count), (1, int(variant == "clean_eof")))
 
     async def test_winning_standby_cannot_publish_a_losing_source_and_keeps_its_own_target(self):
         express = channel_dispatch.express_upstream

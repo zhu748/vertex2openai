@@ -5,6 +5,10 @@
 from settings_fixture import saved_settings
 import asyncio
 import codecs
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
 import time
 import types
 import unittest
@@ -19,10 +23,12 @@ from starlette.requests import ClientDisconnect
 import config
 import main
 from logger import ProxyStats
+from request_tracking import request_registry
 from routes import gemini_native
 from upstreams import native_passthrough
 from upstreams import native_catalog
 import retry_policy
+import runtime_state
 
 COMPLETE_SSE = b'data: {"candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}]}\n\n'
 
@@ -370,6 +376,64 @@ class NativeStatsRetryTests(unittest.TestCase):
         self.assertEqual([r.headers["x-goog-api-key"] for r in self.requests],
                          ["key-1", "key-1", "key-2"])
         self.assert_stats(retries=1)
+
+    def test_native_location_snapshot_survives_a_committed_update_and_retry(self):
+        self.settings.update(retry_max=1, native_thinking_mode="request")
+        self.manager.records.append({"key": "key-2", "project_id": "project-2"})
+        directory = self.enterContext(TemporaryDirectory())
+        self.enterContext(mock.patch.object(runtime_state, "STATE_FILE", str(Path(directory) / "state.json")))
+        state = runtime_state.AppState()
+        state.update_settings({"express_location": "us-central1"})
+        original_settings = runtime_state.app_state.get_committed_settings
+
+        def committed(*keys):
+            if keys == ("express_location",):
+                return state.get_committed_settings(*keys)
+            return original_settings(*keys)
+
+        first_attempt, release = Event(), Event()
+
+        def responder(_request):
+            if len(self.requests) == 1:
+                first_attempt.set()
+                self.assertTrue(release.wait(5))
+                return httpx.Response(503, json={"error": {"code": 503, "message": "Transient offline response"}})
+            return httpx.Response(200, content=COMPLETE_SSE, headers={"content-type": "text/event-stream"})
+
+        self.responder = responder
+        raw = (b'{"contents":[{"role":"user","parts":[{"text":"Check the revised figures."}]}],'
+               b'"generationConfig":{"temperature":0.250000000000000000001}}')
+        request = {"content": raw, "headers": {"x-goog-api-key": "client-key", "x-resumable": "0",
+                                               "content-type": "application/json"}}
+        action = "streamGenerateContent?alt=sse"
+        with (mock.patch.object(runtime_state.app_state, "get_committed_settings", side_effect=committed) as snapshot,
+              mock.patch.object(runtime_state.app_state, "get_settings",
+                                side_effect=AssertionError("Native routing should not copy all settings")),
+              ThreadPoolExecutor(max_workers=1) as worker):
+            pending = worker.submit(self.post, action, **request)
+            try:
+                self.assertTrue(first_attempt.wait(5))
+                state.update_settings({"express_location": "europe-west1"})
+            finally:
+                release.set()
+            first = pending.result(5)
+            next_request = self.post(action, **request)
+        self.assertEqual(sum(call.args == ("express_location",) for call in snapshot.call_args_list), 2)
+        self.assertEqual([r.url.path for r in self.requests], [
+            f"/v1beta1/projects/{project}/locations/{location}/publishers/google/models/gemini-test:streamGenerateContent"
+            for project, location in (("project-0", "us-central1"), ("project-2", "us-central1"),
+                                      ("project-0", "europe-west1"))
+        ])
+        self.assertEqual([r.content for r in self.requests], [raw] * 3)
+        self.assertEqual([r.headers["x-goog-api-key"] for r in self.requests], ["key-1", "key-2", "key-1"])
+        for result, attempts in ((first, 2), (next_request, 1)):
+            self.assertEqual(result.status_code, 200)
+            # The slow setup wrapper may add its own leading keepalive.
+            self.assertIn(result.content, (b"\n\n" + COMPLETE_SSE, b"\n\n\n\n" + COMPLETE_SSE))
+            trace = request_registry.get(result.headers["x-trace-id"]).snapshot()
+            self.assertEqual((trace["attempts"], trace["retries"], trace["outcome"]),
+                             (attempts, attempts - 1, "succeeded"))
+        self.assert_stats(total=2, success=2, retries=1)
 
     def test_disconnect_during_backoff_stops_without_counting_retry(self):
         self.responder = lambda request: httpx.Response(429, json={"error": {"code": 429}})

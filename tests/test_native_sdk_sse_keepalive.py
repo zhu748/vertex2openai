@@ -11,6 +11,7 @@ from google.genai import errors, types
 
 from express_fingerprint import sdk_label
 from main import app
+from replay_event import ReplayEvent
 import streaming
 from test_schema_contract_fidelity import SchemaRouteHarness
 from upstreams import cookie_native, cookie_transport, native_passthrough
@@ -111,6 +112,66 @@ class NativeSDKHarness(SchemaRouteHarness):
 
 
 class NativeSDKKeepalive(NativeSDKHarness):
+    async def test_pin_projects_provider_controls_only_for_the_matching_direct_sse_client(self):
+        self.channel = "api_key"
+        head = encoded(HEAD, studio=False)
+        first, *rest = json.dumps(TAIL, indent=2).encode().splitlines()
+        tail = b"data:" + first + b"\r\ndata: \r\n" + b"".join(b"data: " + line + b"\r\n" for line in rest) + b"\r\n"
+        inline = b"id: provider-cursor\r\nevent: message\r\nretry: 8\r\n"
+        comment = b": provider idle heartbeat\r\n\r\n"
+        wire = inline + head + comment + tail
+        sdk_tail = tail.replace(b"data:", b"data: ", 1)
+        profiles = (
+            {},
+            {"User-Agent": f"{sdk_label()} gl-node/22.14.0"},
+            {"User-Agent": f"{sdk_label()}0 gl-python/3.12.1"},
+            {"User-Agent": sdk_label(), "X-Goog-Api-Client": "gl-python/3.12.1"},
+            {"User-Agent": f"{sdk_label()} gl-python/"},
+        )
+
+        async with self.provider(lambda *_: httpx.Response(200, content=wire, headers=mime(False))) as requests:
+            sent, starts = [], []
+            self.assert_success(await self.receive(self.api(sent.append, on_start=starts.append)))
+            self.assertEqual(sent, [PADDING, head, b"\r\n", sdk_tail])
+            self.assertNotIn(b"x-resume-id", dict(starts[0]["headers"]))
+            for original, delivered in ((inline + head, sent[1]), (tail, sent[3])):
+                original_data = ReplayEvent(original.decode()).data()
+                self.assertEqual(ReplayEvent(delivered.decode()).data(), original_data)
+            for headers in profiles:
+                with self.subTest(headers=headers):
+                    raw = await self.client.post(PATH + "?alt=sse", headers={"x-goog-api-key": "test-key", **headers},
+                                                 json={"contents": PROMPT})
+                    self.assertEqual((raw.status_code, raw.content), (200, PADDING + wire))
+                    self.assertNotIn("x-resume-id", raw.headers)
+            matched = await self.client.post(PATH + "?alt=sse", json={"contents": PROMPT}, headers={
+                "x-goog-api-key": "test-key", "X-Goog-Api-Client": f"{sdk_label()} gl-python/3.11.4"})
+            self.assertEqual(matched.content, PADDING + head + b"\r\n" + sdk_tail)
+        self.assertEqual(len(requests), len(profiles) + 2)
+
+    async def test_exact_empty_provider_dispatch_is_padding_only_for_the_pinned_sdk(self):
+        self.channel = "api_key"
+        head, tail = (encoded(item, studio=False) for item in (HEAD, TAIL))
+        for idle in (b"data:\n\n", b"data: \n\n", b"data\r\n\r\n",
+                     b"id: provider-idle\r\nevent: message\r\ndata: \r\nretry: 8\r\n\r\n"):
+            with self.subTest(idle=idle):
+                wire = head + idle + tail
+                async with self.provider(lambda *_: httpx.Response(200, content=wire, headers=mime(False))) as requests:
+                    sent = []
+                    self.assert_success(await self.receive(self.api(sent.append)))
+                    self.assertEqual(sent, [PADDING, head, PADDING, tail])
+                    raw = await self.client.post(PATH + "?alt=sse", json={"contents": PROMPT})
+                    self.assertEqual((raw.status_code, raw.content), (200, PADDING + wire))
+                self.assertEqual(len(requests), 2)
+
+    async def test_matching_sdk_profile_does_not_project_a_direct_json_array(self):
+        self.channel = "api_key"
+        wire = b"[\r\n" + json.dumps(HEAD, ensure_ascii=False).encode() + b",\r\n" + json.dumps(TAIL).encode() + b"\n]"
+        async with self.provider(lambda *_: httpx.Response(200, content=wire, headers=mime(True))) as requests:
+            raw = await self.client.post(PATH + "?alt=json", json={"contents": PROMPT}, headers={
+                "x-goog-api-key": "test-key", "X-Goog-Api-Client": f"{sdk_label()} gl-python/3.11.4"})
+            self.assertEqual((raw.status_code, raw.content), (200, wire))
+        self.assertEqual(len(requests), 1)
+
     async def test_opening_keepalive_is_transport_only_and_signed_part_roundtrips(self):
         sent = []
         sdk = self.api(sent.append)
@@ -211,10 +272,11 @@ class NativeSDKKeepalive(NativeSDKHarness):
                                 allow_head.set()
 
                 head, tail = (encoded(item, studio=studio) for item in (HEAD, TAIL))
-                split = head.index(PART["text"].encode()) + 1
+                upstream_head = head if studio else b"event: message\r\n" + head
+                split = upstream_head.index(PART["text"].encode()) + 1
                 def wire(_request, _count):
                     return httpx.Response(200, headers=mime(studio), stream=GatedBody(
-                        head[:split], allow_head, head[split:], allow_tail, tail))
+                        upstream_head[:split], allow_head, upstream_head[split:], allow_tail, tail))
 
                 with patch.object(streaming, "HEARTBEAT_INTERVAL", .01):
                     sdk = self.api(on_send)
@@ -262,7 +324,8 @@ class NativeSDKKeepalive(NativeSDKHarness):
                 head = encoded(HEAD, studio=studio)
                 failure = ((json.dumps(ERROR).encode() + b"\n") if studio else encoded(ERROR, studio=False))
                 def wire(_request, _count):
-                    return httpx.Response(200, headers=mime(studio), stream=GatedBody(head, failure))
+                    frames = (head, failure) if studio else (head, b": provider idle\r\n\r\n", failure)
+                    return httpx.Response(200, headers=mime(studio), stream=GatedBody(*frames))
 
                 async with self.provider(wire, (1, 0.0, 0.0)) as requests:
                     async with asyncio.timeout(3):

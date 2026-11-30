@@ -4,7 +4,7 @@ from hashlib import blake2s
 from math import isfinite
 from typing import Optional
 
-from google.genai.types import BlockedReason, Language, Outcome, ToolType
+from google.genai.types import BlockedReason, Language, Outcome, Part, ToolType
 
 from schema_validation import SchemaValidationError
 from tool_arguments import MAX_ARGUMENT_FIELDS, parse_tool_arguments, partial_argument_path
@@ -112,7 +112,7 @@ class ResponsesMediaError(ResponsesProjectionError):
 
 # These native payloads are separate Part kinds, not metadata on text or on a
 # client function call. Their signatures cannot be replayed on a blank Part.
-_RESPONSES_NATIVE_ARMS = (
+_NATIVE_TOOL_ARMS = (
     ("executableCode", "executable_code", (("language", None, "LANGUAGE_UNSPECIFIED"), ("code", None, ""))),
     ("codeExecutionResult", "code_execution_result", (("outcome", None, "OUTCOME_UNSPECIFIED"), ("output", None, ""))),
     ("toolCall", "tool_call", (("toolType", "tool_type", "TOOL_TYPE_UNSPECIFIED"), ("args", None, {}))),
@@ -120,6 +120,7 @@ _RESPONSES_NATIVE_ARMS = (
     ("functionResponse", "function_response", (("name", None, ""), ("response", None, {}),
         ("willContinue", "will_continue", False), ("scheduling", None, "SCHEDULING_UNSPECIFIED"))),
 )
+_NATIVE_TOOL_FIELDS = frozenset(name for wire, attr, _ in _NATIVE_TOOL_ARMS for name in (wire, attr))
 
 
 def _part_fields(source, wire, attribute):
@@ -160,13 +161,16 @@ def _response_result_media(value):
     return False
 
 
-def require_responses_supported_part(part) -> None:
-    """Reject unsupported source data before projecting any carrier or tool batch.
+def has_native_tool_payload(part) -> bool:
+    """Is a provider-owned tool/code Part active, not merely a protobuf default?
 
     SDK Parts and Studio JSON have the same relevant fields. An empty/null
     message, zero enum, empty map or empty media shell is not a payload.
     """
-    for wire, attribute, fields in _RESPONSES_NATIVE_ARMS:
+    if ((type(part) is Part and _NATIVE_TOOL_FIELDS.isdisjoint(part.model_fields_set))
+            or (isinstance(part, dict) and _NATIVE_TOOL_FIELDS.isdisjoint(part))):
+        return False  # Fast path for ordinary text and client calls.
+    for wire, attribute, fields in _NATIVE_TOOL_ARMS:
         for value in _part_fields(part, wire, attribute):
             if value is None:
                 continue
@@ -174,7 +178,13 @@ def require_responses_supported_part(part) -> None:
                     or _nondefault_payload(value, "id", None, "")
                     or any(_nondefault_payload(value, *field) for field in fields)
                     or wire == "functionResponse" and _response_result_media(value)):
-                raise ResponsesProjectionError("Native tool or code output is not supported by this Responses endpoint.")
+                return True
+    return False
+
+
+def require_responses_supported_part(part) -> None:
+    if has_native_tool_payload(part):
+        raise ResponsesProjectionError("Native tool or code output is not supported by this Responses endpoint.")
 
 
 class ToolStreamError(IncompleteResponseError):
@@ -222,7 +232,8 @@ def sdk_function_call(part, *, active=False):
     if (getattr(call, "name", None) or getattr(call, "id", None) or getattr(call, "args", None)
             or getattr(call, "partial_args", None) or getattr(call, "will_continue", None)):
         return call  # Real (even malformed) tool data must still be validated.
-    if active and not getattr(part, "text", None) and sdk_media_payload(part) is None:
+    if (active and not getattr(part, "text", None) and sdk_media_payload(part) is None
+            and not has_native_tool_payload(part)):
         # An otherwise-empty Part can close the current call; a bare late
         # signature can belong to it too. Neither justifies consuming a
         # separate text/thought/media Part as that call's terminator.
@@ -293,7 +304,7 @@ def require_unblocked_response(response) -> None:
 
 
 _UNSPECIFIED_BLOCK = BlockedReason.BLOCKED_REASON_UNSPECIFIED.value
-_KNOWN_PROMPT_BLOCKS = frozenset(reason.value for reason in BlockedReason if reason.value != _UNSPECIFIED_BLOCK)
+KNOWN_PROMPT_BLOCK_REASONS = frozenset(reason.value for reason in BlockedReason if reason.value != _UNSPECIFIED_BLOCK)
 
 
 def responses_prompt_block_reason(reason) -> str | None:
@@ -308,7 +319,7 @@ def responses_prompt_block_reason(reason) -> str | None:
         return None
     # The pinned SDK itself allows unknown enum values. Don't infer either a
     # refusal or a normal completion from an unrecognized explicit status.
-    if value not in _KNOWN_PROMPT_BLOCKS:
+    if value not in KNOWN_PROMPT_BLOCK_REASONS:
         raise IncompleteResponseError("上游 promptFeedback.blockReason 无法识别。")
     return value
 

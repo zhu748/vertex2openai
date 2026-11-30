@@ -43,7 +43,7 @@ from models import OpenAIMessage, OpenAIRequest
 from tool_arguments import parse_tool_arguments
 from tool_policy import validate_model_tool_choice
 from response_validation import IncompleteResponseError
-from thought_signatures import google_metadata, ordinary_part_metadata
+from thought_signatures import google_metadata, has_partial_projection, ordinary_part_metadata
 from signature_origin import VisibleText, is_unrestorable_tool_terminal
 from schema_validation import SchemaValidationError, validate_json_schema, sanitize_for_gemini, validate_tool_name_identity, validate_tool_strict
 
@@ -769,6 +769,9 @@ def anthropic_to_openai_request(body: dict, internal_model: str,
         stream_options={"include_usage": True} if stream else None,
         reasoning_effort=extras.get("reasoning_effort"),
     )
+    # Only an explicit Claude thinking.type=disabled maps to this pinned effort.
+    # Keep the visibility request independent of the console's level override.
+    request._claude_disable_thinking = thinking_effort == "off"
     request._signature_origin_cutoff = origin_cutoff
     return request
 
@@ -947,7 +950,7 @@ def openai_completion_to_anthropic(payload: object, display_model: str, message_
                                    omit_thinking: bool = False) -> dict:
     """内部非流式 OpenAI 响应 → Anthropic message JSON。
 
-    omit_thinking=True（thinking.display=omitted）：跳过 thinking 块，
+    omit_thinking=True（thinking.display=omitted 或 type=disabled）：跳过 thinking 块，
     正文 / 工具 / 用量不受影响（reasoning_tokens 仍计入 usage）。
     """
     if not isinstance(payload, dict):
@@ -1013,11 +1016,18 @@ _FAKE_ORDER_MAX_SLOTS = 64
 
 def _bounded_fake_tool_turn(message):
     calls = message.get("tool_calls")
+    extra = message.get("extra_content")
+    if not isinstance(extra, dict):
+        return False
+    # Dropping a hosted Part does not change the order of remaining public
+    # blocks. This formatting-only exception is NOT an accepted origin shape.
+    if extra.keys() != {"google"} and not (extra.keys() == {"google", "vertex2openai"}
+            and has_partial_projection(extra) and len(extra["vertex2openai"]) == 1):
+        return False
     google = google_metadata(message)
     parts, order = google.get("ordinary_parts"), google.get("part_order")
     if (message.get("role") != "assistant"
             or not message.keys() <= {"role", "content", "reasoning_content", "tool_calls", "extra_content"}
-            or not isinstance(message.get("extra_content"), dict) or set(message["extra_content"]) != {"google"}
             or not isinstance(calls, list) or not calls or not isinstance(parts, list) or not parts
             or len(parts) + len(calls) > _FAKE_ORDER_MAX_SLOTS
             or not isinstance(order, list) or len(order) != len(parts) + len(calls)
@@ -1089,7 +1099,7 @@ class ClaudeStreamState:
       与文本块交错；立即开块会在交错时引用已关闭的块索引（协议违规），
       延迟发射对任意交错顺序都严格合法——Anthropic 客户端也要等
       content_block_stop 之后才能执行工具，无实际时序损失；
-    - omit_thinking=True（thinking.display=omitted）：思考增量直接丢弃，
+    - omit_thinking=True（thinking.display=omitted 或 type=disabled）：思考增量直接丢弃，
       不开 thinking 块也不能伪签；模型仍思考，usage.reasoning_tokens 照计
       （对齐 vertex-master includeThoughts=false 的响应侧口径）；
     - 期间上游的心跳注释帧由外层转换为 ping 事件（约 10s 一个）。

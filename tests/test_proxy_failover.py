@@ -271,9 +271,8 @@ class ChainTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_proxy_attempt_timeout_emits_trace_event(self):
         """多出口窗口超时同样发 first_reply_timeout trace 事件：
-        旧版单出口的“超过 N 秒 / 本次上游读取已中断”说明 + 完整判活口径
-        （思考、正文、工具调用或图片均算回复）+ 自动重试预告，且不再提
-        “当前出口”——超时与出口无关，不能误导用户去怀疑代理。"""
+        说明超过 N 秒和完整判活口径（思考、正文、工具调用或图片均算回复），
+        不归咎于当前出口，也不预告尚未决定的重试。"""
         token = request_tracking._attempt_started.set(None)
         trace_token = None
         try:
@@ -291,9 +290,9 @@ class ChainTests(unittest.IsolatedAsyncioTestCase):
             for item in events:
                 self.assertIn("等待模型首回复超过 0.015 秒", item["message"])
                 self.assertIn("思考、正文、工具调用或图片均算回复", item["message"])
-                self.assertIn("本次上游读取已中断", item["message"])
-                self.assertIn("自动重试", item["message"])
+                self.assertNotIn("重试", item["message"])
                 self.assertNotIn("当前出口", item["message"])
+            self.assertIsNone(trace.data["first_reply_deadline"])
         finally:
             if trace_token is not None:
                 request_tracking.current_trace.reset(trace_token)

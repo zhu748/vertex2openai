@@ -94,6 +94,59 @@ class DiagnosticTests(unittest.TestCase):
                 self.assertEqual(trace.data["sent_bytes" if sent else "generated_bytes"], 8 * len(chunk))
                 self.assertNotIn("first_reply", trace.timings)
 
+    def test_whole_json_at_inspection_limit_borrows_bytes(self):
+        body = '{"choices":[{"message":{"content":"结果🌱"}}]}'.encode()
+        with mock.patch.object(tracking, "MAX_INSPECTION_BYTES", len(body)):
+            for sent in (False, True):
+                for raw in (body, b""):
+                    with self.subTest(sent=sent, empty=not raw):
+                        trace = tracking.RequestTrace("/v1/chat/completions")
+                        observer = tracking.PayloadObserver(trace, sse=False, sent=sent, inspect=True)
+                        with mock.patch.object(observer, "_payload", wraps=observer._payload) as payload:
+                            observer.feed(raw, final=True)
+                        payload.assert_called_once()
+                        self.assertIs(payload.call_args.args[0], raw)
+                        self.assertFalse(observer.buffer)
+                        self.assertEqual(trace.data["sent_bytes" if sent else "generated_bytes"], len(raw))
+                        self.assertEqual(trace.data["sent_content_chars" if sent else "content_chars"], 3 if raw else 0)
+                        self.assertEqual(trace.data["inspection_skipped_bytes"], 0)
+
+    def test_nonstream_custom_bytes_keep_builtin_decoding(self):
+        class WrappedBytes(bytes):
+            def __bytes__(self):
+                return self
+
+            def decode(self, *args, **kwargs):
+                raise AssertionError("diagnostics should read the underlying bytes")
+
+        trace = tracking.RequestTrace("/v1/chat/completions")
+        body = WrappedBytes(b'{"choices":[{"message":{"content":"ready"}}]}')
+        tracking.PayloadObserver(trace, sse=False, inspect=True).feed(body, final=True)
+        self.assertEqual(trace.data["content_chars"], 5)
+
+    def test_nonstream_partial_json_still_assembles_or_skips_before_inspection(self):
+        body = '{"choices":[{"message":{"content":"结果🌱"}}]}'.encode()
+        split = body.index("结".encode()) + 1
+        for limit in (len(body), len(body) - 1):
+            with self.subTest(limit=limit), mock.patch.object(tracking, "MAX_INSPECTION_BYTES", limit):
+                trace = tracking.RequestTrace("/v1/chat/completions")
+                observer = tracking.PayloadObserver(trace, sse=False, inspect=True)
+                with mock.patch.object(observer, "_payload", wraps=observer._payload) as payload:
+                    observer.feed(body[:split])
+                    payload.assert_not_called()
+                    self.assertEqual(observer.buffer, body[:split])
+                    observer.feed(body[split:], final=True)
+                    if limit == len(body):
+                        payload.assert_called_once_with(body)
+                        self.assertEqual(trace.data["content_chars"], 3)
+                    else:
+                        observer.feed(b"", final=True)
+                        payload.assert_not_called()
+                        self.assertTrue(observer.skipping)
+                self.assertFalse(observer.buffer)
+                self.assertEqual(trace.data["generated_bytes"], len(body))
+                self.assertEqual(trace.data["inspection_skipped_bytes"], 0 if limit == len(body) else len(body))
+
     def test_split_utf8_and_heartbeats_do_not_produce_false_first_text(self):
         trace = tracking.RequestTrace("/v1/chat/completions")
         observer = tracking.PayloadObserver(trace)
@@ -120,6 +173,57 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(trace.data["reasoning_chars"], 5)
         self.assertEqual(trace.data["usage"], {"promptTokenCount": 10})
         self.assertEqual(trace.data["finish_reasons"], ["STOP"])
+
+    def test_chat_usage_keeps_only_known_detail_counters_in_fresh_objects(self):
+        trace = tracking.RequestTrace("/v1/chat/completions")
+        prompt_details = {"cached_tokens": 0, "unknown_tokens": 52, "note": "local fixture"}
+        completion_details = {"reasoning_tokens": 4, "other": {"total": 10}}
+        trace.inspect_payload({"usage": {
+            "prompt_tokens": 12, "completion_tokens": 7, "total_tokens": 20,
+            "prompt_tokens_details": prompt_details,
+            "completion_tokens_details": completion_details,
+            "extra_details": {"unknown_tokens": 12},
+        }})
+        snapshot = trace.snapshot()["usage"]
+        self.assertIsNot(snapshot["prompt_tokens_details"], prompt_details)
+        self.assertIsNot(snapshot["completion_tokens_details"], completion_details)
+        prompt_details["cached_tokens"] = 35
+        completion_details.clear()
+        self.assertEqual(snapshot, {
+            "prompt_tokens": 12, "completion_tokens": 7, "total_tokens": 20,
+            "prompt_tokens_details": {"cached_tokens": 0},
+            "completion_tokens_details": {"reasoning_tokens": 4},
+        })
+        trace.inspect_payload({"usage": {"total_tokens": 20}})
+        self.assertEqual(trace.snapshot()["usage"], {"total_tokens": 20})
+
+    def test_chat_usage_does_not_coerce_nested_values(self):
+        class IntSubclass(int):
+            pass
+
+        for value in (None, True, False, -2, 3.0, "3", [3], {"value": 3}, IntSubclass(3)):
+            with self.subTest(value=value, kind=type(value).__name__):
+                trace = tracking.RequestTrace("/v1/chat/completions")
+                trace.inspect_payload({"usage": {
+                    "total_tokens": 20,
+                    "prompt_tokens_details": {"cached_tokens": value},
+                    "completion_tokens_details": {"reasoning_tokens": value},
+                }})
+                self.assertEqual(trace.snapshot()["usage"], {"total_tokens": 20})
+
+    def test_nested_usage_details_do_not_expand_other_paths_or_estimates(self):
+        details = {"prompt_tokens_details": {"cached_tokens": 5},
+                   "completion_tokens_details": {"reasoning_tokens": 2}}
+        for path in ("/v1/messages", "/v1/responses", "/v1/chat/completions/"):
+            with self.subTest(path=path):
+                trace = tracking.RequestTrace(path)
+                trace.inspect_payload({"usage": {"total_tokens": 20, **details}})
+                self.assertEqual(trace.snapshot()["usage"], {"total_tokens": 20})
+        trace = tracking.RequestTrace("/v1/chat/completions")
+        trace.inspect_payload({"usageMetadata": {"cachedContentTokenCount": 5, "totalTokenCount": 20, **details}})
+        self.assertEqual(trace.snapshot()["usage"], {"cachedContentTokenCount": 5, "totalTokenCount": 20})
+        trace.inspect_payload({"usage": {"estimated": True, "total_tokens": 20, **details}})
+        self.assertEqual(trace.snapshot()["usage"], {"estimated": True, "total_tokens": 20})
 
     def test_stream_error_remains_error_after_successful_http_delivery(self):
         trace = tracking.RequestTrace("/v1/chat/completions")

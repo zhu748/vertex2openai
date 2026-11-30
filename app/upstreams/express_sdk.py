@@ -257,6 +257,9 @@ class ExpressSDKUpstream(BaseUpstream):
             prefill=prefill_active or bool(prefill_text),
         )
         gen_config_dict = create_generation_config(request_obj, settings=search_settings)
+        # The translated endpoint owns this terminal and output budget. Do not
+        # let the SDK consume CONTINUATION by issuing a second generation.
+        gen_config_dict["automatic_continuation"] = False
         if text_transport and text_transport.native_stream:
             gen_config_dict["tool_config"]["function_calling_config"]["stream_function_call_arguments"] = True
         thinking_config = _build_thinking_config(

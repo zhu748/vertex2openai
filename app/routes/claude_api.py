@@ -81,6 +81,7 @@ from proxy_resolver import ProxyUsage, current_proxy_usage
 from replay_event import ReplayEvent
 from client_pool import get_pooled_express_client
 from request_tracking import configure as track_configure
+from request_tracking import current_trace
 from response_validation import IncompleteResponseError
 from request_connection import BodyTooLargeError, ClientConnection
 from stream_cleanup import await_owned_close
@@ -150,10 +151,13 @@ async def get_claude_auth(
 # 工具函数
 # ============================================================
 
-async def _parse_json_body(fastapi_request: Request) -> dict:
+async def _parse_json_body(fastapi_request: Request, *, cache_decoded: bool = True) -> dict:
     """手动解析 JSON 体：让 400 错误保持 Anthropic 形状（而非 FastAPI 422）。"""
     try:
-        body = await fastapi_request.json()
+        # Same decoder as Request.json(), without caching the decoded tree
+        # when Messages will discard parts of it during translation.
+        body = (await fastapi_request.json() if cache_decoded
+                else json.loads(await fastapi_request.body()))
     except (BodyTooLargeError, IngressError):
         raise
     except Exception:
@@ -234,17 +238,17 @@ async def _claude_frames(queue: ByteBoundedQueue, producer: asyncio.Task, ready:
 def _translate_openai_sse_frame(state: ClaudeStreamState, item: Optional[bytes]):
     """Decode one input locally; retain only output frames or state genuinely needed later."""
     if item is None:
-        return None, [PING_EVENT]
+        return None, [PING_EVENT], None
     # Extra leading empty lines do not dispatch an event.
     text = item.decode("utf-8", errors="replace").lstrip("\r\n")
     event = ReplayEvent(text)
     if not event.has_data:
-        return None, [PING_EVENT] if text.startswith(":") else []
+        return None, [PING_EVENT] if text.startswith(":") else [], None
     data = event.data().strip(" \t\r\n")
     if not data:
-        return None, []
+        return None, [], None
     if data == "[DONE]":
-        return "done", []
+        return "done", [], None
     try:
         payload = json.loads(data)
     except (ValueError, TypeError):
@@ -252,9 +256,9 @@ def _translate_openai_sse_frame(state: ClaudeStreamState, item: Optional[bytes])
     if not isinstance(payload, dict):
         raise IncompleteResponseError("上游 OpenAI 流事件必须是 JSON 对象。")
     if error := payload.get("error"):
-        code = error.get("code") if isinstance(error, dict) else None
+        original_code = error.get("code") if isinstance(error, dict) else None
         try:
-            code = int(code)
+            code = int(original_code)
         except (ValueError, TypeError, OverflowError):
             code = 502
         message = _openai_error_message(payload, "上游流式响应出错。")
@@ -262,11 +266,22 @@ def _translate_openai_sse_frame(state: ClaudeStreamState, item: Optional[bytes])
         # A committed stream can only carry the optional wait as a bounded comment.
         frames = [f": retry-after {hint}\n\n"] if hint is not None else []
         frames.append(error_event(anthropic_error_type(code), message))
-        return "error", frames
+        # The wire can safely keep its fallback error type, but the trace must
+        # not claim a status that wasn't present as a valid integer.
+        status = original_code if type(original_code) is int and 400 <= original_code <= 599 else None
+        return "error", frames, status
     if not payload.get("choices") and isinstance(payload.get("usage"), dict):
         state.feed_usage(payload["usage"])
-        return None, []
-    return None, state.feed_openai_chunk(payload)
+        return None, [], None
+    return None, state.feed_openai_chunk(payload), None
+
+
+def _note_claude_stream_error(connection: Optional[ClientConnection], status: int) -> None:
+    if (connection is not None and not connection.closed and connection.delivery_possible
+            and (trace := current_trace.get())):
+        with trace._lock:
+            if trace.data["outcome"] != "error" or trace.data.get("error_code") != status:
+                trace.note_error("上游流式请求失败。", status)
 
 
 async def _publish_delivered_signature(proof, connection):
@@ -323,12 +338,16 @@ def _claude_stream_response(response: StreamingResponse, display_model: str, *,
             # message_start 先行：不等上游首字节，客户端连接立刻建立
             yield state.message_start_event()
             async for item in _claude_frames(frame_queue, producer, ready):
-                terminal, frames = _translate_openai_sse_frame(state, item)
+                terminal, frames, status = _translate_openai_sse_frame(state, item)
                 del item
                 # The list contains only this translated chunk; retire each
                 # rendered event once offered to the consumer.
                 frames.reverse()
                 while frames:
+                    # The optional advisory precedes the typed error. Do not
+                    # classify a buffered error if the peer stops at the hint.
+                    if status is not None and len(frames) == 1:
+                        _note_claude_stream_error(connection, status)
                     yield frames.pop()
                 if terminal:
                     failed = terminal == "error"
@@ -421,7 +440,7 @@ async def claude_messages(fastapi_request: Request, api_key: str = Depends(get_c
     仅把错误体改写为 Anthropic 形状；流式已开始后错误以 SSE error 事件表达。
     """
     try:
-        body = await _parse_json_body(fastapi_request)
+        body = await _parse_json_body(fastapi_request, cache_decoded=False)
     except ClaudeRequestError as exc:
         return claude_error(400, exc.err_type, str(exc))
 
@@ -442,24 +461,29 @@ async def claude_messages(fastapi_request: Request, api_key: str = Depends(get_c
     except SchemaValidationError as exc:
         return claude_error(400, "invalid_request_error", str(exc))
 
-    # thinking.display=omitted：响应侧不回传思考块（对齐 vertex-master
-    # includeThoughts 口径；模型照常思考，reasoning_tokens 照计 usage）。
+    # Explicit opt-outs suppress public thinking even if the provider returns it.
+    # The actual provider usage remains unchanged.
     bind_signature_origins(request_obj, api_key)
-    omit_thinking = anthropic_omit_thinking(body)
+    disabled = request_obj._claude_disable_thinking
+    omit_thinking = disabled or anthropic_omit_thinking(body)
     projection = None
     delivered_origin = None
     if omit_thinking:
-        projection = OmittedClaudeProjection(request_obj._signature_output_prefix, body.get("metadata"))
+        projection = OmittedClaudeProjection(
+            request_obj._signature_output_prefix, body.get("metadata"), disabled=disabled)
         request_obj._signature_output_destination = projection.set_destination
         # The OpenAI wire projection contains reasoning the public Claude
         # response has explicitly omitted. Never register it as delivered.
         request_obj._signature_output_prefix = None
-        bind_omitted_claude_projection(request_obj, body.get("metadata"))
+        bind_omitted_claude_projection(request_obj, body.get("metadata"), disabled=disabled)
     elif request_obj._signature_output_prefix:
         # Unlike the internal Chat delivery, this translator can still refuse
         # or abandon a reply before a real public Messages result exists.
         delivered_origin = DeliveredOrigin()
         request_obj._stage_signature_origin = delivered_origin.stage
+    # Translation and signature binding have finished reading the original
+    # tree. Keep discarded history (e.g. old thinking text) out of provider I/O.
+    del body
     request_started = time.monotonic()
     stream_state = None
     if request_obj.stream:

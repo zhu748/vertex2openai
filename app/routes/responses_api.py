@@ -32,7 +32,7 @@ from responses_protocol import (
 from retry_policy import advisory_headers, bounded_sse_advisory, response_retry_after
 from routes.chat_api import call_upstream
 from runtime_state import app_state
-from schema_validation import SchemaValidationError, preflight_schema_contracts, validate_request_schemas
+from schema_validation import SchemaValidationError, validate_request_schemas
 from signature_origin import (
     OriginBatch,
     bind_signature_origins,
@@ -77,8 +77,9 @@ def _parse_request(raw):
         raise ResponsesRequestError("body", "invalid JSON request body") from None
     parsed = parse_responses_request(body)
     validate_parallel_tool_calls(parsed.chat)
-    validate_request_schemas(parsed.chat)  # inexpensive shape checks are still before SSE
-    preflight_schema_contracts(parsed.chat)
+    # Full validation includes reference expansion and positional schema checks.
+    # Reject these before opening SSE, without repeating the lighter preflight.
+    validate_request_schemas(parsed.chat)
     return parsed
 
 

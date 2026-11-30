@@ -176,6 +176,188 @@ class CrossChannelStreamCountsTests(SchemaRouteHarness):
                         self.assertEqual(self.calls, [primary] if final == primary else [primary, standby])
                         self.assertEqual(self.delta(before), (1, 0, 1, 0, 0))
 
+    def assert_chat_provider_error(self, reply, channel, code, hint):
+        self.assertEqual(reply.status_code, 200)
+        error, = (frame["error"] for frame in chunks(reply.text) if "error" in frame)
+        self.assertEqual((error["code"], error.get("retry_after")), (code, hint))
+        self.assertIn(f"{channel} fixture failure", error["message"])
+        self.assertEqual(reply.text.count("data: [DONE]"), 1)
+        self.assertTrue(reply.text.endswith("data: [DONE]\n\n"))
+
+    async def test_direct_chat_records_accepted_quota_error_with_or_without_payload_inspection(self):
+        self.settings["cross_channel_fallback"] = False
+        for primary in CHANNELS:
+            for diagnostics in (False, True):
+                with self.subTest(primary=primary, diagnostics=diagnostics):
+                    self.select(primary)
+                    self.settings["request_diagnostics"] = diagnostics
+                    self.answers[primary] = (429, "17")
+                    before = self.counters.get_json_stats()
+                    reply = await self.send("openai")
+                    self.assert_chat_provider_error(reply, primary, 429, "17")
+                    self.assertIsNone(reply.headers.get("retry-after"))  # already committed SSE
+                    trace = request_registry.get(reply.headers["x-trace-id"]).snapshot(detail=True)
+                    self.assertEqual((trace["outcome"], trace["error_code"], trace["attempts"], trace["retries"]),
+                                     ("error", 429, 1, 0))
+                    events = [event["kind"] for event in trace["events"]]
+                    self.assertEqual(events.count("error"), 2 if diagnostics else 0)
+                    self.assertNotIn("retry_wait", events)
+                    if diagnostics:
+                        self.assertIn(f"{primary} fixture failure", trace["last_error"])
+                    else:
+                        self.assertEqual(trace["last_error"], "上游流式请求失败。")
+                    self.assertEqual(self.calls, [primary])
+                    self.assertEqual(self.delta(before), (1, 0, 1, 0, 0))
+
+    async def test_direct_chat_records_only_the_accepted_fallback_error(self):
+        self.settings["request_diagnostics"] = False
+        for primary in CHANNELS:
+            for standby_failure in (None, (429, "17"), (503, None)):
+                with self.subTest(primary=primary, standby_failure=standby_failure):
+                    standby = self.select(primary)
+                    self.answers[primary] = (502, None)
+                    if standby_failure:
+                        self.answers[standby] = standby_failure
+                    before = self.counters.get_json_stats()
+                    reply = await self.send("openai")
+                    self.assertEqual(self.calls, [primary, standby])
+                    trace = request_registry.get(reply.headers["x-trace-id"]).snapshot(detail=True)
+                    self.assertEqual((trace["attempts"], trace["retries"]), (2, 0))
+                    self.assertFalse({"retry_wait", "error"}.intersection(event["kind"] for event in trace["events"]))
+                    self.assertNotIn(f"{primary} fixture failure", reply.text)
+                    if standby_failure:
+                        code, hint = standby_failure
+                        self.assert_chat_provider_error(reply, standby, code, hint)
+                        self.assertEqual((trace["outcome"], trace["error_code"]), ("error", code))
+                        self.assertEqual(self.delta(before), (1, 0, 1, 0, 0))
+                    else:
+                        self.assertEqual(self.output_text(reply.text, "openai"), SENT_TEXT)
+                        self.assertEqual(reply.text.count("data: [DONE]"), 1)
+                        self.assertEqual(trace["outcome"], "succeeded")
+                        self.assertNotIn("error_code", trace)
+                        usage = (7, 3) if standby == "express" else (0, 0)
+                        self.assertEqual(self.delta(before), (1, 1, 0, *usage))
+
+    async def test_direct_chat_provider_retry_keeps_its_existing_attempt_events(self):
+        self.settings.update(cross_channel_fallback=False, retry_max=1, retry_backoff_seconds=.01,
+                             retry_jitter_seconds=0, request_diagnostics=False)
+        provider = self.provider
+
+        async def retrying(channel, req):
+            self.answers[channel] = (429, "17") if self.calls else (503, None)
+            return await provider(channel, req)
+
+        with patch.object(self, "provider", retrying):
+            for primary in CHANNELS:
+                with self.subTest(primary=primary):
+                    self.select(primary)
+                    before = self.counters.get_json_stats()
+                    reply = await self.send("openai")
+                    self.assert_chat_provider_error(reply, primary, 429, "17")
+                    self.assertEqual(self.calls, [primary, primary])
+                    trace = request_registry.get(reply.headers["x-trace-id"]).snapshot(detail=True)
+                    self.assertEqual((trace["outcome"], trace["error_code"], trace["attempts"], trace["retries"]),
+                                     ("error", 429, 2, 1))
+                    events = [event["kind"] for event in trace["events"]]
+                    self.assertEqual(events.count("retry_wait"), 1)
+                    self.assertEqual(events.count("attempt"), 2)
+                    self.assertNotIn("error", events)
+                    self.assertEqual(self.delta(before), (1, 0, 1, 0, 0))
+
+    def assert_claude_provider_error(self, reply, channel, kind, hint):
+        self.assertEqual(reply.status_code, 200)
+        self.assertIsNone(reply.headers.get("retry-after"))
+        frames = chunks(reply.text)
+        self.assertEqual(frames[0]["type"], "message_start")
+        self.assertNotIn("message_stop", [frame["type"] for frame in frames])
+        error, = (frame["error"] for frame in frames if frame["type"] == "error")
+        self.assertEqual(error["type"], kind)
+        self.assertIn(f"{channel} fixture failure", error["message"])
+        self.assertEqual(set(error), {"type", "message"})
+        self.assertEqual(": retry-after " in reply.text, hint is not None)
+        if hint is not None:
+            self.assertIn(f": retry-after {hint}\n\n", reply.text)
+
+    async def test_claude_records_typed_quota_status_without_payload_inspection(self):
+        self.settings["cross_channel_fallback"] = False
+        for primary in CHANNELS:
+            for fake in (False, True):
+                for diagnostics in (False, True):
+                    with self.subTest(primary=primary, fake=fake, diagnostics=diagnostics):
+                        self.select(primary)
+                        self.settings.update(fake_streaming=fake, request_diagnostics=diagnostics)
+                        self.answers[primary] = (429, "17")
+                        before = self.counters.get_json_stats()
+                        reply = await self.send("claude")
+                        self.assert_claude_provider_error(reply, primary, "rate_limit_error", "17")
+                        trace = request_registry.get(reply.headers["x-trace-id"]).snapshot(detail=True)
+                        self.assertEqual((trace["outcome"], trace.get("error_code"), trace["http_status"]),
+                                         ("error", 429, 200))
+                        self.assertEqual((trace["attempts"], trace["retries"], trace["connection"]),
+                                         (1, 0, "completed"))
+                        self.assertEqual([event["kind"] for event in trace["events"]].count("error"),
+                                         2 if diagnostics else 0)
+                        if diagnostics:
+                            self.assertIn(f"{primary} fixture failure", trace["last_error"])
+                        else:
+                            self.assertEqual(trace["last_error"], "上游流式请求失败。")
+                        self.assertEqual(self.calls, [primary])
+                        self.assertEqual(self.delta(before), (1, 0, 1, 0, 0))
+                        self.assertEqual(admission.generation_limiter.active, 0)
+
+    async def test_claude_records_only_the_selected_typed_error(self):
+        self.settings["request_diagnostics"] = False
+        for primary in CHANNELS:
+            for error in (False, True):
+                with self.subTest(primary=primary, error=error):
+                    standby = self.select(primary)
+                    self.answers[primary] = (502, None)
+                    if error:
+                        self.answers[standby] = (429, "17")
+                    before = self.counters.get_json_stats()
+                    reply = await self.send("claude")
+                    self.assertEqual(self.calls, [primary, standby])
+                    self.assertNotIn(f"{primary} fixture failure", reply.text)
+                    trace = request_registry.get(reply.headers["x-trace-id"]).snapshot()
+                    self.assertEqual((trace["attempts"], trace["retries"]), (2, 0))
+                    if error:
+                        self.assert_claude_provider_error(reply, standby, "rate_limit_error", "17")
+                        self.assertEqual((trace["outcome"], trace.get("error_code")), ("error", 429))
+                        self.assertEqual(self.delta(before), (1, 0, 1, 0, 0))
+                    else:
+                        self.assertEqual(self.output_text(reply.text, "claude"), SENT_TEXT)
+                        self.assertEqual(reply.text.count("event: message_stop"), 1)
+                        self.assertEqual((trace["outcome"], trace.get("error_code")), ("succeeded", None))
+                        usage = (7, 3) if standby == "express" else (0, 0)
+                        self.assertEqual(self.delta(before), (1, 1, 0, *usage))
+
+    async def test_claude_advisory_without_typed_error_does_not_record_its_code(self):
+        self.settings["request_diagnostics"] = False
+        for primary in CHANNELS:
+            with self.subTest(primary=primary):
+                self.select(primary)
+                self.answers[primary] = (429, "17")
+                peer = self.peer("claude", [])
+                advisory = []
+                before = self.counters.get_json_stats()
+
+                async def drop(message):
+                    if b": retry-after 17" in message.get("body", b""):
+                        advisory.append(message["body"])
+                        await peer.drop()
+
+                await asyncio.wait_for(peer.run(drop), 2)
+                self.assertEqual(advisory, [b": retry-after 17\n\n"])
+                attempted = b"".join(m.get("body", b"") for m in (*peer.messages, *peer.discarded))
+                self.assertNotIn(b"event: error", attempted)
+                self.assertFalse(peer.scope["state"]["client_connection"].final_body_sent)
+                trace_id = dict(peer.messages[0]["headers"])[b"x-trace-id"].decode()
+                trace = request_registry.get(trace_id).snapshot()
+                self.assertIsNone(trace.get("error_code"))
+                self.assertEqual(self.calls, [primary])
+                self.assertEqual(self.delta(before), (1, 0, 1, 0, 0))
+                self.assertEqual(admission.generation_limiter.active, 0)
+
     async def test_unavailable_standby_replays_and_counts_the_primary_error_once(self):
         for primary in CHANNELS:
             for dialect in DIALECTS:

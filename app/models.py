@@ -96,6 +96,8 @@ class OpenAIRequest(BaseModel):
     # Set only by the public Responses projection. Its internal Chat producer
     # must deliver provider items, never compatibility text for a Chat UI.
     _completion_target: Literal["chat", "responses"] = PrivateAttr(default="chat")
+    # Only the Messages translator can request this provider/output behavior.
+    _claude_disable_thinking: bool = PrivateAttr(default=False)
     _responses_lineage: "ResponsesLineage | None" = PrivateAttr(default=None)
     _signature_output_prefix: bytes | None = PrivateAttr(default=None)
     _signature_origin_cutoff: int | None = PrivateAttr(default=None)
@@ -165,7 +167,12 @@ def message_text(content: Any) -> str:
     return ""
 
 
+def file_data_is_image(mime_type: str | None) -> bool:
+    # Keep the existing image presentation for links with no MIME hint.
+    return not mime_type or mime_type.startswith("image/")
+
+
 def file_data_markdown(file_uri: str, mime_type: str | None = None) -> str:
     """Readable OpenAI fallback for Gemini URI media; native paths keep fileData."""
-    image = not mime_type or mime_type.startswith("image/")
+    image = file_data_is_image(mime_type)
     return f"{'!' if image else ''}[{'Image' if image else 'File'}]({file_uri})"

@@ -425,6 +425,7 @@ async def _execute_stream_request_generator_once(
                         "hidden_thought",
                         "function_call",
                         "thought_signature",
+                        "unprojected_native_part",
                         "native_part",
                         "native_parts",
                     ):

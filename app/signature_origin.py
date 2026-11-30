@@ -604,12 +604,12 @@ def bind_signature_origins(request, api_key):
         return
 
 
-_UNRESTORABLE_ORIGIN = SignatureRecord(SignatureState.AMBIGUOUS)
+UNRESTORABLE_ORIGIN = SignatureRecord(SignatureState.AMBIGUOUS)
 
 
 def mark_unrestorable_origin(key):
     """An accepted, identifiable generation also counts when its bytes cannot be kept."""
-    signature_store.put_record(key, _UNRESTORABLE_ORIGIN)
+    signature_store.put_record(key, UNRESTORABLE_ORIGIN)
 
 
 def is_unrestorable_tool_terminal(finish):
@@ -722,13 +722,13 @@ def _responses_legacy_contradicts(keys, calls, budget):
 def responses_item_record(scope: bytes | None, count: int, index: int) -> SignatureRecord:
     """A present but missing or invalid witness always vetoes weaker lookup."""
     if not scope or not 0 <= index < count <= _MAX_CALLS:
-        return _UNRESTORABLE_ORIGIN
+        return UNRESTORABLE_ORIGIN
     record = _responses_receipt(scope)
     if record is None:
-        return _UNRESTORABLE_ORIGIN
+        return UNRESTORABLE_ORIGIN
     bounds = _responses_slot_bounds(record.signature, count)
     if not bounds:
-        return _UNRESTORABLE_ORIGIN
+        return UNRESTORABLE_ORIGIN
     start, end = bounds[index]
     state = (SignatureState.SIGNED if end > start else SignatureState.UNSIGNED_FOLLOWER if index
              else SignatureState.UNKNOWN)

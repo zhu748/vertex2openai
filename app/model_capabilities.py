@@ -400,13 +400,14 @@ def resolve_thinking(model_name: str, request: Any, settings: Dict[str, Any],
     优先级（默认）：单次请求 reasoning_effort > 控制台/该模型专属 > 家族默认。
 
     控制台 native_thinking_mode（原生思考控制，向后兼容旧 hide_thoughts/thinking_force_console 布尔）：
-    - "request"（默认）：跟随请求 effort（无则控制台/模型默认），返回思考。
+    - "request"（默认）：跟随请求 effort（无则控制台/模型默认）。
     - "off"（关闭原生思考，酒馆预设推荐）：把思考压到该模型最低合法档
       （3.x/4.x=minimal/low，生图=minimal/high），忽略前端 effort，并 include_thoughts=False。**重要：batchGraphql(Studio) 会忽略
       includeThoughts，故 Cookie 通道还需在响应侧剥离思考块（见 chat_completions）；把档位压到 minimal
       才是 Studio 下真正减少原生思考、避免重预设思考阶段被截断的关键（已真机验证）。**
-    - "console"（强制控制台档位）：忽略前端 effort，用控制台/该模型专属档位（未设则模型默认），返回思考。
+    - "console"（强制控制台档位）：忽略前端 effort，用控制台/该模型专属档位（未设则模型默认）。
 
+    Claude thinking.type=disabled 独立控制是否回传思考，不改变上述档位优先级。
     另外 prefill_suppress_thinking（默认开）：检测到预填充时等效走 "off" 压制路径。
     """
     prof = get_profile(model_name)
@@ -431,7 +432,7 @@ def resolve_thinking(model_name: str, request: Any, settings: Dict[str, Any],
     ignore_client = bool(suppress or mode == "console")
 
     req_effort = None if ignore_client else _effort(request)
-    include_thoughts = not suppress
+    include_thoughts = not suppress and not getattr(request, "_claude_disable_thinking", False)
 
     if prof["thinking_kind"] == "level":
         levels = prof["thinking_levels"]

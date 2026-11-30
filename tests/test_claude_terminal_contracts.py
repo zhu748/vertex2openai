@@ -45,6 +45,20 @@ class ClaudeTerminalRouteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([e["type"] for e in wire], ["message_start", "error"])
                 self.assertEqual(wire[-1]["error"], {"type": "rate_limit_error", "message": "original quota"})
 
+    def test_only_original_http_status_is_kept_for_trace(self):
+        state = claude_api.ClaudeStreamState("model", omit_thinking=False)
+        for code, status, kind in (
+            (429, 429, "rate_limit_error"), ("429", None, "rate_limit_error"),
+            (429.0, None, "rate_limit_error"), (200, None, "api_error"),
+            (True, None, "api_error"), (None, None, "api_error"),
+        ):
+            with self.subTest(code=code):
+                source = {"error": {"code": code, "message": "original quota", "retry_after": "17"}}
+                frame = f"data: {json.dumps(source)}\n\n".encode()
+                terminal, output, observed = claude_api._translate_openai_sse_frame(state, frame)
+                self.assertEqual((terminal, observed), ("error", status))
+                self.assertEqual(output, [": retry-after 17\n\n", claude_api.error_event(kind, "original quota")])
+
     async def test_header_only_transcodes_no_unvalidated_headers(self):
         first = JSONResponse({"error": {"message": "original quota", "retry_after": "13"}},
                              status_code=429, headers={"retry-after": "not a delay", "x-private": "internal"})

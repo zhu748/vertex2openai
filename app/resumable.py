@@ -65,6 +65,16 @@ class ResumeRequestError(ValueError):
         super().__init__(message)
 
 
+class ReplaySourceTerminal(str):
+    """Internal marker for an actual Chat DONE; the public frame is unchanged."""
+    __slots__ = ("verify",)
+
+    def __new__(cls, verify):
+        terminal = super().__new__(cls, DONE_FRAME)
+        terminal.verify = verify
+        return terminal
+
+
 def resume_cursor(request) -> tuple[Optional[str], int, bool]:
     generation = (request.headers.get("x-resume-id") or "").strip() or None
     raw = (request.headers.get("last-event-id") or "").strip()
@@ -173,7 +183,7 @@ async def _publish_at_deadline(buf, remaining, timer):
 
     async def expire():
         if not buf.done:
-            await buf.fail_deadline()  # atomic, wakes all readers immediately
+            await buf.fail_deadline(protect_terminal=True)
         # A timely terminal wins; shutdown/grace/sweep may already be doing
         # the closing. Do not issue a second cancellation into an async finally.
         if buf._retired_by == "deadline" and not exiting and not owner.cancelling():
@@ -434,6 +444,7 @@ class ResumableBuffer:
         self.last_disconnect_grace_seconds = None
         self._retired_by = None  # "grace" is stale; a "deadline" result is replayable
         self._response_cleanup = None
+        self._source_terminal = None
         self.owner_trace = current_trace.get()
         self.request_key = ""
         self.trace_id = None
@@ -478,6 +489,15 @@ class ResumableBuffer:
         self.bytes_stored += size
         self.events.append(frame)
 
+    async def reserve_source_terminal(self, frame: ReplaySourceTerminal) -> bool:
+        """Take a timely wire terminal before bounded producer verification."""
+        async with self._cond:
+            if self.done:
+                return False
+            self._check_write_deadline_locked()
+            self._source_terminal = frame
+            return True
+
     async def finish(self, status: str = "done", error: str | dict | None = None,
                      payload: Optional[dict] = None, status_code: Optional[int] = None,
                      *, terminal_frame: str | ReplayEvent | None = None, retry_after: Optional[str] = None,
@@ -494,7 +514,8 @@ class ResumableBuffer:
         async with self._cond:
             if self.done:
                 return
-            self._check_write_deadline_locked()
+            if self._source_terminal is None or terminal_frame is not self._source_terminal:
+                self._check_write_deadline_locked()
             if terminal_frame is not None:
                 # Readers and the deadline must observe the frame and its outcome together.
                 self._append_locked(self.event_frame(terminal_frame))
@@ -554,6 +575,7 @@ class ResumableBuffer:
         # how long the receipt (and its idempotency mapping) must be retained.
         self.finished_at = time.time()
         self.finished_monotonic = time.monotonic()
+        self._source_terminal = None
         self._cancel_grace_timer()
         self._cond.notify_all()
 
@@ -633,6 +655,11 @@ class ResumableBuffer:
         if not self._fail_locked(str(StreamDeadlineExceeded()), 504, "timeout"):
             return False
         self._retired_by = "deadline"
+        # Readers already have the timeout even if transport cleanup holds
+        # the generation lease. The first-reply wait is no longer active.
+        if self.owner_trace:
+            with self.owner_trace._lock:
+                self.owner_trace.data["first_reply_deadline"] = None
         return True
 
     def _check_write_deadline_locked(self):
@@ -641,8 +668,12 @@ class ResumableBuffer:
             self._fail_deadline_locked()
             raise StreamDeadlineExceeded()
 
-    async def fail_deadline(self) -> bool:
+    async def fail_deadline(self, *, protect_terminal=False) -> bool:
         async with self._cond:
+            # A watchdog or sweep cannot supersede an already received DONE
+            # while the pump attempts its bounded post-terminal verification.
+            if protect_terminal and self._source_terminal is not None:
+                return False
             return self._fail_deadline_locked()
 
     # ---------- 读取端（可以有多个、可以中途离开再回来） ----------
@@ -1060,7 +1091,7 @@ class ResumableStore:
     async def _retire_locked(self, buf, *, deadline=False):
         """Settle once; keep the receipt, admission guard and bytes through teardown."""
         if deadline:
-            settled = await buf.fail_deadline()
+            settled = await buf.fail_deadline(protect_terminal=True)
         else:
             settled = await buf.fail("客户端断开已超过续传窗口，本轮上游请求已取消。", 410, "superseded")
             buf._retired_by = "grace"  # even an already-settled receipt can become stale
@@ -1276,7 +1307,13 @@ async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any], *
                     code = error.get("code") if isinstance(error, dict) else None
                     stream_error_code = code if isinstance(code, int) and 400 <= code <= 599 else 502
             if event.is_done():
-                terminal = event
+                if isinstance(chunk, ReplaySourceTerminal):
+                    if not await buf.reserve_source_terminal(chunk):
+                        return
+                    terminal = chunk
+                    await chunk.verify()
+                else:
+                    terminal = event
                 break
             if await buf.append(buf.event_frame(event)) is None:
                 return
@@ -1299,7 +1336,7 @@ async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any], *
         print(f"❌ [续传缓冲] {buf.id} 上游读取失败：{msg}")
         from upstream_errors import extract_upstream_error
         code, message = extract_upstream_error(e)
-        await buf.fail(message, code, within_deadline=True)
+        await buf.fail(message, code, within_deadline=not isinstance(terminal, ReplaySourceTerminal))
     finally:
         if chat_proof is not None:
             chat_proof.discard()

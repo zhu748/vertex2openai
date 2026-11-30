@@ -226,8 +226,9 @@ curl -s https://你的域名/v1beta/models -H "x-goog-api-key: 你的API_KEY"
   （与 OpenAI 端点同一把 Key，常量时间比较校验）。
   ⚠️ 安全提示：`?key=` 写法的 Key 会进入反向代理的访问日志与浏览器历史（本服务自身日志已脱敏）。
   这是 Gemini 客户端兼容的固有暴露面；公网部署建议优先用 Header 写法，并在反代层屏蔽含 `?key=` 的访问日志。
-- **双前缀**：`/v1beta/...`（Generative Language 风格）与 `/v1/...`（Vertex 风格）都注册了 POST 透传；
-  模型列表只在 `/v1beta/models`（`/v1/models` 保持 OpenAI 格式，供 OpenAI 生态使用）。
+- **原生 POST 入口**：支持 `/v1beta/models/...` 和 `/v1/models/...`。Python `google-genai 2.31.0`
+  在 Enterprise 模式下会把裸模型名展开为版本路径下的 `publishers/google/models/...`，不会自动命中这两个入口。
+  此模式的接入写法见下方「原生工具续轮」。Gemini 模型列表只在 `GET /v1beta/models`，`GET /v1/models` 保持 OpenAI 格式。
 - **上游选择与重试**：复用 Express Key 池（轮询/随机）与 location 钉定；429/5xx 与网络异常按
   控制台 `retry_max` / `retry_backoff_seconds` / `retry_jitter_seconds` 重试（总尝试次数 =
   `retry_max + 1`，设 0 仍请求一次），间隔为**固定值 + 抖动**（默认 5±0.5 秒，不随次数增长）；
@@ -253,26 +254,24 @@ curl -s https://你的域名/v1beta/models -H "x-goog-api-key: 你的API_KEY"
 - **原生思考强制档位**：Gemini 原生生成接口在控制台明确设置「强制用上方档位」时，
   对支持档位的模型补上或覆盖客户端的 `thinkingLevel`（移除互斥的 `thinkingBudget`）。
   例如 Hydrogen 配置 `xhigh` 后，DSH 不传档位或传 `LOW`，网关均发送 `XHIGH`。
-  不改工具历史、思考签名或客户端 `includeThoughts`；跟随请求时保留既有透传行为。
-  请求详情显示网关出站的档位、输出上限和来源；未记录、未指定不等于 Google 确认的默认值。
+  此设置只覆盖思考档位，不改工具历史、思考签名或客户端的 `includeThoughts`。
+  「跟随请求」和「关闭原生思考」都不触发这项原生档位覆盖；Cookie 仍按其协议转换。
+  可在请求监控详情查看出站设置和思考档位来源。
 - **原生 SSE 保活**：直连流式接口只用空行保活，不注入空模型事件；这避免 Python
   `google-genai` 2.31.0 把代理的心跳注释当成 JSON。显式续传的 `id:` 游标格式不变。
   如果响应头已经发出，Express 的迟到错误仍用原有 Google 错误数据；检测到当前锁定的
   Python SDK 请求时，先发错误事件、再发状态与退避注释，普通 REST 客户端的注释顺序不变。
 - **面板统计**：两个前缀的原生 POST 请求均计入总请求数，每个客户端请求只计一次；成功、
   失败、拥堵重试分别计数。流式成功在转发完成时计入，中途失败计入错误。模型列表 GET 不计数。
-- **模型路径拼接与 SDK 完全一致**：裸模型名拼 `publishers/google/models/{model}`（Express 端点
+- **出站模型路径**：裸模型名拼 `publishers/google/models/{model}`（Express 端点
   格式）；`projects/...` 完整资源路径（location 钉定生成或客户端自带）原样透传，不叠加前缀。
   > 📌 修复说明：旧版对钉定路径无条件叠加 `publishers/google/models/` 前缀，会请求
   > `…/v1beta1/publishers/google/models/projects/…` 双重前缀的畸形 URL，Google 前端直接返回
   > 404 空 body（客户端显示 `Unknown error: 404`）——这正是「OpenAI 兼容接口正常、
   > Gemini 原生格式一律 404」的根因，已按 SDK `t_model()` 语义修复。
-- **上游 URL 钉 `v1beta1`**（与 google-genai SDK 在 vertex 模式的真实默认 api_version
-  一致，MockTransport 实测对照）。旧版写死 `v1`：不仅与自称的 `google-genai-sdk`
-  形态自相矛盾（SDK 从不产生 `/v1/` 的 URL），且 `v1` 端点的
-  `streamGenerateContent` 对 `alt=sse` 的行为与 `v1beta1` 不一致——实测症状为
-  **客户端无限转圈且服务端无任何报错**（选 Key 后无日志、统计不动，
-  OpenAI 格式同 Key 同模型一切正常）。已修复并有防漂移回归断言。
+- **出站 API 版本**：Express 上游 URL 固定用 `v1beta1`，与 `google-genai 2.31.0` Enterprise 模式未设置
+  `api_version` 时的默认值一致（已通过 MockTransport 对照）。使用网关的 `/v1/models/...` 入口不会改变出站版本。
+  旧版网关曾在出站使用 `v1` 时遇到流式客户端一直等待的问题；离线回归检查当前路径和版本。
 - **出站可观测性**：上游响应一行摘要（状态码 + content-type，
   `debug_outbound` 开启时附完整上游 URL）；流式请求上游若返回非
   `text/event-stream` 立即告警；流式转发完成/中止（客户端断开）均打日志——
@@ -281,10 +280,60 @@ curl -s https://你的域名/v1beta/models -H "x-goog-api-key: 你的API_KEY"
 - **钉定失败自动兜底**：钉定路径返回 404 `Publisher model … not found` 或 403
   `requires billing` 时，自动退回裸模型名重试一次（不换 Key），与 OpenAI 兼容通道的
   fallback 行为一致；其余错误仍原样透传。
-- **客户端接入示例**（google-genai / Cherry Studio / LobeChat 等）：API Base 填
+- **常规客户端接入**（`google-genai` 的 Developer API 模式 / Cherry Studio / LobeChat 等）：API Base 填
   `https://你的域名/`，API Key 填本服务 `API_KEY`，选 "Gemini / Google" 供应商类型即可。
 - **DeepSeek Harness (DSH)**：Gemini API 的 Base URL 填 `https://你的域名/v1beta`。
   遇到切换模型后的 `thought_signature` 错误，见 [DSH 模型切换与工具历史](docs/deepseek-harness.md)。
+
+### 原生工具续轮
+
+首次请求通过 `tools[].functionDeclarations` 声明自定义函数。手动处理时，须拿到完整的 `functionCall`，
+并确认所选候选的 `finishReason` 表示正常完成，再执行函数。流式响应要读完整个流：HTTP 200 或单个含调用的
+事件都不足以确认成功。若所选候选被截断、缺少结束标记，或流内出现错误，不执行该候选的工具调用。
+
+`finishReason: "CONTINUATION"` 只表示这一段生成结束，不表示工具已可执行。若所选候选带有 `continuationToken`，
+且实际出站端点和模型支持续写，可通过 Express 原生入口沿用同一模型和原请求上下文发起新请求，
+将令牌原样放在请求 JSON 顶层的 `continuationToken` 字段。网关 `X-Resumable` 续传回放的是原请求的 SSE 事件，不会续写模型；
+带令牌的新请求不要复用旧 `X-Resume-Id`、事件游标或 `Idempotency-Key`。网关会独立选路，不保证沿用原上游 Key 或项目。
+
+用 Python `google-genai 2.31.0` 按有效回执回放原生 SSE 时，保留原生成参数，在 `types.GenerateContentConfig` 中设置
+`automatic_continuation=False`。否则 SDK 可能自动带令牌发起新请求，并沿用静态配置的旧 `X-Resume-Id` 或完整 `Last-Event-ID`，
+因请求体与原请求不一致而收到 HTTP 409。先从回放读出令牌，再按上文发起不带旧回执或游标的新请求。
+
+Cookie 原生入口在生成前拒绝非 `null` 的续写令牌（HTTP 400）。若上游要求续写，则报 502，不重发原请求；
+流已开始时在流中报错，先前的 Parts 可能已经发出，但不应执行该轮工具。
+
+工具调用正常完成后，若继续同一模型，在 `contents` 中保留原用户消息和所选候选的完整模型内容：
+
+- **非流式 `generateContent`**：保留所选候选的 `content`（单候选时为 `candidates[0].content`）。
+- **手动读取 `streamGenerateContent?alt=sse`**：读取至正常结束，按事件顺序保留所选候选在各事件里的 `content`
+  及其 Parts 分组。结束事件若也有 `content`，同样保留。不要只取最后一个事件，也不要混入其他候选或另一轮生成的内容。
+
+再追加一条 `role: "user"` 的消息，把工具结果放在它的 `parts` 中：
+
+- **一次调用**：`user(问题) → model(functionCall) → user(functionResponse)`。
+- **同一批次的两个并行调用**：`user(问题) → model(FC1, FC2) → user(FR1, FR2)`。结果按模型调用顺序排列，即使第二个先完成。
+
+手动构造结果时，`functionResponse.name` 与原调用一致，`response` 对象填实际输出；调用带 `id` 时，结果沿用同一个 `id`。
+完整保留模型返回的 Parts、顺序及各自的 `thoughtSignature`。原签名只放回原 Part，
+不要移到工具结果或补给未带签名的并行调用。
+
+使用 Python `google-genai` 的自动函数调用（AFC）时，由 SDK 执行已注册的函数并维护续轮历史，
+无需手动重复提交同一批结果。
+Python `google-genai 2.31.0` 开启流式 AFC 时，可能在读到所选候选的结束标记前就执行函数。
+若必须确认正常结束后才执行，即使未开启参数分片，也应设置 `automatic_function_calling.disable=True` 并按上文的手动流程处理。
+
+普通流式响应可使用 AFC；函数参数分片是独立选项。通过本服务的 Express 原生通道使用 Python `google-genai 2.31.0` 时，
+客户端设 `enterprise=True`（旧写法 `vertexai=True`），用网关 API Key，并设
+`http_options=types.HttpOptions(base_url="https://你的域名", api_version="v1")`（`base_url` 不带版本路径）。
+调用 `generate_content_stream` 时显式传 `model="models/<模型 ID>"`，这样会请求 `/v1/models/...` 入口。
+
+只有实际出站的 Vertex AI / Gemini Enterprise 端点和模型都支持，才在生成配置中开启
+`tool_config.function_calling_config.stream_function_call_arguments=True`，同时设置 `automatic_function_calling.disable=True`。
+按上文等待完整调用和所选候选正常结束后再执行。
+
+在 Gemini Developer API 模式下（包括使用自定义 `base_url`），须省略 `stream_function_call_arguments`；
+显式设为 `False` 也会被 SDK 拒绝。
 
 ## Claude（Anthropic）格式端点
 
@@ -327,6 +376,8 @@ curl -s https://你的域名/v1/messages/count_tokens -H "x-api-key: 你的API_K
   优先级对齐 vertex-master：`thinking` 的 enabled/disabled 钉住档位，
   `output_config.effort`（low/medium/high/xhigh/max/auto/default）仅在 thinking
   缺失或 adaptive 时生效（effort 校验始终执行，非法值照样 400）；
+  `thinking.type: "disabled"` 不返回思考块，并在 Gemini 支持时发送 `includeThoughts: false`。
+  控制台强制档位仍决定推理强度；Gemini 不能保证完全停止内部推理，实际用量仍照计。
   `thinking.display: "omitted"` 时响应侧不回传思考块（模型照常思考、
   reasoning_tokens 照计用量）；`summarized` 无法摘要、按完整回传（有意偏差）；
   历史中 assistant 的 `thinking` / `redacted_thinking` 块静默丢弃（Gemini 无法消费
@@ -382,15 +433,17 @@ curl -s https://你的域名/v1/messages/count_tokens -H "x-api-key: 你的API_K
   和 `is_error`。支持 PNG / JPEG / WebP，单条结果最多 32 张、压缩后总量不超过 32 MiB；
   旧模型或无法处理的图片返回明确的 400。Cookie 私有协议若明确拒绝原生工具字段，
   降级为文本工具观测时仍传递图片视觉输入，不把 base64 塞进提示词。
-- Cookie 原生桥接支持 `parametersJsonSchema` 与 `responseJsonSchema` 的有界转换，保留
-  参数属性、必填约束和本地引用；同类 Schema 两种字段不能同时声明。结构化输出继续受
-  `cookie_structured_output` 开关控制。
+- Cookie 原生桥接可在支持范围内转换函数输入的 `tools[].functionDeclarations[].parametersJsonSchema`（与 `parameters` 互斥），
+  以及整轮模型输出的 `generationConfig.responseJsonSchema`（与 `responseSchema` 互斥，受 `cookie_structured_output` 开关控制）。
+  如果请求需要传递函数返回值 Schema，Cookie 会拒绝函数声明中非 `null` 的 `response` 或 `responseJsonSchema`。
+  此时请使用 Gemini 原生 Express，并确认所选端点和模型支持该字段。
 - Claude 流式转换按工具 `index` 累积参数，支持 ID / 名称稍后到达；冲突 ID 不会覆盖已收
   参数。累计工具内容上限为 32 MiB、调用数量上限为 1024；收尾后释放缓冲。
   `max_tokens` / 内容过滤造成的截断保留原始参数分片和结束原因，客户端应检查结束原因
   后再决定是否执行工具。普通完整回复收尾时校验参数对象。
-- 普通工具通道暂不聚合 Gemini 原生 `partialArgs` / `willContinue` 参数分片，遇到这类
-  不完整调用会明确报错，避免把它转换为空参数调用；防截断模式的私有文本传输不受影响。
+- 支持原生参数分片的 Express 真流式普通函数工具请求会聚合 Gemini 的 `partialArgs` / `willContinue`，
+  参数完整并通过校验后才交付工具调用。Cookie 通道不请求参数分片，接收整块调用。
+  不完整的调用不会被当成空参数调用交付；防截断模式的私有文本传输不受影响。
 
 协议依据：[Claude 流式协议](https://platform.claude.com/docs/en/build-with-claude/streaming)
 及 [Gemini 函数调用](https://ai.google.dev/gemini-api/docs/function-calling)。
@@ -577,7 +630,7 @@ SAPISID=cookie-b; SID=sid-b
 代理列表按保存顺序尝试，每次新请求从第一条开始。账号有专属代理时，顺序为 **账号代理 1 → 账号代理 2 → 全局代理 1 → 全局代理 2**；取消该账号的「专属代理全部失效后，使用全局代理」，则在专属列表耗尽后返回错误。账号未设置专属列表时直接继承全局列表。环境变量里也可以用 **`key,代理` / `cookie,代理`** 的内联简写直接为单个凭证指定专属代理列表（写法见上方 `.env` 示例），等价于在面板里给该账号填专属代理；控制台保存过列表后仍以控制台为准。
 
 - 连接异常、网络超时、代理协议转换失败，以及 HTTP 407 / 502 / 503 / 504 会触发下一条代理；400 / 401 / 403 / 404 / 429 等参数、鉴权和配额问题沿用模型重试策略。代理切换独立于 `retry_max`，即使模型重试设为 0 也会尝试后续代理。
-- 模型首回复期限按代理尝试分别计时，整轮请求仍受 `request_timeout_seconds` 限制。已经交付流式内容后不会通过切换代理重发同一段内容。
+- 同一次模型尝试中的多个代理出口共用首回复期限，切换出口不会重新获得完整等待窗口。整轮请求仍受 `request_timeout_seconds` 限制。已经交付流式内容后不会通过切换代理重发同一段内容。
 - 全局列表为空表示直连；配置了代理并全部失败时，不会额外降级直连。账号单独填写 `direct` 可强制直连。也可在有序列表中显式加入 `direct`，自行选择直连顺位。
 - **原生协议**：HTTP / HTTPS / SOCKS5 / SOCKS5H。**分享链接**：VLESS、VMess、Trojan、SS、SOCKS4 / SOCKS4A、Hysteria2、TUIC，由内置 sing-box 转成本地 SOCKS5；非 Docker 环境需安装 sing-box 或设置 `SINGBOX_BIN`。
 - **TURN / TURNS / SSTP**：可直接粘贴节点链接或使用面板字段填写，由内置转换器转为本地 SOCKS5。TURN 需要 RFC 6062 TCP allocation；SSTP 支持 MS-CHAPv2 和 IPv4，不修改系统路由。目标域名在本机解析，详见 [TURN 与 SSTP 接入说明](docs/proxy-turn-sstp.md)。
@@ -632,7 +685,7 @@ Chat Completions 也等最终正文的 ASGI 发送完成后才登记用于历史
 
 如果能确定出站的 Vertex 模型资源路径，缓存恢复还要匹配实际成功的上游项目、区域及模型。重试换项目或从完整资源路径回退到裸模型时，不沿用已绑定的缓存签名，也不为这类不匹配添加跳过哨兵；默认把未签名的调用发给上游，由上游决定是否接受。使用同一完整资源路径的 Studio 和标准模式仍可互通。
 
-两次请求都走已识别的官方 Vertex SDK 端点、但都只指定裸模型名时，仍保留原有的进程内尽力恢复；这不能证明两次请求使用了同一项目。自定义或无法识别的 SDK 端点，以及带单次 HTTP 设置覆盖的请求，均不参与本地签名推断恢复，即使两次配置相同。该规则也适用于 Claude `thinking.display=omitted`，不改写客户端明确回传的原始签名或工具 ID。
+两次请求都走已识别的官方 Vertex SDK 端点、但都只指定裸模型名时，仍保留原有的进程内尽力恢复；这不能证明两次请求使用了同一项目。自定义或无法识别的 SDK 端点，以及带单次 HTTP 设置覆盖的请求，均不参与本地签名推断恢复，即使两次配置相同。该规则也适用于 Claude `thinking.display=omitted` 或 `thinking.type=disabled`；用这两种模式回传工具批次时须沿用同一种模式才会尝试从对应缓存恢复。客户端明确回传的原始签名或工具 ID 不会因该规则被改写。
 
 如果上游给出的不透明工具 ID 恰好与旧格式 `前缀__thought__规范base64` 完全相同，OpenAI 回复会在该条工具调用的 `extra_content.vertex2openai.literal_call_id_sha256_v1` 标记原 ID。请原样回传**整个工具调用的 `extra_content`**，不要只提取签名：这样即使缓存过期，调用和紧随其后的工具结果也能保留原 ID。该标记只说明 ID 的编码方式，不包含思考签名，也不证明调用者身份；必需签名本身仍应保存在 `extra_content.google.thought_signature`。普通 ID 和标准 Claude 输出不添加标记。对于未带标记、也找不到缓存依据的 OpenAI 历史，仍兼容旧 ID 格式。标准 Claude 的 `tool_use.id` 始终按不透明 ID 处理；即使缓存失效，调用和对应工具结果也保留原 ID，不会把 ID 后缀当成 Gemini 签名。
 
@@ -662,7 +715,9 @@ Chat Completions 也等最终正文的 ASGI 发送完成后才登记用于历史
 - 同一工具轮中，如果普通正文或可见思考 Part 带签名，回传时需要保留这些 Part 的位置和原始签名；只有正文不够。此时也不能靠省略全部函数项 `id` 回退到旧版尽力匹配。没有这类已签 Part、且截至本批的函数项都省略了 `id`，才沿用旧版尽力匹配。如果显式签名与同一历史中同一批次、同一位置的明确记录冲突，旧版匹配仍转发显式签名，但不从缓存补齐本批或后续批次。重启或跨实例仍应依靠客户端原样回传扩展。找不到签名时，默认保留原始 `call_id`，不伪造签名或补跳过哨兵；上游仍可能拒绝。该默认不影响已开启的严格签名校验。
 - `stream:true` 是**缓冲 SSE**：先发 Responses 的创建事件和等待心跳，待上游完成后才发送已验证的正文与工具事件，不保证逐 token 即时到达。若返回可见思考，`reasoning_text` 增量也有对应的 `response.content_part.added/done`。成功终点为 `response.completed`；截断/过滤使用 `response.incomplete`，不输出未完成调用；慢错误使用 `response.failed`。它不发送 Chat 的 `[DONE]`，也不提供 Chat 续传。
 - Responses 不把网关诊断或安全分 HTML 当作模型正文。明确的截断或内容过滤只保留实际可见的正文、思考和可用用量，也可以没有输出项。即使某个兄弟调用看似完整，整批工具和签名都不交付、不登记；普通停止却仍有未完成参数则报告错误。两种通道收到已识别的提示词级拦截时，统一返回 `incomplete/content_filter`、空输出和可用的用量，不重发请求。缺少上游结束标记、或普通结束但无正文、可见思考或工具调用时，返回上游错误。Chat Completions 保留各自原有的拦截表现。
-- 文本字段是字面文本。Markdown 图片示例和下载路径不会在 Responses 历史中变成图片。若候选实际包含媒体、原生函数结果、服务端工具或代码输出，此接口拒绝整个候选，不转换地址或数据，也不将签名移到空白文本 Part 或交付同一批次的函数。空的上游默认字段不受影响。Chat Completions 的转换行为不变。
+- 文本字段是字面文本。Markdown 图片示例和下载路径不会在 Responses 历史中变成图片。若候选实际包含媒体、原生函数结果、服务端工具或代码输出，此接口拒绝整个候选，不转换地址或数据，也不将签名移到空白文本 Part 或交付同一批次的函数。空的上游默认字段不受影响。
+  在 Chat Completions 中，带有非图片 MIME 类型的可见文件引用显示为 Markdown 链接，不附带该文件的签名，回传时仍是文本。
+  需要保留原生 `fileData` 及其 `thoughtSignature` 时，请使用 Gemini 原生端点。
 - 用量沿用所选通道的统计。Cookie 启用缺失用量估算并实际使用估算时，`usage.estimated` 为 `true`。为兼容当前 Responses SDK，`usage.input_tokens_details.cache_write_tokens` 在没有可报告的写入量时为 `0`，不能作为 Gemini 缓存计费依据。
 - 始终无状态：省略 `store` 也按 `false`，不支持响应检索、`previous_response_id`、`conversation`、后台模式、WebSocket、断点续传或幂等键。也不支持图像/音频/文件、内置工具、自由格式 `type:"custom"`、JSON 输出格式、OpenAI 思考摘要或其他带值的未实现参数。请求体和上游中间 JSON 回复各限 8 MiB。**这不等于完整 OpenAI Responses 或 Codex 客户端兼容。**
 
@@ -697,12 +752,13 @@ Chat Completions 也等最终正文的 ASGI 发送完成后才登记用于历史
 - **思考**：Gemini 3.x 用 `thinking_level`（`minimal`/`low`/`medium`/`high`/`xhigh`，不可完全关闭；各模型默认不同，如 3.6-flash=medium、pro=high、flash-lite=minimal、4-neon/4-hydrogen=high）；
   - **`gemini-4-neon` / `gemini-4-hydrogen`（2026-11 官方档位表）**：官方**四档 `low`/`medium`/`high`(默认)/`xhigh`**——`xhigh` 是这两型专有的第四档（其余 Gemini 4 与 3.8-flash 最高 `high`）；两者默认档为 **`high`**（不是其它非 Pro 型号的 `medium`）。前端发 `reasoning_effort=xhigh`（SillyTavern 常见）在这两型上会真正下发 XHIGH；在不支持的模型上自动就近压到 `high`。官方建议 `xhigh` 只用于 `high` 不够用的难任务（消耗 token 最多，简单任务上可能过度思考或耗尽 `max_output_tokens`）。
   - **`gemini-3.7-flash`（2026-08 新增）**：官方默认档位 **`medium`**（取代旧 3.x 的 `high`），档位表只提供 **`low`/`medium`/`high`——没有 `minimal`**（出处：`intro_gemini_3_7_flash.ipynb`）。因此在 3.7 上选「关闭原生思考」会压到 `low`（就近合法档），而不是发一个不支持的枚举去冒 400 风险。同理，**3.7 及更新/未知型号一律不提供 `minimal`**（官方已明确 Gemini 4 全系与 3.8-flash 不支持），等真机验证后再逐个放开；`thinking_level` 与旧的 `thinking_budget` **不可同时出现**（官方明确会 400），本代理只会二选一。Gemini 2.5 用 `thinking_budget`（`-1` 动态；2.5-flash 可设 `0` 关闭，2.5-pro 最低 128）。
-  - **原生思考控制（`native_thinking_mode`）**——控制台"思考强度"卡片的下拉，支持"保存为该模型专属"：
+  - **原生思考控制（`native_thinking_mode`）**：控制台「思考强度」卡片的下拉，支持「保存为该模型专属」。
+    以下是转译接口的规则；Gemini 原生生成接口按上文的「原生思考强制档位」处理。
     - **跟随请求（默认）**：用前端发来的 `reasoning_effort`。⚠️ SillyTavern 等前端常在**每次请求都发 `reasoning_effort`（如 `xhigh`）**，会覆盖你在控制台设的档位。
-    - **关闭原生思考（角色扮演推荐）**：忽略前端 effort，把档位压到该模型最低（3.x=`minimal`、2.5-flash 预算 `0`、2.5-pro `128`），并**不返回思考**。
-    - **强制用上方档位**：忽略前端 effort，用你在卡片里选的档位（返回思考）。
+    - **关闭原生思考（角色扮演推荐）**：忽略前端 effort；支持思考档位的模型使用最低合法档（如 `minimal`，不支持该档的文本模型通常是 `low`），并请求隐藏可见思考。
+    - **强制用上方档位**：忽略前端 effort，使用卡片选定的档位。Claude 请求若明确设置 `thinking.type: "disabled"`，即使控制台强制了档位，响应仍不返回思考块。
   - 🎭 **酒馆预设“卡原生思维链”一键配置**：许多预设把思维链写在 **system 提示**里（不是预填充），并恒发 `reasoning_effort=xhigh`。把"原生思考控制"选 **“关闭原生思考”** 即可（可用"保存为该模型专属"只对 3.6-flash 生效），让预设自己的思维链接管。
-  - ⚠️ **重要（Studio/Cookie 通道实测）**：`batchGraphql` 私有接口**会忽略 `includeThoughts=false`**——即使设了也照样回传思考。因此 Cookie 通道在"关闭原生思考"时会**在响应侧主动剥离思考块**，并**把档位压到 `minimal`**（这才是真正减少原生思考、避免重预设在思考阶段被截断/无正文的关键）。标准（Express）通道由 SDK 原生支持不返回思考。
+  - ⚠️ **Studio/Cookie 转译通道**：实测 `batchGraphql` 可能忽略 `includeThoughts=false`。对于支持思考档位的模型，选择「关闭原生思考」时，网关会用最低合法档，并在响应侧剥离可见思考。隐藏思考块不等于停止模型的内部推理。
   - 🩺 **3.6-flash 在 Studio 只返回思考、无正文（`FINISH_REASON_UNSPECIFIED`）怎么办**：真机定案——这是**原生思考在 HIGH 档跑飞/被截断**（SillyTavern 恒发 `reasoning_effort=xhigh` 覆盖了控制台档位），**不是**安全策略/`HARM_CATEGORY_JAILBREAK` 的问题（已用含/不含 jailbreak 的多组对照验证）。**解决：把"原生思考控制"设为"关闭原生思考"**（对 3.6-flash 用"保存为该模型专属"），即忽略前端 `xhigh`、压到 `minimal` 并剥离原生思考——真机验证可稳定输出正文与预设自带的思维链。仅设"思考档位=minimal"无效，因为会被前端 `xhigh` 覆盖。
 - **生图**：剥离全部采样参数；`response_modalities=["TEXT","IMAGE"]`；**两个生图模型比例白名单不同**（pro-image 10 种；flash-image 15 种，含 `1:4/4:1/1:8/8:1/9:21`），控制台按所选模型过滤，后端也会校验，选到不支持的比例会**自动回退为"由模型决定"（不报错）**。
 - **预填充（重要，专为 SillyTavern 等酒馆预设优化）**：Gemini 3.x 拒绝以 `model` 轮次结尾的请求（返回 `Requests ending with a model turn are not supported.`）。代理内置"预填充智能兼容"（`smart`/`minimal`/`off`，默认 `smart`，控制台可切）：
@@ -762,26 +818,37 @@ Chat Completions 也等最终正文的 ASGI 发送完成后才登记用于历史
 
 ## Cookie(Studio) 通道的原生函数调用
 
-Cookie 直连通道会把 OpenAI `tools` 转成 batchGraphql 的原生 `functionDeclarations`。`tool_choice=none` 会直接省略全部上游工具；`auto` / `required` / 指定自定义函数分别使用 Studio 的 `AUTO` / `ANY` 模式。嵌套对象与数组参数会递归转换成 Studio 私有 UI Schema。内建 `googleSearch` 没有可放进 `allowedFunctionNames` 的声明名，因此搜索请求不附加自定义函数的 `toolConfig`。
+Cookie 转译通道会把 OpenAI `tools` 中的自定义函数转成 batchGraphql 的原生 `functionDeclarations`，
+嵌套对象与数组参数会递归转换成 Studio 私有 UI Schema。`tool_choice=none` 会省略全部上游工具。
+实际下发自定义函数时，默认或 `auto` 使用 `AUTO`；`required` 和点名自定义函数使用 `ANY`，
+前者允许所有下发的函数，后者的 `allowedFunctionNames` 只含所选名称。
 
 OpenAI 入口的 `tool_choice` 字符串在两个通道都兼容大小写。强制选择未声明的自定义函数、未知选择模式，或没有任何可用工具时使用 `required`，会在请求上游前返回 400。Express 的 `[Express 工具]` 日志会列出实际函数声明、搜索启用状态和工具选择方式，便于区分工具回传引起的第二轮请求。
 
 生图模型不会下发自定义函数声明。OpenAI / Claude 强制工具调用（`required` / `any` 或点名函数）及 Cookie 原生的显式函数选择会在生成前返回 400，而不是静默改为普通生图。可选声明（默认 / `auto`）和未声明工具的生图请求保持原有行为。
 
-Cookie 原生入口会检查 `toolConfig` 和 `allowedFunctionNames` 的格式；允许名称全部未声明时返回 400，不会通过删除名称限制改成任意函数调用。禁用工具或已优先选择搜索时，会跳过不会发送的函数 Schema 转换。
+Cookie 转译入口仍会校验请求。禁用工具或优先选择搜索时，不会递归转换不下发给 Studio 的函数 Schema。
+
+Cookie 原生入口会先检查并转换提交的函数声明，再处理 `toolConfig` 的工具选择。非空的 `allowedFunctionNames` 若不含任何已声明的名称，返回 400。
+`functionCallingConfig.mode: "NONE"` 只禁用自定义函数，不禁用单独声明的搜索。请求侧只支持可转换的函数声明和空配置
+`googleSearch: {}`（须模型支持），两者不会同时下发。`codeExecution`、`urlContext`、`fileSearch` 等不受支持的工具选项在非 `null`
+时会被拒绝。原生响应中保留的 Parts 或元数据，不代表 Cookie 能在请求中启用对应工具。
 
 | 情况 | 行为 |
 |---|---|
 | 自定义函数声明 | 原生下发；流式与非流式响应都返回 OpenAI `tool_calls` |
-| `-search` 模型 + 默认/`auto` 工具选择 | 优先内建搜索，跳过客户端附带的可选自定义函数（如 `get_time_info`）；显式 `required` / 指定自定义函数仍优先执行自定义函数 |
+| `-search` 模型 + 默认/`auto` 工具选择 | 优先内建搜索，跳过客户端附带的可选自定义函数（如 `get_time_info`）；有相应自定义函数可用时，显式 `required` / 点名函数仍优先下发自定义函数 |
 | 原生搜索工具类型 `web_search` / `web_search_preview` / `google_search` | 两个通道的 OpenAI 入口均识别并映射为无配置的 Google 内建搜索；不支持的域名限制、用户位置和搜索上下文等选项返回 400，不会降级为不受限搜索。Chat 请求内有实际配置的顶层 `web_search_options` 也返回 400；本项目的空对象或 null 保留旧行为，不负责开启搜索。纯搜索请求不附加函数专用配置 |
 | 显式声明内建搜索与自定义函数 | batchGraphql 不允许二者混用：普通模型的混合 AUTO/required 请求优先自定义函数并忽略搜索；显式选择未声明为自定义函数的搜索别名时，仅发送 `googleSearch` |
 | 自定义函数恰好叫 `search` / `google_search` / `web_search` | 两通道均保留其函数声明、参数和指定调用；不再按名字替换为内建搜索。需要 Google 搜索时使用 `{"type":"web_search"}`、`{"google_search":{}}` 或 `-search` 模型后缀 |
 | 历史里的 assistant `tool_calls` | 回放为 role=`model` 的 `functionCall` Parts，并从 `extra_content` 或短期缓存恢复 thought signature |
-| 连续的 role=`tool` 结果 | 按 `tool_call_id` 关联函数名，合并为 role=`user` 的 `functionResponse` Parts；并行顺序为 FC1, FC2, FR1, FR2 |
-| 模型或协议明确拒绝原生函数 Schema | 仅本次固定降级为文本工具观测并重试一次；没有用户可见策略开关，也不会恢复旧版严格拒绝路径 |
+| 连续的 role=`tool` 结果 | 按 `tool_call_id` 关联函数名，合并为 role=`user` 的 `functionResponse` Parts |
+| Cookie 转译时上游明确拒绝原生函数 Schema | 对默认 / `auto` 等非强制请求，只有尚未返回模型内容、没有要求等待的有效 `Retry-After` 且策略允许时，才可在本轮降级为文本工具观测并额外尝试一次。`required`、Claude `any` 或点名调用保留上游错误，不改成纯文本重发。Gemini 原生端点（含 Cookie 桥接）不使用这项降级 |
 
 Claude 自定义工具仅支持直接调用：仅允许默认调用方式或 `allowed_callers: ["direct"]`，不支持延迟加载（`defer_loading: true`）。无法保真的限制会返回 400，不会变成普通可直接调用的工具。
+
+两条转译通道仅对工具调用后紧邻、完整且按 ID 唯一匹配的结果批次重排；若结果另带函数名，名称也须匹配。
+这样即使客户端按完成顺序提交，发给 Gemini 的顺序仍是 FC1、FC2、FR1、FR2。对缺失、重复或不匹配的结果，不猜测顺序。
 
 工具历史按消息顺序关联结果；客户端跨轮复用 ID 不会改写先前的调用名。`extra_content.google.part_order` 中重复、布尔和越界索引会被忽略，避免同一调用被重复回放。Claude `tool_result.is_error: true` 会保留为 Gemini 的工具错误响应，供模型判断失败并选择下一步。
 
@@ -882,7 +949,7 @@ curl http://localhost:8050/v1/chat/completions \
 Cookie 通道的搜索限制：
 
 - `-search` 启用的是 Studio 内建 `googleSearch` 工具，模型会根据问题决定是否执行搜索。
-- batchGraphql 不支持内建搜索与自定义函数混用。OpenAI/Claude 请求使用 `-search` 且工具选择为默认/`auto` 时，优先内建搜索，跳过客户端自动附带的自定义工具（如 `get_time_info`）。显式 `required` / 指定自定义函数时保留自定义工具；显式强制选择搜索工具时只发送内建搜索。
+- batchGraphql 不支持内建搜索与自定义函数混用。OpenAI/Claude 请求使用 `-search` 且工具选择为默认/`auto` 时，优先内建搜索，跳过客户端自动附带的自定义工具（如 `get_time_info`）。有自定义函数可用时，显式 `required` 或点名自定义函数会保留自定义工具；Chat 的 `tool_choice` 点名未被同名自定义函数占用的内建搜索别名时，只发送内建搜索。
 - Gemini 原生入口走 Cookie 桥接时也保留搜索后缀的优先级；`functionCallingConfig.mode=ANY` 保留显式函数调用要求。原生协议的 `NONE` 只禁用函数调用，不禁用已声明的内建搜索。
 - `tool_choice: "none"` 会禁用搜索，即使模型名带 `-search`。
 - 与已开启的抗截断后缀组合时（如 `-search-antitruncation-stream`），保留搜索并跳过抗截断传输。
@@ -890,6 +957,10 @@ Cookie 通道的搜索限制：
 运行日志中的 `[Studio 搜索]` 会说明搜索工具已启用，或因工具冲突、`tool_choice=none` 等原因被忽略。
 
 Express 文本通道保留普通 `type: "function"` 声明的自定义函数语义，包括名称恰好叫 `search` 的函数。使用内建搜索请选 `-search` 后缀或声明原生搜索工具类型。
+
+在支持的模型上，若 Chat Completions 最终只选中内建搜索，即使请求使用 `tool_choice: "required"` 或点名内建搜索别名，
+两个通道也只下发 `googleSearch: {}`，不附加函数 `toolConfig`。这只启用服务端搜索，是否实际执行由模型决定，
+不会作为客户端 `tool_calls` 返回。
 
 ### 单次请求覆盖参数（任意前端可用）
 
@@ -1050,9 +1121,21 @@ location /v1/ {
 
 点击请求行，或运行日志中的 `trace-…`，查看模型、通道、真/假流式、开始/结束时间、总耗时、
 上游尝试与重试、无新数据时长、字节/事件数、正文与思考字符数、用量、结束原因和关联日志。
+
+Cookie 的非生图 Chat Completions 请求在真流式或假流式正常收尾时，若上游返回可识别的用量计数（含明确的 `0`），
+即使未开启 `stream_options.include_usage`，监控也会记录。该选项控制是否向客户端附发 SSE 用量尾帧。
+未记录用量不等于零；标为「估算用量」的数字由网关估算，不能作为上游计费依据。
+
+Gemini 原生请求的「思考档位 / 输出上限」显示出站声明值；「思考档位来源」会显示「控制台强制」、
+「客户端请求」、「客户端未指定」或「未记录」。「客户端请求」说明参数来自客户端，Cookie 桥接后档位仍可能按模型能力归一化。
+档位与上限独立显示：未传或为 `null` 时显示「未指定」，无法读取的单项显示「未记录」，不影响另一项。
+这些信息不代表 Google 实际采用的默认档位或输出上限。
+
 时间线分别记录上游首分片、模型首回复（包含思考、正文、工具调用、图片）、首段思考、服务端正文首字，
 以及有效回复和正文通过 ASGI 发送的时刻；详情同时显示当前尝试的首回复等待倒计时、断开时间与续传窗口截止。
 心跳、空内容、角色、纯用量与签名不计为有效模型首回复；ASGI 发送完成不等于客户端已收到或渲染。
+Gemini 原生 Express 非流式响应仅在诊断观察到有效模型输出时计入模型首回复。纯拦截结果、超出诊断解析上限
+或关闭诊断的响应没有首回复样本，仍照常返回。
 首字时间是从本次 HTTP 请求到达起计算，续传读者的详情可跳转原任务查看生成阶段的时间。
 服务在请求体读取完后独立监听 ASGI 断连信号，不必等下一次输出或心跳才更新连接状态。
 
@@ -1147,9 +1230,9 @@ SSE 心跳与元数据不会重置计时，退避仍由 `retry_backoff_seconds` 
 Gemini 原生 `streamGenerateContent?alt=sse` 默认在事件之间发送保活空行，并检查事件和候选结束标记。
 原始 JSON data 内容保持不变。需要后台缓冲/续传时加 `X-Resumable: true`；之后同样使用
 `X-Resume-Id` / 完整事件 ID 或轮询恢复。原生 SSE 不添加 OpenAI 的 `[DONE]`。非 SSE 原生响应仍按原协议透传。
-已识别的 Python `google-genai 2.31.0` 在主动使用原生续传时会收到仅含 `data:` 字段与保活空行的 SSE，因为该版本无法解析
-`id:` 和注释。生成 ID 仍通过 `X-Resume-Id` 返回；SDK 不会自动维护事件游标，调用方可按回执重放全量，
-或使用已知序号/现有轮询接口指定恢复位置。其他客户端仍收到原有编号事件和诊断注释。
+已识别的 Python `google-genai 2.31.0` 在原生直通和续传中会收到只含数据字段与保活空行的模型事件，避免该版本把
+注释或控制字段当作 JSON。续传生成 ID 仍通过 `X-Resume-Id` 返回；SDK 不会自动维护事件游标，调用方可按回执重放全量，
+或使用已知序号/现有轮询接口指定恢复位置。其他客户端直通仍保留上游控制字段，续传仍收到编号事件和诊断注释。
 续传开关允许且身份与原请求匹配时，已保留的原生回执可在切换上游通道后继续读取；Cookie 桥接仍不为新请求建立续传缓冲。
 Express 若在已发出 HTTP 200 后收到上游 HTTP 错误，不能改写已发送的状态码；请读取后续 SSE
 `data:` 中的 `error.code`、`error.message` 和 `error.details`。上游以完整 SSE 发送的 Google 错误也会保留诊断，
@@ -1204,12 +1287,10 @@ Express 若在已发出 HTTP 200 后收到上游 HTTP 错误，不能改写已�
 ## 后续升级与扩展
 
 - **新增模型**：把模型 ID 加入 `vertexModels.json`（或远程 `MODELS_CONFIG_URL`）。`model_capabilities.py` 按**家族/版本模式**自动归类（思考方式、采样裁剪、生图比例/分辨率、预填充），**未知/未来型号按"最新代"前向安全处理**。基本即插即用。
-- **迁移到 Interactions API**：代码按上游通道解耦（`app/upstreams/` 下各类实现 `BaseUpstream`；能力判定、消息转换、参数构建均可复用），新增一个 `InteractionsUpstream` 并在路由层接入即可。
+- **Interactions API（尚未接入）**：[Agent Platform 开发者指南](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/capabilities/interactions/developer-guide) 给出了使用 Express API Key 的示例，REST 路径为带项目 ID 的 `/v1/projects/{PROJECT_ID}/locations/global/interactions`。
+  [Google 的另一份示例](https://github.com/google/skills/blob/main/skills/cloud/gemini-interactions-api/references/rest_api.md) 使用不带项目 ID 的 `/v1beta1/locations/global/interactions`，[Express REST 参考](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/express-mode/api-reference) 则未列出 Interactions。本项目尚未验证已配置的 Express Key 能使用哪条路径。
 
-  现状（核对于 2026-07-26）：
-  - **Gemini Developer API 侧**：Interactions API 已于 2026-06 **GA**，官方推荐新项目使用；`generateContent` 被标为 legacy 但继续完整支持。
-  - **Agent Platform 侧**：Interactions API 仍标注为 **experimental**。
-  - **Express 模式**：REST 面只有 `countTokens` / `generateContent` / `streamGenerateContent` —— **这才是本项目暂不迁移的直接原因**（本项目走的正是 Express 通道）。
+  Interactions 的请求与流式事件格式不同，需要单独接入。[Agent Platform](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/capabilities/interactions#state-management) 默认在服务端保存交互记录 7 天；设置 `store=false` 可关闭该存储，但无法使用 `previous_interaction_id` 接续会话。本项目现有的 `generateContent` 路由不会自动切换到 Interactions。
 
 ---
 

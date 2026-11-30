@@ -635,19 +635,92 @@ async function main(){
   el('request-dialog').close();
   check('Retained-page clamping, stale response isolation and paused retry messages');
   {
+   const times=[1796001234.625,1796002387.265,null,'invalid timestamp'];
+   const legacy=seconds=>seconds==null?'—':new w.Date(seconds*1000).toLocaleString('zh-CN',{hour12:false});
+   const dayCells=()=>[...d.querySelectorAll('#request-rows td[data-label="开始时间"]')].map(td=>td.textContent);
+   const cell=label=>[...el('request-detail-content').querySelectorAll('dt')]
+    .find(dt=>dt.textContent===label).nextElementSibling.textContent;
+   const original=w.Intl.DateTimeFormat,detailPath='/api/requests/'+record.id;
+   let dates=times.slice(2),constructions=0;
+   el('request-pause').click(); // Only the manual renders below can construct a formatter.
+   try{
+    w.Intl.DateTimeFormat=new Proxy(original,{construct(target,args){
+     constructions++;return Reflect.construct(target,args);
+    }});
+    transport=target=>{
+     if(target.pathname==='/api/requests')return new Response(JSON.stringify({summary,total:dates.length,
+      items:dates.map((created_at,i)=>({...record,id:record.id+'-'+i,created_at}))}));
+     if(target.pathname===detailPath)return new Response(JSON.stringify({...record,created_at:times[0],
+      finished_at:times[2],disconnected_at:times[3],events:[{at:times[1],elapsed_ms:24,message:'报表已更新'}],
+      logs:[{at:times[0],message:'差额 < 5'}]}));
+    };
+    await w.requestMonitor.refresh();
+    assert.deepEqual(dayCells(),dates.map(legacy));assert.equal(constructions,0);
+    dates=times;await w.requestMonitor.refresh();
+    assert.deepEqual(dayCells(),dates.map(legacy));assert.equal(constructions,1);
+    await w.requestMonitor.refresh();assert.equal(constructions,2);
+    w.requestMonitor.open(record.id);await tick();assert.equal(constructions,3);
+    assert.equal(cell('开始时间'),legacy(times[0]));
+    assert.equal(cell('结束时间'),legacy(times[2]));
+    assert.equal(cell('断开时间'),legacy(times[3]));
+    assert.equal(el('request-detail-logs').textContent,'['+legacy(times[0])+'] 差额 < 5');
+    assert(el('request-detail-logs').innerHTML.includes('&lt;'));
+    const html=el('request-detail-content').innerHTML;
+    el('request-detail-logs').focus();el('request-refresh').click();await tick();
+    assert.equal(constructions,5); // One new formatter each for the list and detail.
+    assert.equal(el('request-detail-content').innerHTML,html);
+    assert.equal(d.activeElement,el('request-detail-logs'));
+   }finally{
+    w.Intl.DateTimeFormat=original;transport=null;
+    el('request-dialog').close();el('request-pause').click();await tick();
+   }
+   check('Request timestamps keep their display and use one lazy formatter per render');
+  }
+  {
    const pane=el('request-raw-body-actions'),link=el('request-raw-body-download');
    const hidden=()=>{assert.equal(pane.hidden,true);assert.equal(link.hasAttribute('href'),false);};
    const reply=(data,status=200)=>new Response(JSON.stringify(data),{status});
    const detailPath='/api/requests/'+record.id;
    let available=true, reported=record.id, status=200;
-   let thinking={thinking_level:'XHIGH',thinking_source:'console'};
-   transport=target=>target.pathname===detailPath?reply({...record,protocol:'gemini',id:reported,raw_body_available:available,...thinking},status):undefined;
+   let thinking={thinking_level:'XHIGH',thinking_source:'console',max_output_tokens:null};
+   let terminal={};
+   transport=target=>target.pathname===detailPath?reply({...record,protocol:'gemini',id:reported,raw_body_available:available,...thinking,...terminal},status):undefined;
    hidden();w.requestMonitor.open(record.id);await tick();
-   assert.match(el('request-detail-content').textContent,/XHIGH \/ 未指定[^]*控制台强制/);
-   thinking={};el('request-refresh').click();await tick();
-   assert.match(el('request-detail-content').textContent,/未记录 \/ 未记录/);
-   thinking={thinking_source:'unspecified'};el('request-refresh').click();await tick();
-   assert.match(el('request-detail-content').textContent,/未指定 \/ 未指定[^]*客户端未指定/);
+   const metricValue=label=>[...el('request-advanced').querySelectorAll('dt')].find(dt=>dt.textContent===label)?.nextElementSibling.textContent;
+   assert.equal(metricValue('思考档位 / 输出上限'),'XHIGH / 未指定');
+   for(const [settings,values,source] of [
+    [{thinking_level:'XHIGH',thinking_source:'console'},'XHIGH / 未记录','控制台强制'],
+    [{max_output_tokens:77},'未记录 / 77','未记录'],
+    [{max_output_tokens:null},'未记录 / 未指定','未记录'],
+    [{thinking_level:null,thinking_source:'unspecified'},'未指定 / 未记录','客户端未指定'],
+    [{thinking_level:null,thinking_source:'unspecified',max_output_tokens:null},'未指定 / 未指定','客户端未指定'],
+    [{},'未记录 / 未记录','未记录'],
+   ]){
+    thinking=settings;el('request-refresh').click();await tick();
+    assert.equal(metricValue('思考档位 / 输出上限'),values);
+    assert.equal(metricValue('思考档位来源'),source);
+   }
+   check('Native diagnostics independently display declared, unspecified and unrecorded values');
+   const pending={active:true,outcome:null,http_active:true,generation_active:false,phase:'received'};
+   const ended={active:false,outcome:'succeeded',http_active:false,generation_active:false,status:'succeeded'};
+   for(const [fields,finish,block] of [
+    [pending,'尚未结束',undefined],
+    [{...pending,generation_active:true,phase:'waiting_upstream'},'尚未结束',undefined],
+    [{...pending,outcome:'succeeded',phase:'delivery'},'未记录',undefined],
+    [{...pending,generation_active:true,outcome:'error'},'未记录',undefined],
+    [{...pending,parent_id:'trace-0123456789abcdef',phase:'resuming'},'未记录',undefined],
+    [{...pending,prompt_block_reason:'SAFETY'},'未记录','SAFETY'],
+    [{...ended,prompt_block_reason:'SAFETY'},'未记录','SAFETY'],
+    [{...ended,finish_reasons:['SAFETY']},'SAFETY',undefined],
+    [ended,'未记录',undefined],
+    [{...ended,protocol:'claude',prompt_block_reason:'SAFETY'},'未记录',undefined],
+    [{},'未记录',undefined],
+   ]){
+    terminal=fields;el('request-refresh').click();await tick();
+    assert.equal(metricValue('结束原因'),finish);
+    assert.equal(metricValue('提示词拦截原因'),block);
+   }
+   check('Prompt screening is distinct from candidate finish and only known pending requests wait for a reason');
    assert.equal(pane.hidden,false);assert.equal(link.getAttribute('href'),detailPath+'/raw-body');
    assert.equal(link.hasAttribute('download'),true);assert.equal(link.getAttribute('referrerpolicy'),'no-referrer');
    assert.equal(new URL(link.href).origin,w.location.origin);
@@ -664,6 +737,19 @@ async function main(){
    w.requestMonitor.open(invalidId);await tick();hidden();el('request-dialog').close();transport=null;
    assert.equal(requests.filter(r=>r.path.endsWith('/raw-body')).length,0);
    check('Raw-body actions require a matching available trace, survive refresh focus, and never fetch sensitive bytes');
+
+   let usage={};
+   transport=target=>target.pathname===detailPath?reply({...record,channel:'cookie',usage}):undefined;
+   w.requestMonitor.open(record.id);await tick();
+   const usageLines=()=>[...el('request-detail-content').querySelectorAll('p')]
+    .map(p=>p.textContent).filter(text=>text.includes('用量：'));
+   assert.deepEqual(usageLines(),[]);
+   for(const [metadata,label] of [[{estimated:true},'估算用量'],[{estimated:false},'用量'],[{estimated:1},'用量'],[{},'用量']]){
+    usage={prompt_tokens:7,...metadata};el('request-refresh').click();await tick();
+    assert.deepEqual(usageLines(),[`${label}：${JSON.stringify(usage)}`]);
+   }
+   el('request-dialog').close();transport=null;
+   check('Only a boolean true marker labels request detail usage as estimated');
   }
   const ids=[...d.querySelectorAll('[id]')].map(e=>e.id);assert.equal(new Set(ids).size,ids.length);
   assert.deepEqual(errors,[]);
