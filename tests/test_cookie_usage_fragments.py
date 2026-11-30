@@ -1,18 +1,21 @@
 """Local prompt and stream fragment boundaries must not change Cookie usage."""
-from contextlib import asynccontextmanager
+import asyncio
 import json
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest import mock
 
 import httpx
 from fastapi.responses import StreamingResponse
-
 from models import OpenAIRequest
 from request_tracking import request_registry
 from response_validation import IncompleteResponseError
+from resumable import ResumableStore
+from routes import chat_api
 from test_req_round15_contracts import MODEL, Round15Harness, chunks, request
 from test_schema_contract_fidelity import SchemaRouteHarness
-from upstreams import cookie_delivery as delivery, cookie_proxy
+from upstreams import cookie_delivery as delivery
+from upstreams import cookie_proxy
 from upstreams.cookie_response import extract_events
 from usage import estimate_token_count, estimate_usage
 
@@ -184,6 +187,88 @@ class CookieUsageTraceTests(SchemaRouteHarness):
                 "prompt_tokens_details": {"cached_tokens": 7},
                 "completion_tokens_details": {"reasoning_tokens": 2}}
     ZERO = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    PROMPT = "An ordinary local prompt."
+
+    async def whole_reply(self, headers=None):
+        self.channel = "web_proxy"
+        body = {"model": MODEL, "stream": False, "messages": [{"role": "user", "content": self.PROMPT}]}
+        async with asyncio.timeout(4):
+            reply = await self.client.post("/v1/chat/completions", json=body, headers=headers)
+        self.assertEqual(reply.status_code, 200, reply.text)
+        return reply, request_registry.get(reply.headers["x-trace-id"]).snapshot()
+
+    async def test_whole_chat_records_only_provider_counts_without_inspection(self):
+        self.settings.update(request_diagnostics=False, usage_estimation=True)
+        self.reply = {"text": "The report is ready."}
+        for metadata, measured, public in (
+            (self.PROVIDER, self.MEASURED, self.MEASURED),
+            ({"totalTokenCount": 0}, self.ZERO, self.ZERO),
+            ({"trafficType": "ON_DEMAND"}, {}, self.ZERO),
+            (None, {}, estimate_usage(self.PROMPT, self.reply["text"])),
+        ):
+            with self.subTest(metadata=metadata):
+                self.usage_metadata = metadata
+                self.sent.clear()
+                with mock.patch.object(delivery, "record_usage", wraps=delivery.record_usage) as record:
+                    reply, trace = await self.whole_reply()
+                self.assertEqual(len(self.sent), 1)
+                self.assertEqual((trace["usage"], trace["attempts"], trace["retries"], trace["outcome"]),
+                                 (measured, 1, 0, "succeeded"))
+                self.assertEqual(record.call_args_list, [mock.call(measured)] if measured else [])
+                result = reply.json()
+                choice, = result["choices"]
+                self.assertEqual((result["usage"], choice["message"]["content"], choice["finish_reason"]),
+                                 (public, self.reply["text"], "stop"))
+
+    async def test_whole_chat_without_provider_output_does_not_record_measured_usage(self):
+        self.settings["request_diagnostics"] = False
+        self.reply = []
+        self.finish_reason = None
+        self.prompt_feedback = {"blockReason": "SAFETY"}
+        self.usage_metadata = {"promptTokenCount": 11, "totalTokenCount": 11}
+        with mock.patch.object(delivery, "record_usage", wraps=delivery.record_usage) as record:
+            reply, trace = await self.whole_reply()
+        result = reply.json()
+        self.assertEqual(result["choices"][0]["finish_reason"], "content_filter")
+        self.assertEqual(result["usage"], {"prompt_tokens": 11, "completion_tokens": 0, "total_tokens": 11})
+        self.assertEqual(trace["usage"], {})
+        record.assert_not_called()
+
+    async def test_retained_whole_chat_records_winning_measurement_once_not_on_replay(self):
+        self.settings.update(request_diagnostics=False, usage_estimation=False, resumable_enabled=True,
+                             retry_max=1, retry_backoff_seconds=0, retry_jitter_seconds=0)
+        requests = []
+        losing = {"results": [{"data": {"usageMetadata": {"promptTokenCount": 96, "totalTokenCount": 96}}}]}
+        busy = {"errors": [{"code": 429, "message": "offline rate limit"}]}
+        accepted = CookieUsageFragmentsTests.provider_wire([{"text": "The report is ready."}], self.PROVIDER)
+        store = ResumableStore()
+        self.addAsyncCleanup(store.aclose)
+
+        def wire(req):
+            requests.append(req)
+            records = (losing, busy) if len(requests) == 1 else (accepted,)
+            return httpx.Response(200, content="\n".join(map(json.dumps, records)).encode(),
+                                  headers={"content-type": "application/json"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(wire)) as studio:
+            @asynccontextmanager
+            async def open_studio(*_args, **_kwargs):
+                yield studio
+
+            with (mock.patch.object(delivery, "open_upstream_client", open_studio),
+                  mock.patch.object(chat_api, "resumable_store", store),
+                  mock.patch.object(delivery, "record_usage", wraps=delivery.record_usage) as record):
+                reply, trace = await self.whole_reply({"X-Resumable": "true"})
+                replay, reader = await self.whole_reply({
+                    "X-Resumable": "true", "X-Resume-Id": reply.headers["x-resume-id"],
+                })
+        self.assertEqual((len(requests), trace["attempts"], trace["retries"], trace["outcome"]),
+                         (2, 2, 1, "succeeded"))
+        self.assertEqual(trace["usage"], self.MEASURED)
+        self.assertEqual(reply.json()["usage"], self.MEASURED)
+        self.assertEqual((replay.content, reader["parent_id"], reader["attempts"], reader["usage"]),
+                         (reply.content, trace["id"], 0, {}))
+        record.assert_called_once_with(self.MEASURED)
 
     async def streamed(self, *, fake, include=None):
         self.channel = "web_proxy"

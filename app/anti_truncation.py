@@ -303,8 +303,10 @@ class TextDecoder:
                     if self.response_owner and part.thought is True and part.text and not part.text.isspace():
                         self.visible_reasoning = True
                     out.append(part)
-            if candidate.finish_reason:
-                pending = self.finish(candidate.finish_reason)
+            # The SDK can explicitly carry the enum default on an interim
+            # chunk. Keep waiting for a real terminal (also checked at EOF).
+            if (reason := candidate.finish_reason) and reason is not types.FinishReason.FINISH_REASON_UNSPECIFIED:
+                pending = self.finish(reason)
                 out.extend(pending)
                 self.visible |= any(p.text for p in pending)
                 self.validate_end()

@@ -24,6 +24,7 @@ import console_auth
 import settings_validation
 import model_capabilities as mc
 import resumable
+from http_options import get_http_options
 from models import OpenAIRequest
 from routes import models_api
 from runtime_state import AppState, app_state
@@ -141,6 +142,107 @@ class AutoTransportChoiceRoutes(SchemaRouteHarness):
             self.assertEqual(json.loads("".join(tc["function"].get("arguments", "") for tc in calls)), call["args"])
             self.assertEqual([tc["extra_content"]["google"]["thought_signature"] for tc in calls if tc.get("extra_content")],
                              [real["thoughtSignature"]])
+
+
+class _PrivateReplyBody(httpx.AsyncByteStream):
+    def __init__(self, records):
+        self.records = records
+        self.reads = self.closes = 0
+
+    async def __aiter__(self):
+        for record in self.records:
+            self.reads += 1
+            yield b"data: " + json.dumps(record).encode() + b"\n\n"
+
+    async def aclose(self):
+        self.closes += 1
+
+
+class PrivateDefaultFinishRoutes(SchemaRouteHarness):
+    async def test_interim_sdk_default_does_not_end_private_text_transport(self):
+        self.settings.update(anti_truncation_mode="both", retry_max=1, retry_backoff_seconds=0)
+        default = types.FinishReason.FINISH_REASON_UNSPECIFIED.value
+        name = TOOL["function"]["name"]
+        real = {"functionCall": {"id": "parks-lookup", "name": name, "args": {"query": "parks"}},
+                "thoughtSignature": "AQI="}
+        usage = {"promptTokenCount": 7, "candidatesTokenCount": 12, "totalTokenCount": 19}
+        answer = "Checking maps."
+        physical = []
+
+        def frame(parts=(), finish=None):
+            candidate = {"index": 0}
+            if parts:
+                candidate["content"] = {"role": "model", "parts": list(parts)}
+            if finish is not None:
+                candidate["finishReason"] = finish
+            return {"candidates": [candidate]}
+
+        def provider(req):
+            wire = json.loads(req.content)
+            names = [fn["name"] for group in wire["tools"] for fn in group["functionDeclarations"]]
+            private, = (item for item in names if item.startswith("v2o_emit_"))
+            self.assertEqual([item for item in names if item != private], [name] if has_tool else [])
+            config = wire["toolConfig"]["functionCallingConfig"]
+            self.assertEqual(bool(config.get("streamFunctionCallArguments", config.get("stream_function_call_arguments"))),
+                             not has_tool)
+            self.assertTrue(req.url.path.endswith(":streamGenerateContent"))
+            first = {"name": private, "args": {"content": answer}} if has_tool else {
+                "name": private, "willContinue": True,
+                "partialArgs": [{"jsonPath": "$.content", "stringValue": "Checking", "willContinue": True}]}
+            tail = real if has_tool else {"functionCall": {
+                "partialArgs": [{"jsonPath": "$.content", "stringValue": " maps."}]}}
+            records = [frame([{"functionCall": first, "thoughtSignature": "cHJpdmF0ZQ=="}],
+                             default if placement == "head" else None)]
+            if placement == "middle":
+                records.append(frame(finish=default))
+            if terminal is not None:
+                records.append({**frame([tail], terminal), "usageMetadata": usage})
+            source = _PrivateReplyBody(records)
+            physical.append(source)
+            return httpx.Response(200, stream=source, headers={"content-type": "text/event-stream"})
+
+        options = get_http_options(base_url="https://offline.invalid", proxy_url="")
+        options.async_client_args = dict(options.async_client_args, transport=httpx.MockTransport(provider))
+        sdk = genai.Client(vertexai=True, api_key="offline-fixture", http_options=options)
+        self.addCleanup(sdk.close)
+        self.addAsyncCleanup(sdk.aio.aclose)
+        cases = (("absent", "STOP"), ("head", "STOP"), ("middle", "STOP"),
+                 ("head", "MAX_TOKENS"), ("head", None), ("middle", None))
+        with mock.patch.object(express_sdk, "get_pooled_express_client", return_value=sdk):
+            for has_tool in (False, True):
+                for placement, terminal in cases:
+                    with self.subTest(has_tool=has_tool, placement=placement, terminal=terminal):
+                        physical.clear()
+                        reply = await self.client.post("/v1/chat/completions", headers={"x-resumable": "false"}, json={
+                            "model": MODEL + "-antitruncation-stream", "stream": True,
+                            "stream_options": {"include_usage": True}, "tool_choice": "AUTO",
+                            "messages": [{"role": "user", "content": "Check the park maps."}],
+                            **({"tools": [TOOL]} if has_tool else {})})
+                        self.assertEqual(reply.status_code, 200)
+                        self.assertEqual(reply.text.count("data: [DONE]\n\n"), 1)
+                        self.assertNotIn("v2o_emit_", reply.text)
+                        self.assertNotIn("cHJpdmF0ZQ==", reply.text)
+                        (source,) = physical
+                        events = chunks(reply.text)
+                        self.assertEqual([event["error"]["code"] for event in events if "error" in event],
+                                         [502] if terminal is None else [])
+                        self.assertEqual((source.reads, source.closes), (len(source.records), 1))
+                        self.assertEqual(content(reply.text), answer if terminal or has_tool else "Checking")
+                        choices = [choice for event in events for choice in event.get("choices", [])]
+                        self.assertEqual([c["finish_reason"] for c in choices if c["finish_reason"]],
+                                         [] if terminal is None else ["length" if terminal == "MAX_TOKENS" else
+                                                                      "tool_calls" if has_tool else "stop"])
+                        self.assertEqual([event["usage"]["total_tokens"] for event in events if event.get("usage")],
+                                         [19] if terminal else [])
+                        calls = [call for c in choices for call in c["delta"].get("tool_calls", [])]
+                        accepted_tool = has_tool and terminal is not None
+                        self.assertEqual([call["id"] for call in calls if call.get("id")],
+                                         ["parks-lookup"] if accepted_tool else [])
+                        if accepted_tool:
+                            (call,) = calls
+                            self.assertEqual((call["function"]["name"], json.loads(call["function"]["arguments"]),
+                                              call["extra_content"]["google"]["thought_signature"]),
+                                             (name, real["functionCall"]["args"], real["thoughtSignature"]))
 
 
 class PrepareTests(unittest.TestCase):

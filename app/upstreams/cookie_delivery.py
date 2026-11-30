@@ -1450,6 +1450,9 @@ def _assemble_whole_response(gen: "CookieGeneration", st: _WholeBodyState) -> "R
         publish_completed_origins(gen.request_obj._signature_output_prefix, payload["choices"],
                                   stage_origin=gen.request_obj._stage_signature_origin,
                                   destination=gen.signature_destination)
+        if got_output and not gen.is_image and _has_traced_chat_usage(st.usage_meta):
+            # Accepted model usage does not depend on inspecting the public JSON.
+            record_usage(usage)
     elif not gen.is_image and _has_traced_chat_usage(st.usage_meta):
         # Private to this buffered rendering; nothing is recorded until its
         # order selection and rendering reach the normal terminal.
