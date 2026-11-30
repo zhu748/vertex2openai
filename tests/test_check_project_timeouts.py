@@ -7,7 +7,7 @@ import pytest
 from scripts import check_project
 
 
-@pytest.mark.parametrize(("timed_out", "seconds"), [(None, None), ("pytest", 240), ("ruff", 120)])
+@pytest.mark.parametrize(("timed_out", "seconds"), [(None, None), ("pytest", 360), ("ruff", 120)])
 def test_timeouts_remain_failures_with_diagnostics_and_checks_continue(
     monkeypatch, capsys, timed_out, seconds,
 ):
@@ -32,7 +32,7 @@ def test_timeouts_remain_failures_with_diagnostics_and_checks_continue(
     assert len(calls) == 9
     assert calls[-1] == (["scripts/probe_sdk_channel_profiles.py"], 120)
     assert [(args, limit) for args, limit in calls if limit != 120] == [
-        (["-m", "pytest", "tests/", "-q"], 240)
+        (["-m", "pytest", "tests/", "-q"], 360)
     ]
     captured = capsys.readouterr()
     if timed_out:

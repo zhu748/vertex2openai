@@ -69,8 +69,8 @@ def main() -> int:
         _Check("模块边界", ["scripts/check_architecture.py"]),
         # QUA-P2-10：裸 print 只降不升（基线化存量 262 处，新代码用 logger.log）。
         _Check("print 基线", ["scripts/check_print_baseline.py"]),
-        # 完整测试集在本地离线验证中已超过 120 秒，保留单独且有限的余量。
-        _Check("单元测试", ["-m", "pytest", "tests/", "-q"], timeout=240),
+        # GitHub Actions 的 Python 3.12 全量测试在 240 秒时进度已超过 94%，但尚未结束。
+        _Check("单元测试", ["-m", "pytest", "tests/", "-q"], timeout=360),
         _Check("SDK 档案兼容", ["scripts/probe_sdk_channel_profiles.py"]),
     ]
     failures = []

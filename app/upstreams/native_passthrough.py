@@ -302,7 +302,8 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
     record = None
     previous_key = None
     key_attempts = 0           # 上游错误已重试次数（不含首次）
-    pin_fallback_used = False  # 每次选 Key 后最多兜底一次
+    pin_fallback_used = False
+    failed_pins: set[tuple[str, str]] = set()
 
     fallback_allowed = fallback_supported(model_id, action)
     compatibility_payload: bytes | None = None
@@ -320,8 +321,7 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
                 # 仅实际发起的重试计入大盘，不把退避中断计为重试。
                 stats.add_retry()
             express_key = record["key"]
-            if express_key != previous_key:
-                pin_fallback_used = False
+            pin_fallback_used = False
             previous_key = express_key
             # Key 级代理：该 Key 自己的出口优先，全局兑底（vless 等分享链接
             # 在池签名里转本地 socks5）。解析失败（sing-box 缺失/链接非法）
@@ -362,6 +362,11 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
         else:
             model_path = _resolve_upstream_model_path(model, record.get("project_id", ""),
                                                      settings=base_settings)
+            # Rotation can revisit a rejected pin, or select the same Key with
+            # a newly committed project. Only an exact match can skip the pin.
+            if (express_key, model_path) in failed_pins:
+                model_path = model
+                pin_fallback_used = True
 
         upstream = None
         prefetched = None
@@ -490,6 +495,7 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
         # 钉定路径失败 → 退回裸模型名再试一次（不占 Key 轮换预算）
         if (compatibility_payload is None and not pin_fallback_used and model_path != model
                 and _looks_like_pin_failure(status, body) and not response_requests_delay(upstream)):
+            failed_pins.add((express_key, model_path))
             pin_fallback_used = True
             last_error_status, last_error_body = status, body
             last_error_headers = headers

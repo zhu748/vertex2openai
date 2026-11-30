@@ -59,6 +59,7 @@ from response_validation import (
     require_complete_response,
     require_unblocked_response,
     responses_prompt_block_reason,
+    sdk_function_call,
     validate_generation_finish_reason,
 )
 from retry_policy import (
@@ -685,6 +686,18 @@ class _StreamMeters:
         return bool(self.content_chars or self.reasoning_chars or self.tool_deltas)
 
 
+def _remember_yielded_model_text(indices: set[int], choice: dict, candidate: types.Candidate) -> None:
+    index = choice["index"]
+    if index in indices or not choice["delta"].get("content"):
+        return
+    for part in getattr(candidate.content, "parts", None) or ():
+        text = part.text
+        if (isinstance(text, str) and text and not text.isspace() and part.thought is not True
+                and sdk_function_call(part) is None):
+            indices.add(index)
+            return
+
+
 def _arg_stream_rejected(exc: Exception, gen_config_dict: Dict[str, Any]) -> bool:
     """上游拒绝预览版参数流字段（旧端点）：仅此场景允许降级重试一次。
 
@@ -1063,6 +1076,13 @@ class SDKGeneration:
             and self.gen_config_dict.get("tool_config", {}).get("function_calling_config", {}).get("stream_function_call_arguments")
             else None
         )
+        model_text_choices: set[int] = set()
+
+        def can_discard_on_cap(index: int) -> bool:
+            # A converted call disqualifies this choice even if it was held
+            # in pending metadata. Do not borrow text from another choice.
+            return index in model_text_choices and not tool_indexer.has_tool_calls(index)
+
         prefills = (
             ChoicePrefills(self.prefill_text, self.response_id_for_stream, self.request_obj.model, self.stream_created)
             if self.prefill_text else None
@@ -1099,7 +1119,7 @@ class SDKGeneration:
             if text_decoder:
                 chunk_item_call = text_decoder.restore_sdk(chunk_item_call)
             if tool_assembler:
-                chunk_item_call = tool_assembler.restore_sdk(chunk_item_call)
+                chunk_item_call = tool_assembler.restore_sdk(chunk_item_call, can_discard_on_cap=can_discard_on_cap)
             num_candidates = len(
                 getattr(chunk_item_call, "candidates", None) or []
             )
@@ -1167,6 +1187,10 @@ class SDKGeneration:
                 # encode 瞬间三份全量拷贝，512MB 容器叠加即 OOMKill。
                 for _sub in iter_giant_chunk_payload(payload):
                     yield f"data: {json.dumps(_sub, ensure_ascii=False)}\n\n"
+                if tool_assembler and prefills is None:
+                    # Ignore synthetic/prefill and media presentations: the
+                    # witness is a real text Part in a previously yielded delta.
+                    _remember_yielded_model_text(model_text_choices, choice, chunk_item_call.candidates[ci])
 
         if tool_assembler:
             tool_assembler.validate_end()

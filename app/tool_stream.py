@@ -9,11 +9,13 @@ Cookie channel parses complete calls directly and does not use this module.
 """
 
 from collections import deque
+from collections.abc import Callable
 from typing import Any, Optional
 from dataclasses import dataclass, field
 import math
 
 from response_validation import (
+    FINISH_LENGTH,
     IncompleteResponseError,
     MAX_TOOL_CALLS,
     ToolStreamError,
@@ -280,7 +282,7 @@ class ToolStreamAssembler:
             call.complete = call.part.model_copy(update={"function_call": complete})
             del active[complete.id or None]
 
-    def restore_sdk(self, response: Any) -> Any:
+    def restore_sdk(self, response: Any, *, can_discard_on_cap: Callable[[int], bool] | None = None) -> Any:
         candidates = []
         for ci, candidate in enumerate(response.candidates or []):
             index = candidate.index if candidate.index is not None else ci
@@ -298,7 +300,17 @@ class ToolStreamAssembler:
                 else:
                     parts.append(part)
             if has_finish_reason(candidate.finish_reason) and self.active.get(index):
-                _fail("函数参数未完成，上游已结束回复。")
+                reason = getattr(candidate.finish_reason, "value", candidate.finish_reason)
+                if can_discard_on_cap is None or reason not in FINISH_LENGTH or not can_discard_on_cap(index):
+                    _fail("函数参数未完成，上游已结束回复。")
+                # The caller already sent real text for this candidate, but
+                # no call. A model cap does not complete any pending owner.
+                # Keep cumulative function traffic and drop only blocked Parts
+                # and this frame's undelivered Parts; do not move signatures.
+                self.bytes -= sum(item.size for item in queue if isinstance(item, _BlockedPart))
+                queue.clear()
+                del self.active[index]
+                parts.clear()
             content = candidate.content.model_copy(update={"parts": parts}) if candidate.content else None
             candidates.append(candidate.model_copy(update={"content": content}))
         return response.model_copy(update={"candidates": candidates})
