@@ -13,6 +13,7 @@ import hashlib
 import json
 import re
 import time
+from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import Any, AsyncIterator, Iterable, Optional
 
@@ -226,6 +227,17 @@ def _track_native_delivery(request: Request, model_path: str, record: dict) -> N
         track_configure(**wire_fields, **native_destination_fields(model_path, record.get("project_id", "")))
 
 
+async def _run_admitted_native_attempt(
+    request: Request, model_path: str, record: dict,
+    operation_factory: Callable[[], Awaitable[httpx.Response]],
+) -> httpx.Response:
+    # FirstReplyGuard may decline to start this operation. Do not announce
+    # that route or create its underlying coroutine until the guard admits it.
+    _track_native_delivery(request, model_path, record)
+    upstream_attempt()
+    return await operation_factory()
+
+
 def _retained_setup_checkpoint(deadline: float | None, *, key_attempts: int = 0) -> None:
     if deadline is None:
         return
@@ -394,8 +406,6 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
         upstream = None
         prefetched = None
         try:
-            _track_native_delivery(fastapi_request, model_path, record)
-            upstream_attempt()
             async def send(raw: dict, resolved: Any,
                            _key: str = express_key, _path: str = model_path):  # B023：默认参数绑定重试循环变量
                 nonlocal winning_client
@@ -405,10 +415,15 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
             if compatibility_payload is not None:
                 assert winning_client is not None
                 stats.add_retry()
-                upstream = await first_reply.wait(_passthrough_once(
-                    winning_client, express_key, model_path, action, query, compatibility_payload, stream=is_stream))
+                operation_factory = partial(
+                    _passthrough_once, winning_client, express_key, model_path, action, query,
+                    compatibility_payload, stream=is_stream,
+                )
             else:
-                upstream = await first_reply.wait(proxy_chain.run(send))
+                operation_factory = partial(proxy_chain.run, send)
+            upstream = await first_reply.wait(_run_admitted_native_attempt(
+                fastapi_request, model_path, record, operation_factory,
+            ))
             if not is_stream:
                 upstream_chunk()
                 if upstream.status_code < 400:

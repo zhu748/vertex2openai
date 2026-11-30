@@ -1,6 +1,7 @@
-"""A retained native setup must not dispatch a retry after its terminal 504."""
+"""Native cleanup honors both deadlines without reporting unstarted attempts."""
 import asyncio
 import json
+import time
 from unittest.mock import patch
 
 import httpx
@@ -9,7 +10,7 @@ from admission import generation_limiter
 from request_tracking import current_trace
 from resumable import ResumableStore
 from test_native_pin_retry_memory import MISSING, MODEL, RAW, REGION
-from test_native_sdk_sse_keepalive import NativeSDKHarness, encoded, mime
+from test_native_sdk_sse_keepalive import HEAD, TAIL, NativeSDKHarness, encoded, mime
 from test_native_sse_setup_peer_ownership import GOOD, RECORD, UNAVAILABLE, PhysicalBody, body, observed
 from test_replay_http_delivery import Peer
 from upstreams import native_passthrough
@@ -150,4 +151,103 @@ class NativeRetainedDeadlineRetryTests(NativeSDKHarness):
                             self.assertEqual((len(calls), pin.close_count), (1, 1))
                             self.assertIn("/locations/" + REGION + "/", calls[0].url.path)
                 finally:
+                    await store.aclose()
+
+    async def test_native_pin_diagnostics_only_record_admitted_first_reply_operations(self):
+        self.settings.update(express_location=REGION, request_timeout_seconds=3)
+        for retained in (False, True):
+            for spec in ("2.3", "2.4"):
+                for case in ("timely", "expired", "advised"):
+                    with self.subTest(retained=retained, spec=spec, case=case):
+                        self.settings["first_reply_timeout_seconds"] = 2 if case == "timely" else .25
+                        await self.check_pin_attempt_trace(spec, retained=retained, case=case)
+
+    async def check_pin_attempt_trace(self, spec, *, retained, case):
+        peer = (self.retained_peer(spec) if retained else
+                Peer(PATH, query=b"alt=sse", spec=spec, headers=[(b"x-resumable", b"false")]))
+        peer.body = RAW
+        pin = PhysicalBody((json.dumps(MISSING).encode(),), gated=True)
+        winner = PhysicalBody(GOOD)
+        store = ResumableStore()
+        trace = None
+        opened, guards = asyncio.Event(), []
+        guard_type = native_passthrough.FirstReplyGuard
+
+        def observe_guard(*args, **kwargs):
+            guard = guard_type(*args, **kwargs)
+            guards.append(guard)
+            return guard
+
+        def provider(request, attempt):
+            nonlocal trace
+            trace = current_trace.get()
+            if attempt == 1:
+                self.assertIn(f"/locations/{REGION}/", request.url.path)
+                headers = {"content-type": "application/json"}
+                if case == "advised":
+                    headers["Retry-After"] = "31"
+                return httpx.Response(404, headers=headers, stream=pin)
+            self.assertNotIn("/locations/", request.url.path)
+            self.assertTrue(pin.closed.is_set())
+            return httpx.Response(200, headers=mime(False), stream=winner)
+
+        async def sent(message):
+            if message["type"] == "http.response.start":
+                opened.set()
+
+        def events(target):
+            return [json.loads(line[5:]) for line in body(target).splitlines()
+                    if line.startswith(b"data:") and line[5:].strip()]
+
+        with (patch.object(native_passthrough, "resumable_store", store),
+              patch.object(native_passthrough, "FirstReplyGuard", observe_guard)):
+            async with self.provider(provider, retries=(0, 0, 0)) as calls:
+                sender = asyncio.create_task(peer.run(sent))
+                try:
+                    await observed(pin.closing)
+                    guard, = guards
+                    before = trace.snapshot()
+                    pinned = before["upstream_model"]
+                    self.assertIn(f"/locations/{REGION}/", pinned)
+                    self.assertEqual((len(calls), before["attempts"]), (1, 1))
+                    if case != "timely":
+                        await observed(opened)
+                        # Release only after the actual first-reply window,
+                        # independently of the retained total deadline.
+                        await asyncio.sleep(max(0, guard.deadline - time.monotonic()) + .01)
+                        if retained:
+                            buf = await store.get_exact(peer.receipt)
+                            self.assertFalse(buf.done)
+                            self.assertLess(time.monotonic(), buf.deadline_monotonic)
+                    else:
+                        self.assertLess(time.monotonic(), guard.deadline)
+                    pin.release.set()
+                    await asyncio.wait_for(asyncio.shield(sender), 2)
+                    self.assertEqual(peer.messages[0]["status"], 200)
+                    snapshot = trace.snapshot()
+                    expected = 2 if case == "timely" else 1
+                    self.assertEqual((len(calls), snapshot["attempts"], snapshot["retries"]), (expected, expected, 0))
+                    self.assertEqual(snapshot["upstream_model"], MODEL if expected == 2 else pinned)
+                    self.assertEqual([call.content for call in calls], [RAW] * expected)
+                    self.assertEqual((pin.close_count, winner.close_count), (1, expected - 1))
+                    payloads = events(peer)
+                    if case == "timely":
+                        self.assertEqual(payloads, [HEAD, TAIL])
+                    else:
+                        terminal, = payloads
+                        self.assertEqual(terminal["error"]["code"], 504 if case == "expired" else 404)
+                        self.assertNotIn("usageMetadata", terminal)
+                        if case == "advised":
+                            self.assertEqual(terminal["error"]["message"], MISSING["error"]["message"])
+                        if retained:
+                            if case == "advised":
+                                self.assertEqual(buf.native_setup_headers, {"retry-after": "31"})
+                            follower = self.retained_peer(spec, receipt=peer.receipt)
+                            await asyncio.wait_for(follower.run(), 2)
+                            self.assertEqual((follower.receipt, events(follower), len(calls)), (peer.receipt, payloads, 1))
+                finally:
+                    pin.release.set()
+                    if not sender.done():
+                        sender.cancel()
+                    await asyncio.gather(sender, return_exceptions=True)
                     await store.aclose()
