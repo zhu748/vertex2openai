@@ -704,12 +704,34 @@ async def _native_json_chunks(upstream: httpx.Response, reply_guard: Optional[Fi
     state.finish()
 
 
+def _single_line_sse_json_end(frame: bytes) -> int:
+    """Recognize one canonical object line; leave all other forms to the byte parser."""
+    # The first two JSON bytes are nonzero ASCII. json.loads(bytes) would
+    # choose UTF-8, not a BOM or a UTF-16/32 encoding, for this exact prefix.
+    if not frame.startswith(b'data: {"'):
+        return 0
+    if frame.endswith(b"\r\n\r\n"):
+        end = len(frame) - 4
+    elif frame.endswith(b"\n\n"):
+        end = len(frame) - 2
+    else:
+        return 0
+    if frame.find(b"\r", 8, end) >= 0 or frame.find(b"\n", 8, end) >= 0:
+        return 0
+    return end
+
+
 def _inspect_sse_frame(frame: bytes, state: _NativeStreamState) -> None:
     """Release decoded data before yielding the untouched wire frame to a slow client."""
-    data = b"\n".join(line[5:].lstrip() for line in frame.splitlines() if line.startswith(b"data:"))
-    if data and data != b"[DONE]":
+    end = _single_line_sse_json_end(frame) if type(frame) is bytes and len(frame) >= 64 * 1024 else 0
+    data = None if end else b"\n".join(line[5:].lstrip() for line in frame.splitlines() if line.startswith(b"data:"))
+    if end or (data and data != b"[DONE]"):
         try:
-            payload = json.loads(data)
+            if end:
+                with memoryview(frame) as raw, raw[6:end] as view:
+                    payload = json.loads(str(view, "utf-8", "surrogatepass"))
+            else:
+                payload = json.loads(data)
         except (ValueError, UnicodeError):
             raise IncompleteResponseError("上游 SSE 包含无效 JSON 事件。") from None
         state.inspect(payload)

@@ -184,7 +184,8 @@ class PhysicalOwnershipTests(SchemaRouteHarness):
                 with self.subTest(channel=channel, spec=spec):
                     await self.check(channel, spec, fallback=True, external_cancel=True)
 
-    async def check_direct_total_timeout(self, channel, spec, *, content, failure=None, first_reply_seconds=5):
+    async def check_direct_total_timeout(self, channel, spec, *, content, failure=None, first_reply_seconds=5,
+                                         before_next_pull=False):
         self.channel = "api_key" if channel == "express" else "web_proxy"
         self.settings.update(request_timeout_seconds=.25, first_reply_timeout_seconds=first_reply_seconds,
                              retry_max=2, retry_backoff_seconds=0, retry_jitter_seconds=0, cross_channel_fallback=True)
@@ -194,13 +195,18 @@ class PhysicalOwnershipTests(SchemaRouteHarness):
         peer = Peer(PATH, spec=spec, payload=REQUEST, headers=DIRECT)
         attempted = []
         wire_ready = asyncio.Event()
+        writing_content, release_content = asyncio.Event(), asyncio.Event()
+        relay_now = time.monotonic()
         initial_stats = stats.get_json_stats()
 
         async def observe(message):
             if message["type"] != "http.response.body":
                 return
             body = message["body"]
-            if b'"code": 504' in body:
+            if before_next_pull and PARTIAL.encode() in body:
+                writing_content.set()
+                await release_content.wait()
+            elif b'"code": 504' in body:
                 attempted.append(("504", message["more_body"]))
                 if failure == "send_error":
                     wire_ready.set()
@@ -217,13 +223,31 @@ class PhysicalOwnershipTests(SchemaRouteHarness):
                 self.assertEqual(generation_limiter.active, 0)
                 attempted.append(("EOF", False))
 
-        sender = asyncio.create_task(peer.run(observe))
+        async def run_sender():
+            # Advance only the relay's clock after the tested ordering is
+            # established. The dispatch budget and first-reply timer stay real.
+            with patch.object(streaming, "time", SimpleNamespace(monotonic=lambda: relay_now)):
+                await peer.run(observe)
+
+        sender = asyncio.create_task(run_sender())
         try:
-            await asyncio.wait_for(source.closing.wait(), 2)
             if first_reply_seconds < .25:
+                await asyncio.wait_for(source.closing.wait(), 2)
                 # The private timer already cancelled the read and is joining
                 # the physical close. The later absolute timeout owns the wire.
                 self.assertFalse(wire_ready.is_set())
+                self.assertTrue(source.waiting_for_tail.is_set())
+            elif before_next_pull:
+                await asyncio.wait_for(writing_content.wait(), 2)
+                self.assertEqual(source.reads, 1)
+            else:
+                await asyncio.wait_for(source.waiting_for_tail.wait(), 2)
+                self.assertFalse(source.closing.is_set())
+            relay_now = peer.scope["state"]["upstream_retry_deadline"]
+            if before_next_pull:
+                self.assertFalse(source.waiting_for_tail.is_set() or source.closing.is_set() or wire_ready.is_set())
+                release_content.set()
+            await asyncio.wait_for(source.closing.wait(), 2)
             await asyncio.wait_for(wire_ready.wait(), 1)
             expected = [("504", True)] if failure == "send_error" else [("504", True), ("DONE", True)]
             self.assertEqual(attempted, expected)
@@ -231,10 +255,14 @@ class PhysicalOwnershipTests(SchemaRouteHarness):
             self.assertFalse(connection.final_body_sent)
             self.assertFalse(source.closed.is_set() or sender.done())
             self.assertEqual((self.calls, source.reads, source.closes, generation_limiter.active),
-                             ([channel], 2, 1, 1))
+                             ([channel], 1 if before_next_pull else 2, 1, 1))
+            self.assertEqual(source.waiting_for_tail.is_set(), not before_next_pull)
             body = b"".join(message.get("body", b"") for message in peer.messages)
             self.assertEqual(PARTIAL.encode() in body, content)
             self.assertNotIn(COMPLETE.encode(), body)
+            if before_next_pull:
+                self.assertEqual(body.count(PARTIAL.encode()), 1)
+                self.assertLess(body.index(PARTIAL.encode()), body.index(b'"code": 504'))
             trace_id = dict(peer.messages[0]["headers"])[b"x-trace-id"].decode()
             trace = request_registry.get(trace_id)
             snapshot = trace.snapshot()
@@ -280,6 +308,7 @@ class PhysicalOwnershipTests(SchemaRouteHarness):
             self.assertEqual((final_stats["error"], final_stats["success"], final_stats["retries"]),
                              (initial_stats["error"] + 2, initial_stats["success"], initial_stats["retries"]))
         finally:
+            release_content.set()
             source.release.set()
             if not sender.done():
                 sender.cancel()
@@ -291,6 +320,12 @@ class PhysicalOwnershipTests(SchemaRouteHarness):
                 for content in (False, True):
                     with self.subTest(channel=channel, spec=spec, content=content):
                         await self.check_direct_total_timeout(channel, spec, content=content)
+
+    async def test_direct_total_timeout_before_next_pull_does_not_read_the_tail(self):
+        for channel in ("express", "cookie"):
+            for spec in ("2.3", "2.4"):
+                with self.subTest(channel=channel, spec=spec):
+                    await self.check_direct_total_timeout(channel, spec, content=True, before_next_pull=True)
 
     async def check_deadline_trace(self, channel, diagnostics):
         self.channel = "api_key" if channel == "express" else "web_proxy"
