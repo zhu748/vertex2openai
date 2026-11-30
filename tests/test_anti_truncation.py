@@ -27,6 +27,7 @@ import resumable
 from models import OpenAIRequest
 from routes import models_api
 from runtime_state import AppState, app_state
+from test_schema_contract_fidelity import SchemaRouteHarness
 from upstreams import cookie_delivery, cookie_proxy, express_sdk
 
 
@@ -62,6 +63,84 @@ def chunks(body):
 def content(body):
     return "".join(c.get("delta", {}).get("content") or ""
                    for chunk in chunks(body) for c in chunk.get("choices", []))
+
+
+class AutoTransportChoiceRoutes(SchemaRouteHarness):
+    async def test_enabled_chat_alias_honors_case_insensitive_auto_on_both_wires(self):
+        self.settings["anti_truncation_mode"] = "both"
+        name = TOOL["function"]["name"]
+        other = {"type": "function", "function": {"name": "estimate_cost", "parameters": {"type": "object"}}}
+        named = {"type": "function", "function": {"name": name}}
+        real = {"functionCall": {"id": "parks-lookup", "name": name, "args": {"query": "parks"}},
+                "thoughtSignature": "AQI="}
+        text = "Checking parks near the river."
+
+        def provider(req):
+            body = json.loads(req.content)
+            wire = body.get("variables", body)
+            names = [fn["name"] for tool in wire.get("tools", []) for fn in tool.get("functionDeclarations", [])]
+            selector = wire.get("toolConfig", {}).get("functionCallingConfig", {})
+            private = [item for item in names if item.startswith("v2o_emit_")]
+            self.sent.append((names, selector, private))
+            parts = [real] if names else [{"text": text}]
+            if private:
+                parts.insert(0, {"functionCall": {"name": private[0], "args": {"content": text}}})
+            result = {"candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": "STOP"}]}
+            if "variables" in body:
+                return httpx.Response(200, json={"results": [{"data": result}]})
+            if req.url.path.endswith(":streamGenerateContent"):
+                return httpx.Response(200, text=f"data: {json.dumps(result)}\n\n",
+                                      headers={"content-type": "text/event-stream"})
+            return httpx.Response(200, json=result)
+
+        transport = httpx.MockTransport(provider)
+        sdk = genai.Client(enterprise=True, api_key="offline-fixture", http_options=types.HttpOptions(
+            async_client_args={"transport": transport, "trust_env": False}))
+        self.addCleanup(sdk.close)
+        self.addAsyncCleanup(sdk.aio.aclose)
+        async with httpx.AsyncClient(transport=transport) as studio:
+            @asynccontextmanager
+            async def open_studio(*args, **kwargs):
+                yield studio
+
+            with (mock.patch.object(express_sdk, "get_pooled_express_client", return_value=sdk),
+                  mock.patch.object(cookie_delivery, "open_upstream_client", open_studio)):
+                for self.channel in ("api_key", "web_proxy"):
+                    for alias in ("stream", "nonstream"):
+                        for selection, wrapped, mode in (("auto", True, "ANY"), ("Auto", True, "ANY"),
+                                ("AUTO", True, "ANY"), ("NONE", False, None), ("REQUIRED", False, "ANY"),
+                                (named, False, "ANY")):
+                            with self.subTest(channel=self.channel, alias=alias, selection=selection):
+                                self.sent.clear()
+                                reply = await self.client.post("/v1/chat/completions", json={
+                                    "model": MODEL + "-antitruncation-" + alias, "stream": True,
+                                    "messages": [{"role": "user", "content": "Look up the city parks."}],
+                                    "tools": [other, TOOL], "tool_choice": selection})
+                                self.assert_delivery(reply, real, text, wrapped=wrapped, mode=mode, named=selection is named)
+
+    def assert_delivery(self, reply, real, text, *, wrapped, mode, named):
+        self.assertEqual(reply.status_code, 200, reply.text)
+        (names, selector, private), = self.sent
+        self.assertEqual((len(private), selector.get("mode")), (int(wrapped), mode))
+        call = real["functionCall"]
+        self.assertEqual([item for item in names if item not in private],
+                         ["estimate_cost", call["name"]] if mode else [])
+        if named:
+            self.assertEqual(selector.get("allowedFunctionNames", selector.get("allowed_function_names")), [call["name"]])
+        self.assertTrue(reply.text.endswith("data: [DONE]\n\n"))
+        self.assertNotIn("v2o_emit_", reply.text)
+        self.assertEqual(content(reply.text), text if wrapped or not mode else "")
+        events = chunks(reply.text)
+        self.assertFalse(any("error" in event for event in events), reply.text)
+        choices = [c for event in events for c in event["choices"]]
+        self.assertEqual([c["finish_reason"] for c in choices if c["finish_reason"]], ["tool_calls" if mode else "stop"])
+        calls = [tc for c in choices for tc in c["delta"].get("tool_calls", [])]
+        self.assertEqual([tc["id"] for tc in calls if tc.get("id")], [call["id"]] if mode else [])
+        if mode:
+            self.assertEqual([tc["function"]["name"] for tc in calls if tc["function"].get("name")], [call["name"]])
+            self.assertEqual(json.loads("".join(tc["function"].get("arguments", "") for tc in calls)), call["args"])
+            self.assertEqual([tc["extra_content"]["google"]["thought_signature"] for tc in calls if tc.get("extra_content")],
+                             [real["thoughtSignature"]])
 
 
 class PrepareTests(unittest.TestCase):

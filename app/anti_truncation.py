@@ -81,11 +81,14 @@ def prepare_transport(request, base_model: str, settings: dict, *,
         raise TransportSelectionError("该模型的抗截断后缀未开启，请先在设置中为此模型开启对应后缀。")
     reason = None
     extra = request.model_extra or {}
+    selector = request.tool_choice
+    if isinstance(selector, str):
+        selector = selector.lower()
     if not supports_transport(base_model):
         reason = "该模型不支持文本函数传输"
     elif search:
         reason = "搜索与合成函数传输不能可靠混用"
-    elif request.tool_choice not in (None, "auto"):
+    elif selector not in (None, "auto"):
         reason = "本轮明确指定了 tool_choice，保留客户端工具选择"
     elif request.response_format and request.response_format.get("type") not in (None, "text"):
         reason = "本轮使用结构化输出"
