@@ -3,6 +3,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import gc
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 from weakref import ref
@@ -11,6 +12,7 @@ from google import genai
 import httpx
 from starlette.requests import HTTPConnection, Request
 
+import json_encoding
 from admission import generation_limiter
 from http_io import BoundedAsyncClient
 from http_options import get_http_options
@@ -73,6 +75,52 @@ class RetainedJSONReaderTraceTests(SchemaRouteHarness):
 
         with patch.object(chat_api, "_detach_chat_request", observe):
             await self.check_retained("express", "2.4", 200, "initial", reader_left=reader_left)
+
+    async def test_producer_response_is_collectable_during_real_receipt_sizing(self):
+        self.settings.update(resumable_enabled=True, request_diagnostics=False, request_timeout_seconds=30)
+        report = "The local observatory recorded a mild afternoon. " * 1500
+        self.reply = {"text": report}
+        store = ResumableStore()
+        self.addAsyncCleanup(store.aclose)
+        loop = asyncio.get_running_loop()
+        sizing, release = asyncio.Event(), threading.Event()
+        producer = []
+        call, worker = chat_api._call_upstream, json_encoding._size_worker
+
+        async def observe(*args):
+            response = await call(*args)
+            producer.append(ref(response))  # Keep no response or bytes in the observer.
+            return response
+
+        def gated_worker(payload, reservation):
+            loop.call_soon_threadsafe(sizing.set)
+            if not release.wait(10):
+                reservation.release()
+                raise AssertionError("receipt sizing gate was not released")
+            return worker(payload, reservation)
+
+        headers = {"X-Resumable": "true", "Idempotency-Key": "retained-observatory-report"}
+        with (patch.object(chat_api, "_call_upstream", observe), patch.object(chat_api, "resumable_store", store),
+              patch.object(json_encoding, "_size_worker", gated_worker)):
+            pending = asyncio.create_task(self.client.post(PATH, json=PROMPT, headers=headers))
+            try:
+                await observed(sizing)
+                (response_ref,) = producer
+                (buffer,) = store._buffers.values()
+                self.assertFalse(buffer.done or pending.done())
+                gc.collect()
+                self.assertIsNone(response_ref())
+            finally:
+                release.set()
+                first = await asyncio.wait_for(pending, 5)
+            self.assertEqual(first.status_code, 200)
+            replay = await self.client.post(PATH, json=PROMPT, headers={**headers, "X-Resume-Id": buffer.id})
+            self.assertEqual((replay.status_code, replay.headers["x-resumable-replay"], replay.content),
+                             (200, "1", first.content))
+            payload = first.json()
+            self.assertEqual(payload["choices"][0]["message"]["content"], report)
+            self.assertEqual(buffer.bytes_stored, len(json.dumps(payload, ensure_ascii=False).encode("utf-8")))
+            self.assertEqual(len(self.sent), 1)
 
     async def test_only_initial_local_reader_499_cannot_settle_the_generation(self):
         self.settings.update(resumable_enabled=True, resumable_disconnect_grace_seconds=5,

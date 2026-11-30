@@ -226,6 +226,17 @@ def _track_native_delivery(request: Request, model_path: str, record: dict) -> N
         track_configure(**wire_fields, **native_destination_fields(model_path, record.get("project_id", "")))
 
 
+def _retained_setup_checkpoint(deadline: float | None, *, key_attempts: int = 0) -> None:
+    if deadline is None:
+        return
+    if time.monotonic() >= deadline:
+        # A nested first-reply timer can consume its own cancellation after
+        # the retained deadline has published while physical close was pending.
+        raise StreamDeadlineExceeded()
+    if key_attempts:
+        stats.add_retry()
+
+
 async def _passthrough_request_impl(fastapi_request: Request, model: str, action: str,
                                    query: str, payload: bytes):
     """选 Key → 透传 → 429/5xx 换 Key 重试 → 钉定失败兜底。返回 Response。
@@ -247,6 +258,10 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
     """
     started_at = time.monotonic()
     deadline = note_retry_deadline(fastapi_request, started_at + request_timeout_seconds())
+    # Only the new retained native producer carries this server-owned cutoff,
+    # independent of the existing per-route advisory and relay budgets.
+    retained_setup_deadline = (vars(fastapi_request).get("_native_retained_setup_deadline")
+                               if type(fastapi_request) is DetachedRequest else None)
     manager = fastapi_request.app.state.express_key_manager
     if manager.get_total_keys() == 0:
         return _native_error(
@@ -313,12 +328,14 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
     while True:
         if await fastapi_request.is_disconnected():
             return Response(status_code=499)
+        _retained_setup_checkpoint(retained_setup_deadline)
 
-        if record is None:
+        new_key = record is None
+        if new_key:
             record = manager.get_express_record(exclude_key=previous_key)
             if record is None:
                 break
-            if key_attempts:
+            if key_attempts and retained_setup_deadline is None:
                 # 仅实际发起的重试计入大盘，不把退避中断计为重试。
                 stats.add_retry()
             express_key = record["key"]
@@ -339,6 +356,7 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
                 if proxy_chain.current:
                     proxy_chain.log_current()
             except ProxyResolveError as e:
+                _retained_setup_checkpoint(retained_setup_deadline, key_attempts=key_attempts)
                 print(f"❌ [Gemini 透传] 出站代理不可用：{e}")
                 if key_attempts >= retry_max:
                     return _native_error(502, f"出站代理不可用：{e}", "UNAVAILABLE")
@@ -348,6 +366,7 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
                 record = None
                 continue
 
+            _retained_setup_checkpoint(retained_setup_deadline)
             # A new logical (Key) attempt owns one absolute first-reply window.
             # Switching transport candidates, even after HTTP headers, does not reset it.
             # 非流式透传是整取路径：不参与首回复计时（2026-11 语义，见
@@ -369,6 +388,9 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
                 model_path = model
                 pin_fallback_used = True
 
+        # Count a retained key retry only after preparation and path resolution
+        # are both done, at the check immediately before dispatch.
+        _retained_setup_checkpoint(retained_setup_deadline, key_attempts=key_attempts if new_key else 0)
         upstream = None
         prefetched = None
         try:
@@ -409,6 +431,7 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
         except Exception as e:
             if upstream is not None:
                 await _close_upstream(upstream)
+            _retained_setup_checkpoint(retained_setup_deadline)
             if compatibility_payload is not None:
                 last_error_status, last_error_body, last_error_headers = _classify_attempt_error(e, upstream)
                 break  # Exactly one compatibility attempt; never rotate keys or exits.
@@ -456,6 +479,7 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
         retryable_status = is_retryable_status(upstream.status_code)
         if compatibility_payload is None and retryable_status and key_attempts < retry_max:
             last_error_status, ctype, last_error_headers, last_error_body = await _buffered_upstream_result(upstream)
+            _retained_setup_checkpoint(retained_setup_deadline)
             hint = last_error_headers.get("retry-after")
             if not advisory_fits(hint, fastapi_request, deadline=deadline):
                 # Recheck after the diagnostic read and close: all of it spends
@@ -486,6 +510,7 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
 
         # 错误（或非流式响应）：缓冲 body 再透传，顺带供钉定失败判定
         status, ctype, headers, body = await _buffered_upstream_result(upstream)
+        _retained_setup_checkpoint(retained_setup_deadline)
 
         if patched := _try_native_signature_retry(
                 fallback_allowed and compatibility_payload is None, upstream, status, ctype, body, payload,
@@ -1012,6 +1037,7 @@ async def _resumable_native(request: Request, api_key: str, model: str, action: 
         # body cache, which can differ after an alias or console rewrite.
         metadata = HTTPConnection(request.scope) if type(request) is Request else request
         detached = DetachedRequest(metadata)
+        detached._native_retained_setup_deadline = buf.deadline_monotonic
 
         async def setup():
             try:

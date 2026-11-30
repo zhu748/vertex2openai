@@ -389,9 +389,11 @@ async def _resumable_json(fastapi_request: Request, request_obj: OpenAIRequest, 
         origins = ()
         if 200 <= status < 300 and not payload.get("error") and proof is not None and proof.matches_json(resp):
             origins = proof.take()
+        retry_after = response_retry_after(resp) if 400 <= status <= 599 else None
+        # Only the decoded receipt is needed during potentially off-loop sizing.
+        del body, resp
         await buf.finish("done" if 200 <= status < 300 else "error", payload=payload, status_code=status,
-                         retry_after=response_retry_after(resp) if 400 <= status <= 599 else None,
-                         chat_origins=origins)
+                         retry_after=retry_after, chat_origins=origins)
         print(f"📦 [响应缓冲] {stream_id}（{id_src}）：非流式完整回复已落缓冲（HTTP {buf.status_code}）。")
 
     async def _pump_json():

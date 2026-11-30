@@ -836,7 +836,7 @@ Cookie 原生入口会先检查并转换提交的函数声明，再处理 `toolC
 
 | 情况 | 行为 |
 |---|---|
-| 自定义函数声明 | 原生下发；流式与非流式响应都返回 OpenAI `tool_calls` |
+| 自定义函数声明 | 原生下发；模型实际调用函数时，流式和非流式 OpenAI 回复都可返回 `tool_calls` |
 | `-search` 模型 + 默认/`auto` 工具选择 | 优先内建搜索，跳过客户端附带的可选自定义函数（如 `get_time_info`）；有相应自定义函数可用时，显式 `required` / 点名函数仍优先下发自定义函数 |
 | 原生搜索工具类型 `web_search` / `web_search_preview` / `google_search` | 两个通道的 OpenAI 入口均识别并映射为无配置的 Google 内建搜索；不支持的域名限制、用户位置和搜索上下文等选项返回 400，不会降级为不受限搜索。Chat 请求内有实际配置的顶层 `web_search_options` 也返回 400；本项目的空对象或 null 保留旧行为，不负责开启搜索。纯搜索请求不附加函数专用配置 |
 | 显式声明内建搜索与自定义函数 | batchGraphql 不允许二者混用：普通模型的混合 AUTO/required 请求优先自定义函数并忽略搜索；显式选择未声明为自定义函数的搜索别名时，仅发送 `googleSearch` |
@@ -852,7 +852,11 @@ Claude 自定义工具仅支持直接调用：仅允许默认调用方式或 `al
 
 工具历史按消息顺序关联结果；客户端跨轮复用 ID 不会改写先前的调用名。`extra_content.google.part_order` 中重复、布尔和越界索引会被忽略，避免同一调用被重复回放。Claude `tool_result.is_error: true` 会保留为 Gemini 的工具错误响应，供模型判断失败并选择下一步。
 
-工具调用遇到输出截断或内容过滤时，仍返回 `length` / `content_filter`（Claude 对应 `max_tokens` / `refusal`）；只有正常完成才以 `tool_calls` / `tool_use` 交给客户端执行，避免将不完整调用误报为已就绪。
+输出截断或内容过滤时，Chat 仍可能返回 `tool_calls` 字段，Claude 仍可能返回 `tool_use` 块。
+请完整、无错误地收完回复，确认所选候选（Claude 为当前消息）中同一调用的 ID、已声明的函数名和匹配的参数都齐全，
+且结尾明确为 `finish_reason: "tool_calls"`（Claude 为 `stop_reason: "tool_use"`），再执行。
+SSE 还须收到 `[DONE]`（Claude 为 `message_stop`），但结束标记本身不表示工具就绪。
+遇到 `length` / `content_filter`（Claude 为 `max_tokens` / `refusal`）、报错或提前断流，或者虽强制选择工具但没有完整调用，都不要执行。
 
 ---
 
