@@ -443,6 +443,7 @@ class ResumableBuffer:
         self.last_disconnected_at = None
         self.last_disconnect_grace_seconds = None
         self._retired_by = None  # "grace" is stale; a "deadline" result is replayable
+        self._shutdown_settled = False  # Only a winning shutdown failure, not ordinary removal
         self._response_cleanup = None
         self._source_terminal = None
         self.owner_trace = current_trace.get()
@@ -583,12 +584,15 @@ class ResumableBuffer:
         return frame_with_id(self.next_seq, frame, self.id if self.id.startswith("rid-") else None)
 
     async def fail(self, message: str, code: int = 503, error_type: str = "upstream_error",
-                   *, within_deadline: bool = False) -> bool:
+                   *, within_deadline: bool = False, by_shutdown: bool = False) -> bool:
         """Settle once, optionally rejecting an upstream error arriving after the budget."""
         async with self._cond:
             if within_deadline:
                 self._check_write_deadline_locked()
-            return self._fail_locked(message, code, error_type)
+            settled = self._fail_locked(message, code, error_type)
+            if settled and by_shutdown:
+                self._shutdown_settled = True
+            return settled
 
     async def fail_native_setup(self, payload: dict, retry_after: Optional[str], *, upstream: bool = True) -> None:
         """Publish one bounded HTTP failure to both not-yet-started and live SSE readers."""
@@ -1111,7 +1115,7 @@ class ResumableStore:
                 return False
             return await self._discard_locked(stream_id, reason)
 
-    async def _discard_locked(self, stream_id: str, reason: str) -> bool:
+    async def _discard_locked(self, stream_id: str, reason: str, *, by_shutdown: bool = False) -> bool:
         """移除缓冲时一并停止后台请求、唤醒仍在等结果的读者。"""
         task = self._pumps.pop(stream_id, None)
         if task and task is not asyncio.current_task() and not task.done() and not task.cancelling():
@@ -1124,7 +1128,7 @@ class ResumableStore:
             if self._requests.get(buf.request_key) == stream_id:
                 self._requests.pop(buf.request_key, None)
             if not buf.done:
-                await buf.fail(reason, error_type="buffer_evicted")
+                await buf.fail(reason, error_type="buffer_evicted", by_shutdown=by_shutdown)
             # 预算回收放到 fail 之后、按**最终**字节数结算（2026-11 C-6）：
             # 旧序「先按旧字节数回收 → 置 _account_bytes=None → 再 fail」会让
             # fail 追加的终态帧完全绕过全局记账，每次淘汰预算永久少计一个
@@ -1170,7 +1174,7 @@ class ResumableStore:
         tasks = list(self._all_pumps)
         async with self._lock:
             for sid in list(self._buffers):
-                await self._discard_locked(sid, "服务正在关闭。")
+                await self._discard_locked(sid, "服务正在关闭。", by_shutdown=True)
         self.cancel_all_pumps()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)

@@ -116,6 +116,7 @@ from upstreams.native_passthrough import (  # noqa: F401
     _passthrough_request_impl,
     _relay_stream,
     _resumable_native,
+    _sdk_native_data_only_view,
 )
 from upstreams.native_passthrough import _UPSTREAM_TIMEOUT  # noqa: F401
 
@@ -181,11 +182,12 @@ def _direct_sender(request: Request, response):
 
 
 def _python_sdk_error_first(request: Request) -> bool:
-    # The pinned google-genai sends this token in both headers. Only the
-    # presentation of synthetic slow-setup diagnostics is negotiated here.
+    # Keep the legacy bare label rule. Only the known pinned usage labels use
+    # the stricter reader matcher for slow-setup diagnostic presentation.
     label = sdk_label()
-    return any(label in request.headers.get(name, "").split()
-               for name in ("x-goog-api-client", "user-agent"))
+    return (any(label in request.headers.get(name, "").split()
+                for name in ("x-goog-api-client", "user-agent"))
+            or _sdk_native_data_only_view(request, usage_labels_only=True))
 
 
 async def _run_express_sse(request: Request, action: str, operation: Callable) -> Response:

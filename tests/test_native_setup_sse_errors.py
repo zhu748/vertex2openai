@@ -1,15 +1,19 @@
 """Native Express setup diagnostics after commitment, through offline ASGI/SDK."""
 import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
 from fastapi.responses import Response
-from google.genai import errors
+from google import genai
+from google.genai import errors, types
 
+from express_fingerprint import sdk_label
 from replay_event import ReplayEvent
 import resumable
-from test_native_sdk_sse_keepalive import GatedBody, NativeSDKHarness, PADDING, PATH, PROMPT
+from routes import gemini_native
+from test_native_sdk_sse_keepalive import GatedBody, MODEL, NativeSDKHarness, PADDING, PATH, PROMPT
 from upstreams import native_passthrough
 
 
@@ -75,6 +79,95 @@ class NativeSetupSSEErrors(NativeSDKHarness):
                     self.assertLess(wire.index(b"data: "), wire.index(RETRY))
                 else:
                     self.assertLess(wire.index(RETRY), wire.index(b"data: "))
+
+    async def test_stock_chat_and_afc_labels_receive_native_setup_error_in_both_paths(self):
+        self.settings.update(first_reply_timeout_seconds=2, request_timeout_seconds=4)
+        for enterprise in (False, True):
+            for kind in ("chat", "afc", "afc+chat"):
+                for late in (False, True):
+                    with self.subTest(enterprise=enterprise, kind=kind, late=late):
+                        await self.check_stock_label_error(enterprise, kind, late)
+
+    async def check_stock_label_error(self, enterprise, kind, late):
+        document = {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "Output format is unavailable."}}
+        data = json.dumps(document).encode()
+        release = asyncio.Event()
+        if not late:
+            release.set()
+        calls_to_tool, closes, seen, sent, starts = [], [], [], [], []
+
+        class Body(GatedBody):
+            async def aclose(self):
+                closes.append(True)
+
+        def local_count() -> int:
+            """Return an ordinary offline reading."""
+            calls_to_tool.append(True)
+            return 3
+
+        def observe(scope):
+            headers = dict(scope["headers"])
+            seen.append(tuple(headers[name].split()[0].decode() for name in (b"user-agent", b"x-goog-api-client")))
+
+        def started(message):
+            starts.append(message)
+            release.set()  # In the slow case the real HTTP result arrives after commitment.
+
+        sdk = genai.Client(api_key="test-key", enterprise=enterprise, http_options=types.HttpOptions(
+            base_url="http://local", api_version="v1" if enterprise else "v1beta", headers={"X-Resumable": "false"},
+            retry_options=types.HttpRetryOptions(attempts=1),
+            async_client_args={"transport": self.transport(sent.append, observe, on_start=started)},
+        ))
+        config = (types.GenerateContentConfig(tools=[local_count]) if kind.startswith("afc") else
+                  types.GenerateContentConfig(automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)))
+        model = "models/" + MODEL if enterprise else MODEL
+        try:
+            async with self.provider(lambda *_: httpx.Response(
+                    400, headers={"Content-Type": "application/json", "Retry-After": "2"},
+                    stream=Body(release, data))) as requests, asyncio.timeout(5):
+                with self.assertRaises(errors.ClientError) as caught:
+                    prompt = "Summarize today's weather report."
+                    if kind.endswith("chat"):
+                        chat = sdk.aio.chats.create(model=model, config=config)
+                        source = await chat.send_message_stream(prompt)
+                    else:
+                        source = await sdk.aio.models.generate_content_stream(model=model, contents=prompt, config=config)
+                    async for _ in source:
+                        self.fail("A real error must not emit a candidate")
+                self.assertEqual((caught.exception.code, caught.exception.details), (400, document))
+                label = f"{sdk_label()}+{kind}"
+                self.assertEqual((seen, len(requests), len(closes), calls_to_tool), ([(label, label)], 1, 1, []))
+                (start,) = starts
+                self.assertEqual((start["status"], dict(start["headers"]).get(b"retry-after")),
+                                 (200, None) if late else (400, b"2"))
+                if late:
+                    self.assertEqual(sent[0], PADDING)
+                    wire = b"".join(sent)
+                    self.assertEqual(json.loads(ReplayEvent(wire.decode()).data()), document)
+                    self.assertLess(wire.index(b"data: "), wire.index(RETRY))
+                else:
+                    self.assertEqual(b"".join(sent), data)
+        finally:
+            release.set()
+            await sdk.aio.aclose()
+            sdk.close()
+
+    def test_decorated_label_does_not_expand_the_legacy_bare_version_rule(self):
+        def matches(headers):
+            return gemini_native._python_sdk_error_first(SimpleNamespace(headers=httpx.Headers(headers)))
+
+        # Simulate a future installed server package without changing the
+        # pinned reader format or the old bare matcher that follows the server.
+        legacy = "google-genai-sdk/2.99.7"
+        pinned = "google-genai-sdk/2.31.0"
+        runtime = "gl-python/3.12.14"
+        with patch.object(gemini_native, "sdk_label", return_value=legacy):
+            self.assertTrue(matches({"user-agent": legacy}))
+            self.assertFalse(matches({"user-agent": f"{pinned} {runtime}"}))
+            self.assertFalse(matches({"user-agent": f"{legacy}+chat {runtime}"}))
+            self.assertFalse(matches({"user-agent": f"{pinned}+afc+chat+other {runtime}"}))
+            self.assertFalse(matches({"user-agent": f"{pinned}+afc+chat", "x-goog-api-client": runtime}))
+            self.assertTrue(matches({"x-goog-api-client": f"{pinned}+afc+chat {runtime}"}))
 
     async def test_late_sdk_uses_http_code_and_receives_error_first_even_with_outer_metadata(self):
         for document in ({"error": {k: v for k, v in ERROR.items() if k != "code"}},

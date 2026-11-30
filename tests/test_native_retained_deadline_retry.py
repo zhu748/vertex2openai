@@ -236,6 +236,96 @@ class NativeRetainedDeadlineRetryTests(NativeSDKHarness):
                     await asyncio.gather(*tasks, return_exceptions=True)
                     await store.aclose()
 
+    async def test_shutdown_settles_native_setup_without_another_physical_send(self):
+        self.settings.update(request_timeout_seconds=4, resumable_disconnect_grace_seconds=10)
+        for spec in ("2.3", "2.4"):
+            for source in ("proxy", "usage"):
+                for delivery in ("fast", "slow", "dropped"):
+                    with self.subTest(spec=spec, source=source, delivery=delivery):
+                        await self.check_shutdown_overlap(spec, source=source, delivery=delivery)
+
+    async def check_shutdown_overlap(self, spec, *, source, delivery):
+        peer = self.retained_peer(spec)
+        store = ResumableStore()
+        opened = asyncio.Event()
+        losing = PhysicalBody((USAGE_ONLY if source == "usage" else UNAVAILABLE,), gated=True)
+        winning = PhysicalBody(GOOD)
+        baseline = generation_limiter.active
+        producer = trace = closing = None
+
+        async def sent(message):
+            if message["type"] == "http.response.start":
+                opened.set()
+
+        def provider(_request, attempt):
+            nonlocal producer, trace
+            if attempt == 1:
+                producer, trace = asyncio.current_task(), current_trace.get()
+                if source == "usage":
+                    return httpx.Response(200, headers=mime(False), stream=losing)
+                return httpx.Response(503, headers={"content-type": "application/json"}, stream=losing)
+            self.assertTrue(losing.closed.is_set())
+            return httpx.Response(200, headers=mime(False), stream=winning)
+
+        with (patch.object(native_passthrough, "resumable_store", store),
+              patch.object(native_passthrough, "SETUP_FAST_WINDOW_SECONDS", 2 if delivery == "fast" else 0)):
+            async with self.provider(provider, retries=(1, 0, 0)) as calls:
+                sender = asyncio.create_task(peer.run(sent))
+                try:
+                    await observed(losing.closing)
+                    (buf,) = store._buffers.values()
+                    async with asyncio.timeout(2):
+                        while not producer.cancelling():
+                            await asyncio.sleep(.001)
+                    if delivery != "fast":
+                        await observed(opened)
+                    if delivery == "dropped":
+                        await peer.drop()
+                        await observed(bound(peer).event)
+                        await asyncio.wait_for(asyncio.shield(sender), 2)
+                    self.assertFalse(buf.done)
+                    closing = asyncio.create_task(store.aclose())
+                    await buf.wait_for(0, 2)
+                    self.assertEqual((buf.status_code, buf.next_seq, buf._retired_by), (503, 1, None))
+                    self.assertIsNone(await store.get_exact(buf.id))
+                    self.assertLess(time.monotonic(), buf.deadline_monotonic)
+                    self.assertTrue(buf._shutdown_settled)
+                    if delivery == "slow":
+                        await asyncio.wait_for(asyncio.shield(sender), 2)
+                    elif delivery == "fast":
+                        self.assertFalse(opened.is_set())
+                    self.assertEqual((len(calls), producer.cancelling(), losing.close_count, generation_limiter.active),
+                                     (1, 1, 1, baseline + 1))
+                    self.assertFalse(closing.done() or losing.closed.is_set())
+                    losing.release.set()
+                    await asyncio.wait_for(asyncio.gather(sender, closing), 2)
+                    (physical,) = calls
+                    self.assertEqual(physical.content, RAW)
+                    self.assertEqual((losing.close_count, winning.close_count, generation_limiter.active), (1, 0, baseline))
+                    self.assertTrue(losing.closed.is_set())
+                    info = trace.snapshot(detail=True)
+                    self.assertEqual((info["attempts"], info["retries"], info["outcome"], info["error_code"]),
+                                     (1, 0, "error", 503))
+                    self.assertFalse(any(event["kind"] == "retry_wait" for event in info["events"]))
+                    self.assertEqual(peer.receipt, buf.id)
+                    self.assertEqual(peer.messages[0]["status"], 503 if delivery == "fast" else 200)
+                    if delivery == "fast":
+                        self.assertEqual(json.loads(body(peer)), buf.payload)
+                        self.assertTrue(buf.fully_delivered)
+                    else:
+                        events = [json.loads(line[5:]) for line in body(peer).splitlines() if line.startswith(b"data:")]
+                        self.assertEqual(events, [buf.payload] if delivery == "slow" else [])
+                        self.assertEqual(buf.fully_delivered, delivery == "slow")
+                finally:
+                    losing.release.set()
+                    if not sender.done():
+                        sender.cancel()
+                    await asyncio.gather(sender, return_exceptions=True)
+                    if closing is not None:
+                        await asyncio.gather(closing, return_exceptions=True)
+                    else:
+                        await store.aclose()
+
     async def test_genuine_pin_advisory_is_not_a_retry_or_local_timeout(self):
         self.settings["express_location"] = REGION
         for spec in ("2.3", "2.4"):

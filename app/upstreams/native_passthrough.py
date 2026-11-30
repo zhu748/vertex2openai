@@ -75,9 +75,11 @@ _PROMPT_BLOCK_REASONS = frozenset(reason.value for reason in BlockedReason
 _UPSTREAM_TIMEOUT = httpx.Timeout(connect=30.0, read=600.0, write=60.0, pool=10.0)
 # Only the audited Python SDK version and its emitted chat/AFC usage labels.
 # This selects a reader format, not an identity or a server SDK version.
-_DATA_ONLY_PYTHON_SDK_LABELS = frozenset(
-    f"google-genai-sdk/2.31.0{suffix}" for suffix in ("", "+chat", "+afc", "+afc+chat")
+_PINNED_PYTHON_SDK_LABEL = "google-genai-sdk/2.31.0"
+_DATA_ONLY_PYTHON_SDK_USAGE_LABELS = frozenset(
+    f"{_PINNED_PYTHON_SDK_LABEL}{suffix}" for suffix in ("+chat", "+afc", "+afc+chat")
 )
+_DATA_ONLY_PYTHON_SDK_LABELS = _DATA_ONLY_PYTHON_SDK_USAGE_LABELS | {_PINNED_PYTHON_SDK_LABEL}
 _PYTHON_RUNTIME_LABEL = re.compile(r"gl-python/[0-9]+\.[0-9]+\.[0-9]+(?:(?:a|b|rc)[0-9]+)?\+?")
 
 
@@ -244,6 +246,10 @@ async def _run_admitted_native_attempt(
 _RetainedSetupOwner = tuple[float, ReferenceType[ResumableBuffer]]
 
 
+class _NativeSetupAbandoned(Exception):
+    """The creating buffer was settled by shutdown while setup still owned I/O."""
+
+
 def _retained_setup_checkpoint(owner: _RetainedSetupOwner | None, *, key_attempts: int = 0) -> None:
     if owner is None:
         return
@@ -253,6 +259,8 @@ def _retained_setup_checkpoint(owner: _RetainedSetupOwner | None, *, key_attempt
     # readers. Only its own 410 terminal abandons the still-running setup.
     if buffer is not None and buffer._retired_by == "grace" and buffer.status_code == 410:
         raise asyncio.CancelledError()
+    if buffer is not None and buffer._shutdown_settled:
+        raise _NativeSetupAbandoned()
     if time.monotonic() >= deadline:
         # A nested first-reply timer can consume its own cancellation after
         # the retained deadline has published while physical close was pending.
@@ -997,12 +1005,12 @@ def native_replay_fingerprint(model: str, action: str, query: str, payload: byte
         ensure_ascii=False, separators=(",", ":"))
 
 
-def _sdk_native_data_only_view(request: Request) -> bool:
+def _sdk_native_data_only_view(request: Request, *, usage_labels_only: bool = False) -> bool:
+    accepted = _DATA_ONLY_PYTHON_SDK_USAGE_LABELS if usage_labels_only else _DATA_ONLY_PYTHON_SDK_LABELS
     headers = getattr(request, "headers", {})
     for name in ("x-goog-api-client", "user-agent"):
         labels = headers.get(name, "").split()
-        if (not _DATA_ONLY_PYTHON_SDK_LABELS.isdisjoint(labels)
-                and any(_PYTHON_RUNTIME_LABEL.fullmatch(label) for label in labels)):
+        if not accepted.isdisjoint(labels) and any(_PYTHON_RUNTIME_LABEL.fullmatch(label) for label in labels):
             return True
     return False
 
@@ -1087,6 +1095,8 @@ async def _resumable_native(request: Request, api_key: str, model: str, action: 
                 task = hold_ingress(asyncio.create_task(within_request_deadline(buf, lambda: pump(response))))
                 resumable_store.register_pump(buf.id, task, buffer=buf, close=lambda: close_response(response))
                 return response
+            except _NativeSetupAbandoned:
+                return _native_error(buf.status_code, buf.error or "响应缓冲已释放。")
             except GenerationCapacityError as exc:
                 # This buffer already has readers, but no provider was contacted.
                 # Keep the local HTTP receipt and the original single native event.
