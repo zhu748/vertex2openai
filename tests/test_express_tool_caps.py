@@ -17,6 +17,7 @@ from upstreams import express_pipeline, express_sdk
 
 TEXT = "Checking the city list."
 PREFIX = {"text": TEXT, "thoughtSignature": "AQI="}
+PREFILL = "Starting the city report."
 PENDING = {"text": "Another paragraph not yet delivered.", "thoughtSignature": "BQY="}
 TOOL = {"name": "lookup_city", "description": "Look up a city.", "parameters": {
     "type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"],
@@ -199,36 +200,90 @@ class ExpressToolCapRoutes(NativeSDKHarness):
                         self.assertEqual(google["part_order"], [{"type": "ordinary", "index": 0}])
 
     async def test_clean_stop_and_no_call_cap_keep_their_normal_terminal(self):
+        self.settings["prefill_mode"] = "smart"
         for api in ("chat", "claude"):
-            for finish, extra in (("STOP", [result(OPEN), result(FRAGMENT), result(CLOSE)]), ("MAX_TOKENS", [])):
-                with self.subTest(api=api, finish=finish):
-                    _, trace, text, finals, errors, usages, calls, tokens = await self.request_case(
-                        api, [result(PREFIX), *extra], finish)
-                    index = int(finish == "STOP")
-                    expected = ("length", "tool_calls")[index] if api == "chat" else ("max_tokens", "tool_use")[index]
-                    self.assertEqual((text, finals, errors, usages, calls, tokens),
-                                     (TEXT, [expected], [], [18], ["city-1"] if index else [], [call(5, 18)]))
-                    self.assertEqual(trace["outcome"], "succeeded")
+            for prefill in (None, PREFILL):
+                for finish, extra in (("STOP", [result(OPEN), result(FRAGMENT), result(CLOSE)]), ("MAX_TOKENS", [])):
+                    with self.subTest(api=api, prefill=prefill, finish=finish):
+                        reply, trace, text, finals, errors, usages, calls, tokens = await self.request_case(
+                            api, [result(PREFIX), *extra], finish, prefill=prefill)
+                        index = int(finish == "STOP")
+                        expected = ("length", "tool_calls")[index] if api == "chat" else ("max_tokens", "tool_use")[index]
+                        self.assertEqual((text, finals, errors, usages, calls, tokens),
+                                         ((prefill or "") + TEXT, [expected], [], [18],
+                                          ["city-1"] if index else [], [call(5, 18)]))
+                        self.assertEqual(trace["outcome"], "succeeded")
+                        if prefill and index and api == "chat":
+                            tool_call, = [tool for event in events(reply) for choice in event.get("choices", ())
+                                          for tool in choice["delta"].get("tool_calls", ())]
+                            self.assertEqual(tool_call["function"]["name"], TOOL["name"])
+                            self.assertEqual(json.loads(tool_call["function"]["arguments"]), {"query": "Paris"})
+                            self.assertEqual(tool_call["extra_content"]["google"]["thought_signature"],
+                                             OPEN["thoughtSignature"])
 
     async def test_thought_only_blank_text_and_a_prior_tool_do_not_opt_in(self):
+        self.settings["prefill_mode"] = "smart"
         for api in ("chat", "claude"):
-            for prefix, visible in (([result({"text": "Reasoning", "thought": True}, {"text": "  "})], False),
-                                    ([result(PREFIX), result(EARLIER)], True)):
-                with self.subTest(api=api, visible=visible):
+            for prefix, visible, prefill in (
+                ([result({"text": "Reasoning", "thought": True}, {"text": "  "})], False, None),
+                ([result(PREFIX), result(EARLIER)], True, None),
+                ([result(EARLIER), result(PREFIX)], True, PREFILL),
+            ):
+                with self.subTest(api=api, visible=visible, prefill=prefill):
                     records = [*prefix, result(OPEN), result(FRAGMENT)]
                     reply, trace, _, finals, errors, usages, calls, tokens = await self.request_case(
-                        api, records, "MAX_TOKENS", visible_prefix=visible)
+                        api, records, "MAX_TOKENS", visible_prefix=visible, prefill=prefill)
                     self.assertEqual((trace["outcome"], trace["error_code"]), ("error", 502))
                     self.assertEqual((finals, len(errors), usages, tokens), ([], 1, [], []))
                     self.assertEqual(calls, ["city-earlier"] if visible and api == "chat" else [])
                     self.assertNotIn("city-1", reply.text)
                     self.assertNotIn("AwQ=", reply.text)
 
-    async def test_echoed_prefill_is_not_a_yielded_model_text_witness(self):
-        reply, trace, text, finals, errors, usages, calls, tokens = await self.request_case(
-            "chat", [result(PREFIX), result(OPEN), result(FRAGMENT)], "MAX_TOKENS",
-            visible_prefix=False, prefill=TEXT)
-        self.assertEqual(text, TEXT)
-        self.assertEqual((trace["outcome"], trace["error_code"]), ("error", 502))
-        self.assertEqual((finals, len(errors), usages, calls, tokens), ([], 1, [], [], []))
-        self.assertNotIn("city-1", reply.text)
+    async def test_first_exact_model_text_is_a_prefill_cap_witness(self):
+        self.settings["prefill_mode"] = "smart"
+        for api in ("chat", "claude"):
+            for finish in ("MAX_TOKENS", "CONTINUATION"):
+                with self.subTest(api=api, finish=finish):
+                    reply, trace, text, finals, errors, usages, calls, tokens = await self.request_case(
+                        api, [result(PREFIX), result(OPEN), result(FRAGMENT), result(PENDING)], finish, prefill=PREFILL)
+                    expected = "length" if api == "chat" else "max_tokens"
+                    self.assertEqual((text, finals, errors, usages, calls, tokens),
+                                     (PREFILL + TEXT, [expected], [], [18], [], [call(5, 18)]))
+                    self.assertEqual(trace["outcome"], "succeeded")
+                    for value in (PENDING["text"], PENDING["thoughtSignature"], "city-1", OPEN["thoughtSignature"]):
+                        self.assertNotIn(value, reply.text)
+                    if api == "chat":
+                        cap, = [choice for event in events(reply) for choice in event.get("choices", ())
+                                if choice["finish_reason"]]
+                        google = cap["delta"]["extra_content"]["google"]
+                        self.assertEqual(google["ordinary_parts"], [
+                            {"kind": "text", "text": TEXT, "thought_signature": PREFIX["thoughtSignature"]},
+                        ])
+                        self.assertEqual(google["part_order"], [{"type": "ordinary", "index": 0}])
+                    else:
+                        self.assertNotIn(PREFIX["thoughtSignature"], reply.text)
+
+    async def test_echoed_multipart_and_buffered_prefill_text_stay_strict(self):
+        self.settings["prefill_mode"] = "smart"
+        first, rest = PREFILL[:8], PREFILL[8:]
+        diverged = " a different section. " + TEXT
+        cases = (
+            ("exact echo", [result({**PREFIX, "text": PREFILL})], False, PREFILL),
+            ("trimmed first", [result({**PREFIX, "text": PREFILL + TEXT})], True, PREFILL + TEXT),
+            ("split echo first", [result({"text": first}), result({"text": rest}), result(PREFIX)],
+             True, PREFILL + TEXT),
+            ("multiple Parts", [result({"text": TEXT[:8]}, {**PREFIX, "text": TEXT[8:]})], True, PREFILL + TEXT),
+            ("buffered first", [result({"text": first}), result({**PREFIX, "text": diverged})],
+             True, PREFILL + first + diverged),
+        )
+        for api in ("chat", "claude"):
+            for case, genuine, visible, expected in cases:
+                with self.subTest(api=api, case=case):
+                    reply, trace, text, finals, errors, usages, calls, tokens = await self.request_case(
+                        api, [*genuine, result(OPEN), result(FRAGMENT)], "MAX_TOKENS",
+                        visible_prefix=visible, prefill=PREFILL)
+                    self.assertEqual(text, expected)
+                    self.assertEqual((trace["outcome"], trace["error_code"]), ("error", 502))
+                    self.assertEqual((finals, len(errors), usages, calls, tokens), ([], 1, [], [], []))
+                    self.assertNotIn("city-1", reply.text)
+                    self.assertNotIn(OPEN["thoughtSignature"], reply.text)

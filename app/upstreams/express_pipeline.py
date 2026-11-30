@@ -163,13 +163,21 @@ def _record_usage(resp: Any) -> dict:
     return usage
 
 
-def _resolve_retry_target(current_client: Any, current_model: str, current_fallback: Optional[str], target: Any):
+def _resolve_retry_target(
+    current_client: Any, current_model: str, current_fallback: Optional[str], target: Any, *,
+    preserve_wrapper_fallback: bool = True,
+):
     client, model, fallback = target
-    # 池化 SDK 客户端对应一把 Key；单 Key 重试保留本轮已采用的裸模型兜底，
-    # 避免每次 429 都先重打已知无效的 projects/locations 路径。
-    if client is current_client and current_model == current_fallback == fallback:
+    # Legacy callers lack a route identity. Managed retries use the exact pin
+    # memo instead, since the same facade can select a new legacy project.
+    if preserve_wrapper_fallback and client is current_client and current_model == current_fallback == fallback:
         model = current_model
     return client, model, fallback
+
+
+def _failed_pin_key(model: str, pin_route_identity: Optional[Callable[[], object]]) -> str | tuple[object, str]:
+    # Compatibility callers without a route identity keep their old path-only behavior.
+    return model if pin_route_identity is None else (pin_route_identity(), model)
 
 
 def _call_retry_factory(factory: Callable, error: Optional[Exception]):
@@ -231,6 +239,7 @@ async def _fake_stream_retry_target(
     model: str,
     fallback_model: Optional[str],
     failed_pin_paths: set,
+    pin_route_identity: Optional[Callable[[], object]] = None,
 ) -> tuple:
     """假流式重试的目标重选与失败路径记忆（拆分自 gemini_fake_stream_generator）。
 
@@ -244,12 +253,12 @@ async def _fake_stream_retry_target(
     if target is None:
         raise last_error or RuntimeError("没有可用的 Express API Key。")
     client, model, fallback_model = _resolve_retry_target(
-        client, model, fallback_model, target
+        client, model, fallback_model, target, preserve_wrapper_fallback=pin_route_identity is None,
     )
     if (
         fallback_model
-        and model in failed_pin_paths
         and model != fallback_model
+        and _failed_pin_key(model, pin_route_identity) in failed_pin_paths
     ):
         model = fallback_model
     return client, model, fallback_model
@@ -391,15 +400,15 @@ async def gemini_fake_stream_generator(
     text_transport: Optional[TextTransport] = None,
     credential_describer: Optional[Callable[[], str]] = None,
     signature_replay: Optional[SDKSignatureReplay] = None,
+    *,
+    pin_route_identity: Optional[Callable[[], object]] = None,
 ) -> AsyncIterator[str]:
     print(
         f"🌊 [假流式] 已开始调用 Gemini 模型 {model_for_api_call}，客户端请求模型名为 {request_obj.model}。"
     )
     fake_stream_started = time.monotonic()
     warned_credentials: set = set()
-    # REQ-P1-1：本轮已确认失败的 location 钉定路径集合（含 Project ID，
-    # 天然按键区分）。换 Key 重试会把 model_for_api_call 重新置回钉定路径，
-    # 不记忆的话同一逻辑请求的配额烧毁最坏放大 3 倍。
+    # Remember only pins rejected for this selected route within this request.
     failed_pin_paths: set = set()
 
     # P1-6：不再使用 tenacity 的硬编码 20 次，改为与真流式/非流式一致的手写退避，
@@ -439,6 +448,7 @@ async def gemini_fake_stream_generator(
                             model_for_api_call,
                             fallback_model,
                             failed_pin_paths,
+                            pin_route_identity,
                         )
                     )
                 stats.add_retry()
@@ -488,7 +498,7 @@ async def gemini_fake_stream_generator(
                 ):
                     # REQ-P1-1：记录失败路径，重选到同一把 Key 时上方
                     # retry_pending 分支会直接改用裸模型名，避免重复白烧。
-                    failed_pin_paths.add(model_for_api_call)
+                    failed_pin_paths.add(_failed_pin_key(model_for_api_call, pin_route_identity))
                     model_for_api_call = fallback_model
                     if fallback_client_factory:
                         gemini_client_instance = fallback_client_factory()
@@ -698,6 +708,24 @@ def _remember_yielded_model_text(indices: set[int], choice: dict, candidate: typ
             return
 
 
+_PREFILL_TEXT_PART_FIELDS = frozenset({"text", "thought", "thought_signature"})
+
+
+def _first_prefill_part_text(prefills: ChoicePrefills, candidate: types.Candidate, position: int) -> str | None:
+    """Snapshot one ordinary text Part before prefill sees any text for this choice."""
+    index = candidate.index if candidate.index is not None else position
+    if prefills.received_text(index) or candidate.finish_reason is not None:
+        return None
+    parts = getattr(candidate.content, "parts", None) or ()
+    if len(parts) != 1:
+        return None
+    part = parts[0]
+    if type(part) is not types.Part or not part.model_fields_set <= _PREFILL_TEXT_PART_FIELDS or part.thought is True:
+        return None
+    text = part.text
+    return text if type(text) is str and text and not text.isspace() else None
+
+
 def _arg_stream_rejected(exc: Exception, gen_config_dict: Dict[str, Any]) -> bool:
     """上游拒绝预览版参数流字段（旧端点）：仅此场景允许降级重试一次。
 
@@ -776,12 +804,9 @@ class SDKGeneration:
     text_transport: Optional[TextTransport]
     credential_describer: Optional[Callable[[], str]]
     signature_replay: Optional[SDKSignatureReplay] = None
+    pin_route_identity: Optional[Callable[[], object]] = None
     warned_credentials: set = field(default_factory=set)
-    # REQ-P1-1（2026-11 审查）：本轮已确认失败的 location 钉定路径集合。
-    # 换 Key 重试会把 model_to_call 重新置回该 Key 的钉定路径，若不记忆，
-    # 同一逻辑请求最坏可打 (retry_max+1)×N 次上游、配额烧毁最多放大 3 倍。
-    # 用路径字符串而非客户端实例做身份：FailoverSDKClient 包装每次换 Key
-    # 都新建，id() 不稳定；而钉定路径含 Project ID，天然按键区分。
+    # Different keys may share a project; each key can also have a new SDK facade.
     failed_pin_paths: set = field(default_factory=set)
     response_id_for_stream: str = ""
     stream_created: int = field(init=False)
@@ -825,6 +850,7 @@ class SDKGeneration:
                 text_transport=self.text_transport,
                 credential_describer=self.credential_describer,
                 signature_replay=self.signature_replay,
+                pin_route_identity=self.pin_route_identity,
             )
         else:
             # Ask for real generation progress even when a preset puts the
@@ -866,7 +892,8 @@ class SDKGeneration:
             return False
         self.current_client, self.model_to_call, self.fallback_model = (
             _resolve_retry_target(
-                self.current_client, self.model_to_call, self.fallback_model, target
+                self.current_client, self.model_to_call, self.fallback_model, target,
+                preserve_wrapper_fallback=self.pin_route_identity is None,
             )
         )
         # REQ-P1-1：这把 Key 的钉定路径本轮已确认失败（404 模型不在该区域 /
@@ -874,8 +901,8 @@ class SDKGeneration:
         # projects/locations 路径白烧一次上游调用。
         if (
             self.fallback_model
-            and self.model_to_call in self.failed_pin_paths
             and self.model_to_call != self.fallback_model
+            and _failed_pin_key(self.model_to_call, self.pin_route_identity) in self.failed_pin_paths
         ):
             self.model_to_call = self.fallback_model
         return True
@@ -986,7 +1013,7 @@ class SDKGeneration:
                     and not has_yielded
                     and _can_immediately_unpin(e_stream_call)
                 ):
-                    self.failed_pin_paths.add(self.model_to_call)
+                    self.failed_pin_paths.add(_failed_pin_key(self.model_to_call, self.pin_route_identity))
                     self.model_to_call, self.current_client = _pin_failure_fallback(
                         self.fallback_model, e_stream_call, self.fallback_client
                     )
@@ -1124,6 +1151,9 @@ class SDKGeneration:
                 getattr(chunk_item_call, "candidates", None) or []
             )
             for ci in range(num_candidates):
+                candidate = chunk_item_call.candidates[ci]
+                prefill_part_text = (_first_prefill_part_text(prefills, candidate, ci)
+                                     if tool_assembler and prefills is not None else None)
                 payload = self._prepare_candidate_payload(
                     chunk_item_call, ci,
                     tool_indexer=tool_indexer, prefills=prefills,
@@ -1187,10 +1217,13 @@ class SDKGeneration:
                 # encode 瞬间三份全量拷贝，512MB 容器叠加即 OOMKill。
                 for _sub in iter_giant_chunk_payload(payload):
                     yield f"data: {json.dumps(_sub, ensure_ascii=False)}\n\n"
-                if tool_assembler and prefills is None:
-                    # Ignore synthetic/prefill and media presentations: the
-                    # witness is a real text Part in a previously yielded delta.
-                    _remember_yielded_model_text(model_text_choices, choice, chunk_item_call.candidates[ci])
+                if tool_assembler:
+                    if prefills is None:
+                        _remember_yielded_model_text(model_text_choices, choice, candidate)
+                    elif prefill_part_text is not None and delta.get("content") == prefill_part_text:
+                        # Never count the injected prefix, a trim, or a later
+                        # flush of text buffered by a pre-existing deduper.
+                        model_text_choices.add(choice["index"])
 
         if tool_assembler:
             tool_assembler.validate_end()
@@ -1377,7 +1410,7 @@ class SDKGeneration:
                 ):
                     # REQ-P1-1：记录失败路径；重选到同一把 Key 时
                     # select_retry_target 会直接改用裸模型名，避免重复白烧。
-                    self.failed_pin_paths.add(self.model_to_call)
+                    self.failed_pin_paths.add(_failed_pin_key(self.model_to_call, self.pin_route_identity))
                     self.model_to_call, self.current_client = _pin_failure_fallback(
                         self.fallback_model, e_call, self.fallback_client
                     )
@@ -1535,6 +1568,8 @@ async def execute_gemini_call(
     text_transport: Optional[TextTransport] = None,
     credential_describer: Optional[Callable[[], str]] = None,
     bind_signature_replay: bool = False,
+    *,
+    pin_route_identity: Optional[Callable[[], object]] = None,
 ) -> Response:
     """Prepare the prompt once, then delegate delivery to a request-local context."""
     replay = SDKSignatureReplay() if bind_signature_replay else None
@@ -1570,5 +1605,6 @@ async def execute_gemini_call(
         text_transport=text_transport,
         credential_describer=credential_describer,
         signature_replay=replay,
+        pin_route_identity=pin_route_identity,
     )
     return await generation.response()

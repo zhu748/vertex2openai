@@ -204,6 +204,12 @@ class ExpressSDKUpstream(BaseUpstream):
             )
 
         express_api_key = key_record["key"]
+        # The token outlives a rebuilt SDK facade but never leaves this generation.
+        pin_identities = {express_api_key: object()}
+
+        def pin_route_identity() -> object:
+            return pin_identities[express_api_key]
+
         track_configure(project_id=key_record.get("project_id", ""))
         _inj_settings = app_state.get_effective_settings(base_model_name)
         # 多账号：location 钉定用**这个 Key 自己的**项目，而不是 Cookie 通道的全局项目
@@ -337,6 +343,7 @@ class ExpressSDKUpstream(BaseUpstream):
                 client_to_use = await client_for(record)
             key_record = record
             express_api_key = record["key"]
+            pin_identities.setdefault(express_api_key, object())
             model_path = resolve_express_model_path(
                 base_model_name, _inj_settings, key_project_id=record.get("project_id", "")
             )
@@ -379,6 +386,7 @@ class ExpressSDKUpstream(BaseUpstream):
             text_transport=text_transport,
             credential_describer=_describe_current_credential,
             bind_signature_replay=True,
+            pin_route_identity=pin_route_identity,
         )
 
 

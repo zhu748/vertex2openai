@@ -1,0 +1,271 @@
+"""Mounted Express translations remember only the selected key's rejected pin."""
+
+import asyncio
+import json
+from contextlib import AsyncExitStack, asynccontextmanager
+from functools import partial
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import httpx
+import runtime_state
+from admission import generation_limiter
+from express_key_manager import ExpressKeyManager
+from google import genai
+from http_options import get_http_options
+from main import app
+from request_tracking import request_registry
+from runtime_state import app_state
+from test_native_sdk_sse_keepalive import MODEL, NativeSDKHarness, encoded
+from upstreams import express_pipeline, express_sdk
+
+REGION = "us-central1"
+PROJECT = "city-project"
+A, B = "offline-A", "offline-B"
+TEXT = "The city report is ready."
+SIGNATURE = "AQI="
+USAGE = {"promptTokenCount": 5, "candidatesTokenCount": 18, "totalTokenCount": 23}
+GOOD = {
+    "candidates": [{"index": 0, "finishReason": "STOP", "content": {"role": "model", "parts": [
+        {"text": TEXT, "thoughtSignature": SIGNATURE},
+    ]}}],
+    "usageMetadata": USAGE,
+}
+NOT_FOUND = {"error": {"code": 404, "status": "NOT_FOUND",
+                       "message": "Publisher Model was not found at this regional endpoint."}}
+QUOTA = {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                   "message": "The default route is temporarily busy."}}
+PATHS = {"chat": "/v1/chat/completions", "claude": "/v1/messages", "responses": "/v1/responses"}
+MODES = ("json", "true", "fake")
+
+
+class Owned(httpx.AsyncByteStream):
+    def __init__(self, data):
+        self.data, self.closes = data, 0
+
+    async def __aiter__(self):
+        yield self.data
+
+    async def aclose(self):
+        self.closes += 1
+
+
+def records(*keys):
+    return [{"key": key, "project_id": PROJECT} for key in keys]
+
+
+def frames(reply):
+    return [json.loads(line[6:]) for line in reply.text.splitlines()
+            if line.startswith("data: ") and line != "data: [DONE]"]
+
+
+class TranslatedPinRetryMemoryTests(NativeSDKHarness):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.settings.update(express_location=REGION, first_reply_timeout_seconds=0, roundrobin=True,
+                             retry_max=1, retry_backoff_seconds=0, retry_jitter_seconds=0,
+                             request_diagnostics=True)
+
+    @asynccontextmanager
+    async def local_express(self, selected, respond):
+        clients, owners, calls = {}, [], []
+        baseline = generation_limiter.active
+
+        def provider(key, request):
+            self.assertEqual(generation_limiter.active, baseline + 1)
+            self.assertTrue(all(owner.closes == 1 for owner in owners))
+            pinned = "/projects/" in request.url.path
+            calls.append((key, pinned, request))
+            status, payload, headers = respond(key, pinned, request)
+            is_sse = status == 200 and request.url.path.endswith(":streamGenerateContent")
+            owner = Owned(encoded(payload, studio=False) if is_sse else json.dumps(payload).encode())
+            owners.append(owner)
+            media = "text/event-stream" if is_sse else "application/json"
+            return httpx.Response(status, headers={"content-type": media, **headers}, stream=owner)
+
+        async with AsyncExitStack() as stack:
+            for key in {record["key"] for record in selected}:
+                options = get_http_options(proxy_url="")
+                options.async_client_args = dict(
+                    options.async_client_args, transport=httpx.MockTransport(partial(provider, key)),
+                )
+                sdk = genai.Client(enterprise=True, api_key=key, http_options=options)
+                stack.callback(sdk.close)
+                stack.push_async_callback(sdk.aio.aclose)
+                clients[key] = sdk
+            stack.enter_context(patch.object(app.state, "express_key_manager", ExpressKeyManager()))
+            stack.enter_context(patch.object(app_state, "get_express_keys", side_effect=lambda: list(selected)))
+            stack.enter_context(patch.object(
+                express_sdk, "get_pooled_express_client", side_effect=lambda key, *_: clients[key],
+            ))
+            yield calls
+            self.assertEqual([owner.closes for owner in owners], [1] * len(calls))
+            self.assertEqual(generation_limiter.active, baseline)
+
+    async def generate(self, protocol, mode, *, model=MODEL):
+        self.settings["fake_streaming"] = mode == "fake"
+        body = {"model": model, "stream": mode != "json"}
+        if protocol == "responses":
+            body.update(input="Summarize the city report.", max_output_tokens=24, store=False)
+        else:
+            body["messages"] = [{"role": "user", "content": "Summarize the city report."}]
+            body["max_tokens" if protocol == "claude" else "max_completion_tokens"] = 24
+        async with asyncio.timeout(4):
+            reply = await self.client.post(PATHS[protocol], json=body)
+        return reply, request_registry.get(reply.headers["x-trace-id"]).snapshot()
+
+    def assert_delivery(self, protocol, mode, reply, trace, attempts, retries):
+        self.assertEqual((reply.status_code, trace["outcome"], trace["attempts"], trace["retries"]),
+                         (200, "succeeded", attempts, retries))
+        self.assertEqual(trace["usage"], {"prompt_tokens": 5, "completion_tokens": 18, "total_tokens": 23})
+        if protocol == "responses":
+            response = reply.json() if mode == "json" else frames(reply)[-1]["response"]
+            self.assertEqual((response["status"], response["error"]), ("completed", None))
+            item, = response["output"]
+            self.assertEqual(item["content"][0]["text"], TEXT)
+            self.assertEqual(item["extra_content"]["google"]["thought_signature"], SIGNATURE)
+        elif protocol == "claude":
+            self.assertNotIn(SIGNATURE, reply.text)  # No standard carrier on ordinary Claude text.
+            if mode == "json":
+                self.assertEqual((reply.json()["content"][0]["text"], reply.json()["stop_reason"]),
+                                 (TEXT, "end_turn"))
+            else:
+                events = frames(reply)
+                self.assertEqual(events[-1]["type"], "message_stop")
+                self.assertEqual("".join(event["delta"]["text"] for event in events
+                                         if event["type"] == "content_block_delta"), TEXT)
+        elif mode == "json":
+            choice, = reply.json()["choices"]
+            self.assertEqual((choice["message"]["content"], choice["finish_reason"]), (TEXT, "stop"))
+            self.assertEqual(choice["message"]["extra_content"]["google"]["thought_signature"], SIGNATURE)
+        else:
+            choices = [choice for event in frames(reply) for choice in event.get("choices", [])]
+            self.assertEqual("".join(choice["delta"].get("content") or "" for choice in choices), TEXT)
+            finish, = [choice for choice in choices if choice.get("finish_reason")]
+            self.assertEqual(finish["finish_reason"], "stop")
+            self.assertIn(SIGNATURE, reply.text)
+            self.assertTrue(reply.text.endswith("data: [DONE]\n\n"))
+
+    def assert_requests(self, calls, expected):
+        self.assertEqual([(key, pinned) for key, pinned, _ in calls], expected)
+        self.assertEqual(len({request.content for _, _, request in calls}), 1)
+        self.assertEqual(json.loads(calls[-1][2].content)["generationConfig"]["maxOutputTokens"], 24)
+
+    async def test_rotated_key_gets_its_own_attempt_at_an_identical_pin_in_every_translation(self):
+        def respond(key, pinned, _request):
+            if not pinned:
+                return 429, QUOTA, {}
+            return (404, NOT_FOUND, {}) if key == A else (200, GOOD, {})
+
+        for protocol in PATHS:
+            for mode in (("json", "buffered") if protocol == "responses" else MODES):
+                with self.subTest(protocol=protocol, mode=mode):
+                    async with self.local_express(records(B), respond) as control:
+                        self.assert_delivery(protocol, mode, *await self.generate(protocol, mode), 1, 0)
+                        self.assert_requests(control, [(B, True)])
+                    async with self.local_express(records(A, B), respond) as rotated:
+                        self.assert_delivery(protocol, mode, *await self.generate(protocol, mode), 3, 1)
+                        self.assert_requests(rotated, [(A, True), (A, False), (B, True)])
+                    known_working = control[0][2]
+                    self.assertEqual(rotated[0][2].url.path, known_working.url.path)
+                    self.assertEqual(rotated[-1][2].url.path, known_working.url.path)
+                    self.assertEqual(rotated[-1][2].content, known_working.content)
+
+    async def test_rotation_revisits_only_the_known_keys_bare_target_and_fresh_request_repins(self):
+        self.settings["retry_max"] = 2
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                selected = records(A, B)
+                bare_a = 0
+
+                def respond(key, pinned, _request):
+                    nonlocal bare_a
+                    if key == B:
+                        return 429, QUOTA, {}
+                    if pinned:
+                        return 404, NOT_FOUND, {}
+                    bare_a += 1
+                    return (429, QUOTA, {}) if bare_a == 1 else (200, GOOD, {})
+
+                async with self.local_express(selected, respond) as calls:
+                    self.assert_delivery("chat", mode, *await self.generate("chat", mode), 4, 2)
+                    self.assert_requests(calls, [(A, True), (A, False), (B, True), (A, False)])
+                    selected[:] = records(A)
+                    self.assert_delivery("chat", mode, *await self.generate("chat", mode), 2, 0)
+                    self.assert_requests(calls, [(A, True), (A, False), (B, True), (A, False), (A, True), (A, False)])
+
+    async def test_same_key_can_try_a_newly_selected_project(self):
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                selected = records(A)
+                new_project = "city-new-project"
+
+                def respond(_key, pinned, request, selected=selected, new_project=new_project):
+                    if not pinned:
+                        selected[0] = {"key": A, "project_id": new_project}
+                        return 429, QUOTA, {}
+                    if f"/projects/{new_project}/" in request.url.path:
+                        return 200, GOOD, {}
+                    return 404, NOT_FOUND, {}
+
+                async with self.local_express(selected, respond) as calls:
+                    self.assert_delivery("chat", mode, *await self.generate("chat", mode), 3, 1)
+                    self.assert_requests(calls, [(A, True), (A, False), (A, True)])
+                    self.assertIn(f"/projects/{PROJECT}/locations/{REGION}/", calls[0][2].url.path)
+                    self.assertIn(f"/projects/{new_project}/locations/{REGION}/", calls[-1][2].url.path)
+
+    async def test_unchanged_key_and_wrapper_can_try_a_newly_committed_legacy_project(self):
+        for mode in MODES:
+            with (
+                self.subTest(mode=mode),
+                TemporaryDirectory() as directory,
+                patch.object(runtime_state, "STATE_FILE", str(Path(directory) / "state.json")),
+            ):
+                state = runtime_state.AppState()
+                state.set_project_id(PROJECT)
+                new_project = "city-legacy-project"
+
+                def respond(_key, pinned, request, state=state, new_project=new_project):
+                    if not pinned:
+                        state.set_project_id(new_project)
+                        return 429, QUOTA, {}
+                    if f"/projects/{new_project}/" in request.url.path:
+                        return 200, GOOD, {}
+                    return 404, NOT_FOUND, {}
+
+                with patch.object(app_state, "get_project_id", side_effect=state.get_project_id):
+                    async with self.local_express([{"key": A, "project_id": ""}], respond) as calls:
+                        self.assert_delivery("chat", mode, *await self.generate("chat", mode), 3, 1)
+                        self.assert_requests(calls, [(A, True), (A, False), (A, True)])
+                        self.assertIn(f"/projects/{PROJECT}/locations/{REGION}/", calls[0][2].url.path)
+                        self.assertIn(f"/projects/{new_project}/locations/{REGION}/", calls[-1][2].url.path)
+
+    async def test_advised_failure_and_client_qualified_resource_keep_their_no_fallback_contract(self):
+        qualified = f"projects/{PROJECT}/locations/europe-west1/publishers/google/models/{MODEL}"
+        for mode in MODES:
+            for model, advisory in ((MODEL, "42"), (qualified, None)):
+                with self.subTest(mode=mode, advisory=advisory):
+                    def respond(_key, _pinned, _request, advisory=advisory):
+                        return 404, NOT_FOUND, {"Retry-After": advisory} if advisory else {}
+
+                    async with self.local_express(records(A, B), respond) as calls:
+                        reply, trace = await self.generate("chat", mode, model=model)
+                        self.assertEqual((trace["outcome"], trace["error_code"], trace["attempts"], trace["retries"]),
+                                         ("error", 404, 1, 0))
+                        self.assert_requests(calls, [(A, True)])
+                        if advisory:
+                            self.assertIn(advisory, reply.headers.get("retry-after", "") + reply.text)
+                        else:
+                            self.assertIn(f"/{qualified}:", calls[0][2].url.path)
+
+    async def test_legacy_retry_target_without_identity_still_uses_path_only(self):
+        new_client = object()
+        pinned = f"projects/{PROJECT}/locations/{REGION}/publishers/google/models/{MODEL}"
+        target = (new_client, pinned, MODEL)
+        self.assertEqual(await express_pipeline._fake_stream_retry_target(
+            lambda: target, None, object(), MODEL, MODEL, {pinned},
+        ), (new_client, MODEL, MODEL))
+        self.assertEqual(await express_pipeline._fake_stream_retry_target(
+            lambda: target, None, new_client, MODEL, MODEL, set(),
+        ), (new_client, MODEL, MODEL))
