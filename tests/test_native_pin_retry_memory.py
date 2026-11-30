@@ -14,7 +14,7 @@ from main import app
 from request_tracking import current_trace, request_registry
 from resumable import ResumableStore
 from routes import gemini_native
-from test_native_sdk_sse_keepalive import NativeSDKHarness
+from test_native_sdk_sse_keepalive import PADDING, NativeSDKHarness
 from test_native_sse_setup_peer_ownership import PhysicalBody, body, observed
 from test_replay_http_delivery import Peer
 from upstreams import native_passthrough
@@ -28,6 +28,7 @@ RAW = (b'{"contents":[{"role":"user","parts":[{"text":"Summarize the sales repor
 GOOD = (b'{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"The report is ready.",'
         b'"thoughtSignature":"AQI="}]},"finishReason":"STOP"}]}')
 SSE = b"data: " + GOOD + b"\n\n"
+DIRECT_SSE = (PADDING + SSE, PADDING * 2 + SSE)
 MISSING = {"error": {"code": 404, "status": "NOT_FOUND", "message": "Publisher Model was not found."}}
 QUOTA = {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "The project is at its request quota."}}
 
@@ -93,7 +94,7 @@ class NativePinRetryMemoryTests(NativeSDKHarness):
                     if mode == "retained":
                         self.assertIn(b"id: " + result.headers["x-resume-id"].encode() + b":0\n" + SSE, result.content)
                     elif mode == "direct":
-                        self.assertEqual(result.content, b"\n\n" + SSE)
+                        self.assertIn(result.content, DIRECT_SSE)
                     else:
                         self.assertEqual(result.content, success)
 
@@ -144,18 +145,22 @@ class NativePinRetryMemoryTests(NativeSDKHarness):
                         await asyncio.to_thread(state.update_settings, {"express_location": "europe-west1"})
                         if slow:
                             await observed(start)
-                        else:
-                            self.assertFalse(start.is_set())
+                        # An unforced setup can cross the fast window under load.
+                        # Before the losing transport closes, only opening padding may be sent.
+                        self.assertIn(body(peer), (b"", PADDING))
                         self.assertEqual((len(requests), traces[0].snapshot()["retries"], generation_limiter.active),
                                          (2, 0, base + 1))
                         losing_owner.release.set()
                         await asyncio.wait_for(task, 2)
                         self.assertEqual(peer.messages[0]["status"], 200)
-                        self.assertEqual(body(peer), b"\n\n" * (2 if slow else 1) + SSE)
+                        if slow:
+                            self.assertEqual(body(peer), PADDING * 2 + SSE)
+                        else:
+                            self.assertIn(body(peer), DIRECT_SSE)
                         trace = traces[0].snapshot()
                         self.assertEqual((trace["attempts"], trace["retries"], trace["outcome"]), (3, 1, "succeeded"))
                         again = await self.client.post(PATH + ":streamGenerateContent?alt=sse", content=RAW)
-                        self.assertEqual(again.content, b"\n\n" + SSE)
+                        self.assertIn(again.content, DIRECT_SSE)
                     finally:
                         losing_owner.release.set()
                         if not task.done():

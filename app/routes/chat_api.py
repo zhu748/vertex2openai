@@ -5,7 +5,7 @@ from media_tasks import run_media_task
 from request_validation import validate_model_response_format, validate_openai_audio, validate_openai_search, validate_openai_logit_bias
 from schema_validation import SchemaValidationError, preflight_schema_contracts, validate_openai_tool_strictness
 from starlette.background import BackgroundTask, BackgroundTasks
-from starlette.requests import ClientDisconnect
+from starlette.requests import ClientDisconnect, HTTPConnection
 from request_connection import ClientConnection, RETAINED_JSON_READER_DISCONNECT
 from signature_origin import ChatOriginDelivery, bind_signature_origins
 from models import OpenAIRequest
@@ -181,6 +181,13 @@ def _begin_chat_origin_delivery(request):
     return None
 
 
+def _detach_chat_request(request: Request) -> DetachedRequest:
+    # Generation owns the parsed OpenAI request separately. Keep the same
+    # ASGI metadata and state without retaining the departed reader's body cache.
+    metadata = HTTPConnection(request.scope) if type(request) is Request else request
+    return DetachedRequest(metadata)
+
+
 async def _resumable_stream(fastapi_request: Request, request_obj: OpenAIRequest, api_key: str):
     """流式：缓冲命中则重放/续传；否则建缓冲、后台泵抽帧，当前连接只做缓冲的读者。
 
@@ -208,7 +215,7 @@ async def _resumable_stream(fastapi_request: Request, request_obj: OpenAIRequest
 
     # 连准备阶段也由后台任务持有：前端在鉴权/预处理/首次连接时断开，
     # 不会取消上游或迫使重连者重复生成；淘汰/停机仍可经 store 取消它。
-    detached = DetachedRequest(fastapi_request)
+    detached = _detach_chat_request(fastapi_request)
     proof = _begin_chat_origin_delivery(request_obj)
 
     async def start_stream():
@@ -350,7 +357,7 @@ async def _resumable_json(fastapi_request: Request, request_obj: OpenAIRequest, 
         print(f"↩️ [重放命中] {stream_id}（{id_src}）：直接返回已缓冲的完整回复，不再请求上游。")
         return await _json_from_buffer(fastapi_request, buf, replay=True)
 
-    detached = DetachedRequest(fastapi_request)
+    detached = _detach_chat_request(fastapi_request)
     proof = _begin_chat_origin_delivery(request_obj)
 
     async def _produce_json():

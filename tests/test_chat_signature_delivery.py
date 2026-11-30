@@ -353,7 +353,12 @@ class ChatSignatureDeliveryRoutes(SchemaRouteHarness):
                 new_cache(stack)
                 path, body = self.turn(mode)
                 first = await self.issue(path, body, mode, A)
+                if mode == "stream":
+                    # The injected callback belongs to the prepared direct
+                    # response, not a stream adopted after headers are sent.
+                    stack.enter_context(patch.object(channel_dispatch, "SETUP_FAST_WINDOW_SECONDS", float("inf")))
                 entered, release = asyncio.Event(), asyncio.Event()
+                injected = asyncio.Event()
                 after = []
                 peer = Peer(path, payload=body, headers=[(b"x-resumable", b"false")])
 
@@ -364,9 +369,12 @@ class ChatSignatureDeliveryRoutes(SchemaRouteHarness):
                         after.append(True)
 
                     response.background = BackgroundTask(original_background)
+                    injected.set()
                     return response
 
                 async def wait_for_ack(message):
+                    if message["type"] == "http.response.start":
+                        self.assertTrue(injected.is_set())
                     if message["type"] == "http.response.body" and not message.get("more_body"):
                         entered.set()
                         await release.wait()

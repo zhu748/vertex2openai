@@ -1,11 +1,15 @@
 """A discarded local reader response is not a retained generation failure."""
 import asyncio
 from contextlib import asynccontextmanager
+import gc
 import json
+from types import SimpleNamespace
 from unittest.mock import patch
+from weakref import ref
 
 from google import genai
 import httpx
+from starlette.requests import HTTPConnection, Request
 
 from admission import generation_limiter
 from http_io import BoundedAsyncClient
@@ -37,7 +41,39 @@ def _counters():
     return tuple(snapshot[key] for key in ("total", "success", "error", "retries"))
 
 
+def test_chat_detachment_keeps_custom_request_and_standalone_metadata():
+    class CustomRequest(Request):
+        pass
+
+    for request in (CustomRequest({"type": "http"}), SimpleNamespace(marker=object())):
+        assert chat_api._detach_chat_request(request)._request is request
+
+
 class RetainedJSONReaderTraceTests(SchemaRouteHarness):
+    async def test_departed_reader_request_is_collectable_while_the_generation_owns_the_body(self):
+        self.settings.update(resumable_enabled=True, resumable_disconnect_grace_seconds=5,
+                             request_timeout_seconds=10, request_diagnostics=False)
+        detach = chat_api._detach_chat_request
+        original = []
+
+        def observe(request):
+            self.assertIs(type(request), Request)
+            self.assertTrue({"_body", "_json"} <= vars(request).keys())
+            owner = detach(request)
+            self.assertIs(type(owner._request), HTTPConnection)
+            self.assertIs(owner.scope, request.scope)
+            self.assertEqual(owner.scope["route"].path, PATH)
+            original.append(ref(request))
+            return owner
+
+        def reader_left():
+            (request_ref,) = original
+            gc.collect()
+            self.assertIsNone(request_ref())
+
+        with patch.object(chat_api, "_detach_chat_request", observe):
+            await self.check_retained("express", "2.4", 200, "initial", reader_left=reader_left)
+
     async def test_only_initial_local_reader_499_cannot_settle_the_generation(self):
         self.settings.update(resumable_enabled=True, resumable_disconnect_grace_seconds=5,
                              request_timeout_seconds=10, retry_max=1, retry_backoff_seconds=0, retry_jitter_seconds=0)
@@ -51,7 +87,7 @@ class RetainedJSONReaderTraceTests(SchemaRouteHarness):
                         with self.subTest(adapter=adapter, spec=spec, diagnostics=diagnostics, status=status, lost=lost):
                             await self.check_retained(adapter, spec, status, lost)
 
-    async def check_retained(self, adapter, spec, status, lost):
+    async def check_retained(self, adapter, spec, status, lost, *, reader_left=None):
         if status == 200:
             result = {"candidates": [{"content": {"role": "model", "parts": [{"text": TEXT}]}, "finishReason": "STOP"}]}
             if adapter == "cookie":
@@ -101,6 +137,8 @@ class RetainedJSONReaderTraceTests(SchemaRouteHarness):
                         self.assertEqual(abandoned.messages, [])
                         self.assertEqual(abandoned.discarded[0]["status"], 499)
                         self.assertIn(b"client_closed_request", abandoned.discarded[1]["body"])
+                        if reader_left is not None:
+                            reader_left()
                     self.assertEqual((buf.done, generation_limiter.active, source.close_count),
                                      (False, active + 1, 1))
                     source.release.set()

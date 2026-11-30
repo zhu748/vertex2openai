@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import time
+from dataclasses import dataclass
 from typing import Any, AsyncGenerator, AsyncIterator, Callable, Iterator, Optional
 
 import httpx
@@ -13,7 +14,8 @@ from models import file_data_is_image, file_data_markdown
 from message_processing import iter_giant_content
 from protojson import standard_base64
 
-from response_validation import (IncompleteResponseError, ResponsesMediaError, StreamToolCallIds, complete_function_arguments,
+from response_validation import (IncompleteResponseError, KNOWN_PROMPT_BLOCK_REASONS, ResponsesMediaError,
+                                 StreamToolCallIds, complete_function_arguments,
                                  has_finish_reason, has_native_tool_payload, require_responses_supported_part, responses_partial_call,
                                  responses_prompt_block_reason, validate_generation_finish_reason)
 from json_stream import MAX_JSON_OBJECT_BYTES, JsonObjects as _JsonObjects
@@ -26,6 +28,7 @@ from thought_signatures import (
     is_thought_part,
     ordinary_part_metadata,
 )
+from usage import NATIVE_USAGE_COUNTERS
 
 
 FILE_LINK_PROJECTION = "file_link"
@@ -317,6 +320,32 @@ def _prompt_feedback_events(feedback: Any, usage: Any, *, preserve_parts: bool,
     return (event,)
 
 
+@dataclass(frozen=True, slots=True)
+class StreamPromptBlock:
+    """Private same-record counters on an already terminal translated event."""
+    message: str
+    usage: dict[str, int]
+
+
+_MAX_PROMPT_BLOCK_COUNT = (1 << 31) - 1
+
+
+def _stream_prompt_block(data: dict, message: str) -> StreamPromptBlock | None:
+    reason = data["promptFeedback"].get("blockReason")
+    candidates = data.get("candidates")
+    usage = data.get("usageMetadata")
+    if (type(reason) is not str or reason not in KNOWN_PROMPT_BLOCK_REASONS
+            or candidates is not None and not (type(candidates) is list and not candidates)
+            or not isinstance(usage, dict)):
+        return None
+    # Keep only known counters within a nonnegative signed 32-bit range, not
+    # arbitrary JSON numbers or provider metadata on the terminal event.
+    counts = {camel: value for snake, camel in NATIVE_USAGE_COUNTERS.items()
+              if type(value := usage.get(camel, usage.get(snake))) is int
+              and 0 <= value <= _MAX_PROMPT_BLOCK_COUNT}
+    return StreamPromptBlock(message, counts) if counts else None
+
+
 def envelope_errors(obj: dict) -> list:
     """Only protocol fields, never 'error' keys in generated model content."""
     # Proto defaults such as error: null or {} are not real errors.
@@ -405,7 +434,7 @@ def _native_candidate_part_events(parts: list[dict]) -> Iterator[tuple[str, Any]
 
 def extract_events(obj: dict, *, preserve_parts: bool = False, strip_thoughts: bool = False,
                    boundary: CookieCandidateBoundary | None = None,
-                   responses_output: bool = False) -> Iterator[tuple]:
+                   responses_output: bool = False, stream_prompt_usage: bool = False) -> Iterator[tuple]:
     boundary = boundary or CookieCandidateBoundary()
     obj = _wire_object(obj, "响应", allow_null=False)
     errors = envelope_errors(obj)
@@ -433,7 +462,15 @@ def extract_events(obj: dict, *, preserve_parts: bool = False, strip_thoughts: b
         usage = data.get("usageMetadata")
         if block := _prompt_feedback_events(data.get("promptFeedback"), usage, preserve_parts=preserve_parts,
                                             responses_output=responses_output):
-            yield from block
+            attached = (_stream_prompt_block(data, block[0][1])
+                        if stream_prompt_usage and not (preserve_parts or responses_output) else None)
+            if attached is None:
+                yield from block
+            else:
+                # True translated streams stop at this event; any separate
+                # usage tail in the same record would never be consumed.
+                yield "blocked", attached
+                usage = None
             if responses_output:
                 # This is a terminal prompt outcome; neither malformed nor
                 # well-formed candidate Parts in the same record are output.

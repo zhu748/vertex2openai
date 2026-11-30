@@ -332,7 +332,8 @@ async def _execute_stream_request_generator_once(
     """
     异步生成器：真正实时地拉取数据，抛出**原始事件**（不做 SSE 格式化）：
     ("text"|"thought"|"image", str)、("finish", 原始finishReason)、("usage", dict)、
-    ("blocked", str；原生模式为已校验的 promptFeedback 对象)、("api_error_text", str)、("cookie_error"|"retryable_error"|"fatal_error", str)。
+    ("blocked", str / StreamPromptBlock；原生模式为已校验的 promptFeedback 对象)、
+    ("api_error_text", str)、("cookie_error"|"retryable_error"|"fatal_error", str)。
     由消费方负责格式化成 OpenAI chunk（便于预填充去重与无正文诊断）。
     """
     has_content = False
@@ -396,11 +397,13 @@ async def _execute_stream_request_generator_once(
                 try:
                     # PRF-P1-1：含内联图片的对象在媒体线程解析（base64 解码 +
                     # 落盘不能停在事件循环上）；纯文本对象原地零开销解析。
+                    raw_events = extract_events(obj, preserve_parts=preserve_parts, strip_thoughts=strip_thoughts,
+                                                boundary=boundary, stream_prompt_usage=not preserve_parts)
                     if has_pending_inline_image(obj):
                         events = await run_media_task(
-                            list, extract_events(obj, preserve_parts=preserve_parts, strip_thoughts=strip_thoughts, boundary=boundary), heavy=True)
+                            list, raw_events, heavy=True)
                     else:
-                        events = list(extract_events(obj, preserve_parts=preserve_parts, strip_thoughts=strip_thoughts, boundary=boundary))
+                        events = list(raw_events)
                 except IncompleteResponseError as error:
                     raise ToolStreamError(str(error)) from error
                 # Events now own the payloads they need. Keep raw diagnostic

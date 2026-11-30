@@ -73,6 +73,7 @@ from upstreams.cookie_response import (
     FILE_LINK_PROJECTION,
     CompleteTextObjectCursor,
     RawSampler,
+    StreamPromptBlock,
     apply_wire_signature,
     CookieCandidateBoundary,
     extract_events,
@@ -680,6 +681,7 @@ class _StreamAttemptState:
         self.ordinary_metadata = []
         self.part_order = []
         self.usage_meta = None
+        self.blocked_usage = None
         self.finish_raw = None
         self.blocked_msg = None
         self.sampler = RawSampler()
@@ -689,6 +691,20 @@ class _StreamAttemptState:
         self.pending_safety_html = ""
         self.retry_error = None  # 非 None = 本次尝试应重试（携错误对象）
         self.terminated = False  # 已发出错误帧 + [DONE]，交付就此结束
+
+    def note_block(self, block: str | StreamPromptBlock) -> None:
+        if isinstance(block, StreamPromptBlock):
+            self.blocked_msg = block.message
+            self.blocked_usage = block.usage
+        else:
+            self.blocked_msg = block
+
+    def refusal_usage(self) -> dict | None:
+        # Keep the existing cumulative snapshot, if it has a real count.
+        # A same-record prompt block only supplies public refusal usage.
+        if self.usage_meta and any(key in self.usage_meta for key in NATIVE_USAGE_COUNTERS.values()):
+            return self.usage_meta
+        return self.blocked_usage or self.usage_meta
 
     def record_ordinary(self, kind: str, text: str) -> int:
         return _record_output_slot(self.ordinary_metadata, self.part_order, kind, text)
@@ -931,7 +947,7 @@ async def _stream_attempt_frames(gen: "CookieGeneration", events: AsyncIterator,
         elif status == "usage":
             st.usage_meta = merge_usage_metadata(st.usage_meta, data)
         elif status == "blocked":
-            st.blocked_msg = data
+            st.note_block(data)
 
         elif status == "cookie_error":
             stats.add_error()
@@ -995,6 +1011,7 @@ async def _finalize_cookie_stream(gen: "CookieGeneration", st: _StreamAttemptSta
         yield _choice_frame(gen, content=st.pending_safety_html)
 
     usage_prefix = gen.prefill_text if st.got_text else ""
+    usage_meta = st.usage_meta
     if st.got_text or st.got_tool_call:
         stats.add_success()
         credential_manager.record_cookie_success(
@@ -1043,12 +1060,13 @@ async def _finalize_cookie_stream(gen: "CookieGeneration", st: _StreamAttemptSta
         )
         print(f"🔎 [Studio 诊断] 原始响应样本：\n{st.sampler.dump()}")
         usage_prefix = notice  # Same logical content as the whole-response diagnostic.
+        usage_meta = st.refusal_usage()
         yield _choice_frame(gen, content=f"\n{notice}")
         yield _choice_frame(gen, finish_reason=no_body_finish)
         finish_reason = no_body_finish
 
     if gen.want_usage:
-        usage = _final_usage(st.usage_meta, gen.request_obj,
+        usage = _final_usage(usage_meta, gen.request_obj,
                              _stream_usage_fragments(usage_prefix, st.ordinary_metadata))
         yield make_usage_chunk(gen.response_id, gen.model_display, usage, created=gen.response_created)
 
