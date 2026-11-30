@@ -302,10 +302,13 @@ class _SDKAttempt:
 
     def _prepare(self, client: Any, kwargs: dict) -> dict:
         self.destination = sdk_destination(client, kwargs["model"], kwargs["config"])
-        if self.replay is None:
-            return kwargs
-        contents = self.replay.for_destination(kwargs["contents"], self.destination)
-        return {**kwargs, "contents": contents} if contents is not kwargs["contents"] else kwargs
+        if self.replay is not None:
+            contents = self.replay.for_destination(kwargs["contents"], self.destination)
+            if contents is not kwargs["contents"]:
+                kwargs = {**kwargs, "contents": contents}
+        # A proposed retry pin can be skipped or replaced before this call.
+        track_configure(upstream_model=kwargs["model"])
+        return kwargs
 
     def send(self, client: Any, model: str, contents: list[types.Content], config: dict, *, stream: bool = False) -> Any:
         models = client.aio.models
@@ -608,6 +611,10 @@ async def gemini_fake_stream_generator(
             api_call_task.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await api_call_task
+        elif api_call_task is not None and not api_call_task.cancelled():
+            # A peer can leave while the heartbeat is parked and the SDK call
+            # has already failed. Observe the abandoned result without yielding.
+            api_call_task.exception()
 
 
 class _StreamMeters:
@@ -714,7 +721,11 @@ _PREFILL_TEXT_PART_FIELDS = frozenset({"text", "thought", "thought_signature"})
 def _first_prefill_part_text(prefills: ChoicePrefills, candidate: types.Candidate, position: int) -> str | None:
     """Snapshot one ordinary text Part before prefill sees any text for this choice."""
     index = candidate.index if candidate.index is not None else position
-    if prefills.received_text(index) or candidate.finish_reason is not None:
+    if prefills.received_text(index):
+        return None
+    # As with an omitted reason, this exact SDK enum does not end a candidate.
+    reason = candidate.finish_reason
+    if reason is not None and reason is not types.FinishReason.FINISH_REASON_UNSPECIFIED:
         return None
     parts = getattr(candidate.content, "parts", None) or ()
     if len(parts) != 1:

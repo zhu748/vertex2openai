@@ -15,7 +15,7 @@ from express_key_manager import ExpressKeyManager
 from google import genai
 from http_options import get_http_options
 from main import app
-from request_tracking import request_registry
+from request_tracking import current_trace, request_registry
 from runtime_state import app_state
 from test_native_sdk_sse_keepalive import MODEL, NativeSDKHarness, encoded
 from upstreams import express_pipeline, express_sdk
@@ -67,6 +67,11 @@ class TranslatedPinRetryMemoryTests(NativeSDKHarness):
                              retry_max=1, retry_backoff_seconds=0, retry_jitter_seconds=0,
                              request_diagnostics=True)
 
+    def assert_model_trace(self, trace, attempt):
+        _, pinned, request = attempt
+        model = request.url.path.split("/", 2)[2].rsplit(":", 1)[0]
+        self.assertEqual(trace["upstream_model"], model if pinned else model.rsplit("/", 1)[-1])
+
     @asynccontextmanager
     async def local_express(self, selected, respond):
         clients, owners, calls = {}, [], []
@@ -77,6 +82,9 @@ class TranslatedPinRetryMemoryTests(NativeSDKHarness):
             self.assertTrue(all(owner.closes == 1 for owner in owners))
             pinned = "/projects/" in request.url.path
             calls.append((key, pinned, request))
+            # Observe the live trace even for a losing bare attempt. A final
+            # winning pin must not mask an incorrect intermediate label.
+            self.assert_model_trace(current_trace.get().snapshot(), calls[-1])
             status, payload, headers = respond(key, pinned, request)
             is_sse = status == 200 and request.url.path.endswith(":streamGenerateContent")
             owner = Owned(encoded(payload, studio=False) if is_sse else json.dumps(payload).encode())
@@ -115,10 +123,11 @@ class TranslatedPinRetryMemoryTests(NativeSDKHarness):
             reply = await self.client.post(PATHS[protocol], json=body)
         return reply, request_registry.get(reply.headers["x-trace-id"]).snapshot()
 
-    def assert_delivery(self, protocol, mode, reply, trace, attempts, retries):
+    def assert_delivery(self, protocol, mode, reply, trace, attempts, retries, *, calls):
         self.assertEqual((reply.status_code, trace["outcome"], trace["attempts"], trace["retries"]),
                          (200, "succeeded", attempts, retries))
         self.assertEqual(trace["usage"], {"prompt_tokens": 5, "completion_tokens": 18, "total_tokens": 23})
+        self.assert_model_trace(trace, calls[-1])
         if protocol == "responses":
             response = reply.json() if mode == "json" else frames(reply)[-1]["response"]
             self.assertEqual((response["status"], response["error"]), ("completed", None))
@@ -162,10 +171,10 @@ class TranslatedPinRetryMemoryTests(NativeSDKHarness):
             for mode in (("json", "buffered") if protocol == "responses" else MODES):
                 with self.subTest(protocol=protocol, mode=mode):
                     async with self.local_express(records(B), respond) as control:
-                        self.assert_delivery(protocol, mode, *await self.generate(protocol, mode), 1, 0)
+                        self.assert_delivery(protocol, mode, *await self.generate(protocol, mode), 1, 0, calls=control)
                         self.assert_requests(control, [(B, True)])
                     async with self.local_express(records(A, B), respond) as rotated:
-                        self.assert_delivery(protocol, mode, *await self.generate(protocol, mode), 3, 1)
+                        self.assert_delivery(protocol, mode, *await self.generate(protocol, mode), 3, 1, calls=rotated)
                         self.assert_requests(rotated, [(A, True), (A, False), (B, True)])
                     known_working = control[0][2]
                     self.assertEqual(rotated[0][2].url.path, known_working.url.path)
@@ -189,10 +198,10 @@ class TranslatedPinRetryMemoryTests(NativeSDKHarness):
                     return (429, QUOTA, {}) if bare_a == 1 else (200, GOOD, {})
 
                 async with self.local_express(selected, respond) as calls:
-                    self.assert_delivery("chat", mode, *await self.generate("chat", mode), 4, 2)
+                    self.assert_delivery("chat", mode, *await self.generate("chat", mode), 4, 2, calls=calls)
                     self.assert_requests(calls, [(A, True), (A, False), (B, True), (A, False)])
                     selected[:] = records(A)
-                    self.assert_delivery("chat", mode, *await self.generate("chat", mode), 2, 0)
+                    self.assert_delivery("chat", mode, *await self.generate("chat", mode), 2, 0, calls=calls)
                     self.assert_requests(calls, [(A, True), (A, False), (B, True), (A, False), (A, True), (A, False)])
 
     async def test_same_key_can_try_a_newly_selected_project(self):
@@ -210,7 +219,7 @@ class TranslatedPinRetryMemoryTests(NativeSDKHarness):
                     return 404, NOT_FOUND, {}
 
                 async with self.local_express(selected, respond) as calls:
-                    self.assert_delivery("chat", mode, *await self.generate("chat", mode), 3, 1)
+                    self.assert_delivery("chat", mode, *await self.generate("chat", mode), 3, 1, calls=calls)
                     self.assert_requests(calls, [(A, True), (A, False), (A, True)])
                     self.assertIn(f"/projects/{PROJECT}/locations/{REGION}/", calls[0][2].url.path)
                     self.assertIn(f"/projects/{new_project}/locations/{REGION}/", calls[-1][2].url.path)
@@ -236,7 +245,7 @@ class TranslatedPinRetryMemoryTests(NativeSDKHarness):
 
                 with patch.object(app_state, "get_project_id", side_effect=state.get_project_id):
                     async with self.local_express([{"key": A, "project_id": ""}], respond) as calls:
-                        self.assert_delivery("chat", mode, *await self.generate("chat", mode), 3, 1)
+                        self.assert_delivery("chat", mode, *await self.generate("chat", mode), 3, 1, calls=calls)
                         self.assert_requests(calls, [(A, True), (A, False), (A, True)])
                         self.assertIn(f"/projects/{PROJECT}/locations/{REGION}/", calls[0][2].url.path)
                         self.assertIn(f"/projects/{new_project}/locations/{REGION}/", calls[-1][2].url.path)
@@ -254,6 +263,7 @@ class TranslatedPinRetryMemoryTests(NativeSDKHarness):
                         self.assertEqual((trace["outcome"], trace["error_code"], trace["attempts"], trace["retries"]),
                                          ("error", 404, 1, 0))
                         self.assert_requests(calls, [(A, True)])
+                        self.assert_model_trace(trace, calls[-1])
                         if advisory:
                             self.assertIn(advisory, reply.headers.get("retry-after", "") + reply.text)
                         else:

@@ -347,7 +347,7 @@ class ExpressSDKUpstream(BaseUpstream):
             model_path = resolve_express_model_path(
                 base_model_name, _inj_settings, key_project_id=record.get("project_id", "")
             )
-            track_configure(project_id=record.get("project_id", ""), upstream_model=model_path)
+            track_configure(project_id=record.get("project_id", ""))
             return (
                 client_to_use,
                 model_path,

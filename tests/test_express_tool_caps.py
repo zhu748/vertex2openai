@@ -263,6 +263,29 @@ class ExpressToolCapRoutes(NativeSDKHarness):
                     else:
                         self.assertNotIn(PREFIX["thoughtSignature"], reply.text)
 
+    async def test_typed_unspecified_initial_text_matches_omitted_finish_for_prefill(self):
+        self.settings["prefill_mode"] = "smart"
+        unspecified = types.FinishReason.FINISH_REASON_UNSPECIFIED
+        for finish in ("MAX_TOKENS", "CONTINUATION", "STOP"):
+            with self.subTest(finish=finish):
+                completed = finish == "STOP"
+                tail = CLOSE if completed else PENDING
+                frames = []
+                for first_reason in (None, unspecified):
+                    with patch.object(express_pipeline, "_first_prefill_part_text",
+                                      wraps=express_pipeline._first_prefill_part_text) as witness:
+                        reply, trace, text, finals, errors, usages, calls, tokens = await self.request_case(
+                            "chat", [result(PREFIX, finish=first_reason), result(OPEN), result(FRAGMENT), result(tail)],
+                            finish, prefill=PREFILL)
+                    self.assertIs(witness.call_args_list[0].args[1].finish_reason, first_reason)
+                    self.assertEqual(trace["outcome"], "succeeded")
+                    self.assertEqual((text, finals, errors, usages, calls, tokens),
+                                     (PREFILL + TEXT, ["tool_calls" if completed else "length"], [], [18],
+                                      ["city-1"] if completed else [], [call(5, 18)]))
+                    frames.append([{k: v for k, v in frame.items() if k not in ("id", "created")}
+                                   for frame in events(reply)])
+                self.assertEqual(*frames)
+
     async def test_echoed_multipart_and_buffered_prefill_text_stay_strict(self):
         self.settings["prefill_mode"] = "smart"
         first, rest = PREFILL[:8], PREFILL[8:]
@@ -271,6 +294,9 @@ class ExpressToolCapRoutes(NativeSDKHarness):
             ("exact echo", [result({**PREFIX, "text": PREFILL})], False, PREFILL),
             ("trimmed first", [result({**PREFIX, "text": PREFILL + TEXT})], True, PREFILL + TEXT),
             ("split echo first", [result({"text": first}), result({"text": rest}), result(PREFIX)],
+             True, PREFILL + TEXT),
+            ("typed unspecified echo before real text",
+             [result({**PREFIX, "text": PREFILL}, finish=types.FinishReason.FINISH_REASON_UNSPECIFIED), result(PREFIX)],
              True, PREFILL + TEXT),
             ("multiple Parts", [result({"text": TEXT[:8]}, {**PREFIX, "text": TEXT[8:]})], True, PREFILL + TEXT),
             ("buffered first", [result({"text": first}), result({**PREFIX, "text": diverged})],
