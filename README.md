@@ -1076,7 +1076,9 @@ Google Cloud 已于 2026-11-19 停止向新项目和非活跃项目提供 [Gemin
 
 Google 的增量函数参数流有模型限制，详情见[官方说明](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/function-calling#streaming_function_call_arguments)。上游明确以 400 拒绝该字段时，且尚未交付内容，Express 会移除该字段再使用完整参数模式。
 
-生图、音频、Live、嵌入等非文本生成模型不添加抗截断别名。搜索、结构化输出、多候选、旧版 `functions` 协议，以及显式 `tool_choice=none/required/指定函数` 的请求会自动跳过包装并记录原因，以保留客户端约定。搜索模型不再额外组合抗截断别名。
+生图、音频、Live、嵌入等非文本生成模型不添加抗截断别名。搜索、结构化输出、多候选，以及显式 `tool_choice=none/required/指定函数` 的请求会自动跳过包装并记录原因，以保留客户端约定。搜索模型不再额外组合抗截断别名。
+
+Chat Completions 在包装前校验旧版工具字段：`functions` 只允许省略、`null` 或 `[]`；请求级 `function_call` 只允许省略、`null` 或不改变工具选择的 `"auto"`、`"none"`；assistant 历史中的非 `null` `function_call` 不受支持。其他情况返回 HTTP 400。请改用 `tools`、`tool_choice`，以及历史中的 `tool_calls` 和按 `tool_call_id` 匹配的工具结果。仍接受的旧版选择字符串或带 `tool_call_id` 的 `role: "function"` 结果可使请求跳过包装；省略旧字段或传入允许的空值本身不会跳过包装。
 
 包装在现有控制台注入与预填充处理之后进行，原有预填充拼回和去重仍适用。429 使用原来的单 Key/多 Key 重试预算；输出已开始后不重发整轮。缺少上游结束标记、正文参数类型错误、重复正文调用等情况返回明确错误；`MAX_TOKENS` 和安全过滤结束原因分别保留为 `length`、`content_filter`，不会伪装成完整成功。
 
