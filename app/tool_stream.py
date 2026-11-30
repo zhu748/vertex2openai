@@ -14,6 +14,8 @@ from typing import Any, Optional
 from dataclasses import dataclass, field
 import math
 
+from google.genai import types
+
 from response_validation import (
     FINISH_LENGTH,
     IncompleteResponseError,
@@ -160,6 +162,33 @@ class _BlockedPart:
     size: int
 
 
+_ORDINARY_SDK_TEXT_FIELDS = frozenset({"text", "thought", "thought_signature"})
+
+
+def _unchanged_ordinary_sdk_text(response: Any, candidate: Any, part: Any) -> bool:
+    # A model_copy(update=...) would also mark these fields as explicitly set.
+    if (type(response) is not types.GenerateContentResponse or "candidates" not in response.model_fields_set
+            or type(response.candidates) is not list or len(response.candidates) != 1
+            or type(candidate) is not types.Candidate or "content" not in candidate.model_fields_set):
+        return False
+    reason = candidate.finish_reason
+    if reason is not None and reason is not types.FinishReason.FINISH_REASON_UNSPECIFIED:
+        return False
+    content = candidate.content
+    if (type(content) is not types.Content or "parts" not in content.model_fields_set
+            or type(content.role) is not str or content.role != "model"
+            or type(content.parts) is not list or len(content.parts) != 1 or content.parts[0] is not part):
+        return False
+    if type(part) is not types.Part:
+        return False
+    fields = part.model_fields_set
+    if "text" not in fields or not fields <= _ORDINARY_SDK_TEXT_FIELDS:
+        return False
+    text, thought, signature = part.text, part.thought, part.thought_signature
+    return (type(text) is str and bool(text) and (thought is None or type(thought) is bool)
+            and (signature is None or type(signature) is bytes))
+
+
 class ToolStreamAssembler:
     """Per-attempt state; IDs, signatures and interleaved Part order survive."""
 
@@ -282,7 +311,9 @@ class ToolStreamAssembler:
             call.complete = call.part.model_copy(update={"function_call": complete})
             del active[complete.id or None]
 
-    def restore_sdk(self, response: Any, *, can_discard_on_cap: Callable[[int], bool] | None = None) -> Any:
+    def restore_sdk(self, response: Any, *, can_discard_on_cap: Callable[[int], bool] | None = None,
+                    _lend_unchanged: bool = False) -> Any:
+        """Restore Parts; only the read-only Express frame renderer may borrow unchanged wrappers."""
         candidates = []
         for ci, candidate in enumerate(response.candidates or []):
             index = candidate.index if candidate.index is not None else ci
@@ -311,6 +342,9 @@ class ToolStreamAssembler:
                 queue.clear()
                 del self.active[index]
                 parts.clear()
+            if (_lend_unchanged and len(parts) == 1 and not queue and not self.active.get(index)
+                    and _unchanged_ordinary_sdk_text(response, candidate, parts[0])):
+                return response
             content = candidate.content.model_copy(update={"parts": parts}) if candidate.content else None
             candidates.append(candidate.model_copy(update={"content": content}))
         return response.model_copy(update={"candidates": candidates})

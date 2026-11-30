@@ -28,7 +28,9 @@ class QuietBody(httpx.AsyncByteStream):
 
 class FirstReplyTraceTests(SchemaRouteHarness):
     async def test_mounted_timeout_and_retries_report_distinct_events(self):
-        self.settings.update(first_reply_timeout_seconds=.04, request_timeout_seconds=2,
+        # The first body never yields. Give the ready retry scheduling headroom
+        # when the full suite runs without changing which reply must time out.
+        self.settings.update(first_reply_timeout_seconds=.18, request_timeout_seconds=2,
                              retry_backoff_seconds=.01, retry_jitter_seconds=0)
         trace_store = RequestRegistry()
         self.enterContext(patch.object(middleware, "request_registry", trace_store))

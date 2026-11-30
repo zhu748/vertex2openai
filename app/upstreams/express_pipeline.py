@@ -1157,7 +1157,8 @@ class SDKGeneration:
             if text_decoder:
                 chunk_item_call = text_decoder.restore_sdk(chunk_item_call)
             if tool_assembler:
-                chunk_item_call = tool_assembler.restore_sdk(chunk_item_call, can_discard_on_cap=can_discard_on_cap)
+                chunk_item_call = tool_assembler.restore_sdk(
+                    chunk_item_call, can_discard_on_cap=can_discard_on_cap, _lend_unchanged=True)
             num_candidates = len(
                 getattr(chunk_item_call, "candidates", None) or []
             )

@@ -91,7 +91,8 @@ class CapAssemblerIsolation(unittest.TestCase):
                 capped = self.decode(PENDING, finish=finish)
                 sibling = self.decode(PREFIX, index=1, finish="STOP").candidates[0]
                 batch = capped.model_copy(update={"candidates": [capped.candidates[0], sibling]})
-                restored = assembler.restore_sdk(batch, can_discard_on_cap=lambda index: index == 0)
+                restored = assembler.restore_sdk(batch, can_discard_on_cap=lambda index: index == 0, _lend_unchanged=True)
+                self.assertIsNot(restored, batch)
                 self.assertEqual((restored.candidates[0].finish_reason.value, restored.candidates[0].content.parts),
                                  (finish, []))
                 self.assertEqual(restored.candidates[1], sibling)
@@ -99,11 +100,45 @@ class CapAssemblerIsolation(unittest.TestCase):
                 assembler.validate_end()
 
     def test_standalone_or_witness_for_another_candidate_stays_strict(self):
-        for scope in ({}, {"can_discard_on_cap": lambda index: index == 0}):
+        for scope in ({}, {"can_discard_on_cap": lambda index: index == 0, "_lend_unchanged": True}):
             assembler = ToolStreamAssembler()
             assembler.restore_sdk(self.decode(OPEN, FRAGMENT, index=1))
             with self.assertRaises(ToolStreamError):
                 assembler.restore_sdk(self.decode(index=1, finish="MAX_TOKENS"), **scope)
+
+    def test_only_explicit_opt_in_borrows_the_exact_ordinary_wrappers(self):
+        raw = self.decode(PREFIX, finish=types.FinishReason.FINISH_REASON_UNSPECIFIED)
+        copied = ToolStreamAssembler().restore_sdk(raw, can_discard_on_cap=lambda _: True)
+        borrowed = ToolStreamAssembler().restore_sdk(raw, _lend_unchanged=True)
+        self.assertIs(borrowed, raw)
+        self.assertIsNot(copied, raw)
+        self.assertIsNot(copied.candidates[0], raw.candidates[0])
+        self.assertIsNot(copied.candidates[0].content, raw.candidates[0].content)
+        self.assertIs(copied.candidates[0].content.parts[0], raw.candidates[0].content.parts[0])
+        self.assertEqual(copied.model_dump(exclude_unset=True), borrowed.model_dump(exclude_unset=True))
+
+    def test_other_shapes_keep_the_validated_copy_path_even_after_opt_in(self):
+        class LocalPart(types.Part):
+            pass
+
+        local = self.decode(PREFIX)
+        local.candidates[0].content.parts[0] = LocalPart(text=TEXT)
+        missing = self.decode(PREFIX)
+        missing.candidates[0].content.model_fields_set.remove("parts")
+        missing_text = self.decode(PREFIX)
+        missing_text.candidates[0].content.parts[0].model_fields_set.remove("text")
+        two_candidates = self.decode(PREFIX)
+        two_candidates.candidates.extend(self.decode(PREFIX, index=1).candidates)
+        for raw in (local, missing, missing_text, two_candidates, self.decode(PREFIX, PENDING), self.decode(PREFIX, finish="STOP"),
+                    self.decode({"thoughtSignature": "AQI="}), self.decode({"text": TEXT, "functionCall": {}}),
+                    self.decode({"fileData": {"fileUri": "https://example.test/report.pdf", "mimeType": "application/pdf"}}),
+                    self.decode({"executableCode": {"language": "PYTHON", "code": "print(42)"}}),
+                    self.decode(EARLIER), self.decode()):
+            with self.subTest(parts=raw.candidates[0].model_fields_set):
+                copied = ToolStreamAssembler().restore_sdk(raw)
+                restored = ToolStreamAssembler().restore_sdk(raw, _lend_unchanged=True)
+                self.assertIsNot(restored, raw)
+                self.assertEqual(restored.model_dump(exclude_unset=True), copied.model_dump(exclude_unset=True))
 
 
 class ExpressToolCapRoutes(NativeSDKHarness):
@@ -285,6 +320,50 @@ class ExpressToolCapRoutes(NativeSDKHarness):
                     frames.append([{k: v for k, v in frame.items() if k not in ("id", "created")}
                                    for frame in events(reply)])
                 self.assertEqual(*frames)
+
+    async def test_pinned_sdk_ordinary_frames_lend_only_to_the_read_only_renderer(self):
+        self.settings["prefill_mode"] = "smart"
+        head = {
+            **result(PREFIX, finish=types.FinishReason.FINISH_REASON_UNSPECIFIED),
+            "modelVersion": MODEL, "createTime": "2026-10-12T10:00:00Z", "responseId": "provider-local-receipt",
+        }
+        records = [head, result({"text": "Checking records. ", "thought": False}),
+                   result({"text": "Reviewing figures.", "thought": True, "thoughtSignature": "CxA="}),
+                   result({"text": "Additional "}, {"text": "details."}), result(OPEN), result(FRAGMENT), result(PENDING)]
+        restore = ToolStreamAssembler.restore_sdk
+
+        def capture(observed, enabled):
+            def tracked(assembler, response, *, can_discard_on_cap=None, _lend_unchanged=False):
+                self.assertTrue(_lend_unchanged)
+                before = response.model_dump(exclude_unset=True)
+                output = restore(assembler, response, can_discard_on_cap=can_discard_on_cap, _lend_unchanged=enabled)
+                observed.append((response, before, output is response))
+                return output
+            return tracked
+
+        for api in ("chat", "claude"):
+            with self.subTest(api=api):
+                results = []
+                for enabled in (False, True):
+                    observed = []
+                    with patch.object(ToolStreamAssembler, "restore_sdk", capture(observed, enabled)):
+                        reply, trace, *delivery = await self.request_case(api, records, "MAX_TOKENS", prefill=PREFILL)
+                    self.assertEqual(trace["outcome"], "succeeded")
+                    self.assertEqual([i for i, (_, _, borrowed) in enumerate(observed) if borrowed],
+                                     [0, 1, 2] if enabled else [])
+                    self.assertEqual(len(observed), len(records) + 1)
+                    self.assertIs(type(observed[0][0].sdk_http_response), types.HttpResponse)
+                    self.assertTrue({"model_version", "response_id", "create_time"} <= observed[0][0].model_fields_set)
+                    for response, before, _ in observed:
+                        self.assertEqual(response.model_dump(exclude_unset=True), before)
+                    normalized = events(reply)
+                    for frame in normalized:
+                        frame.pop("id", None)
+                        frame.pop("created", None)
+                        if frame.get("type") == "message_start":
+                            frame["message"].pop("id", None)
+                    results.append((normalized, delivery))
+                self.assertEqual(*results)
 
     async def test_echoed_multipart_and_buffered_prefill_text_stay_strict(self):
         self.settings["prefill_mode"] = "smart"
