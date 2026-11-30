@@ -1,4 +1,4 @@
-"""A translated true stream must not estimate prose for a metered prompt block."""
+"""Translated Cookie prompt refusals retain the provider outcome and counters."""
 import json
 from contextlib import asynccontextmanager
 from unittest.mock import patch
@@ -43,11 +43,13 @@ class CookiePromptBlockUsageRoutes(SchemaRouteHarness):
         self.channel = "web_proxy"
         self.settings.update(request_diagnostics=False, retry_backoff_seconds=0, retry_jitter_seconds=0)
 
-    async def request(self, protocol, *attempts, mode="true", include_usage=True, retries=0):
+    async def request(self, protocol, *attempts, mode="true", include_usage=True, retries=0, wrapped=False,
+                      expected_status=200, provider_status=200, retry_after=None):
         stream = mode != "json"
         self.settings.update(fake_streaming=mode == "fake", retry_max=retries)
         path = "/v1/messages" if protocol == "claude" else "/v1/chat/completions"
-        payload = {"model": MODEL, "stream": stream,
+        model = f"{MODEL}-antitruncation-{'stream' if stream else 'nonstream'}" if wrapped else MODEL
+        payload = {"model": model, "stream": stream,
                    "messages": [{"role": "user", "content": "Describe the garden."}]}
         if protocol == "claude":
             payload["max_tokens"] = 48
@@ -57,11 +59,17 @@ class CookiePromptBlockUsageRoutes(SchemaRouteHarness):
 
         def wire(req):
             self.assertEqual(req.method, "POST")
-            self.assertIn("variables", json.loads(req.content))
+            variables = json.loads(req.content)["variables"]
+            private_tools = [fn["name"] for tool in variables.get("tools", [])
+                             for fn in tool.get("functionDeclarations", []) if fn["name"].startswith("v2o_emit_")]
+            self.assertEqual(len(private_tools), int(wrapped))
             records = attempts[len(sources)]
             source = PhysicalBody(b"\n".join(json.dumps(record).encode() for record in records))
             sources.append(source)
-            return httpx.Response(200, stream=source, headers={"content-type": "application/json"})
+            headers = {"content-type": "application/json"}
+            if retry_after is not None:
+                headers["Retry-After"] = retry_after
+            return httpx.Response(provider_status, stream=source, headers=headers)
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(wire)) as client:
             @asynccontextmanager
@@ -69,7 +77,7 @@ class CookiePromptBlockUsageRoutes(SchemaRouteHarness):
                 yield client
             with patch.object(cookie_delivery, "open_upstream_client", open_upstream):
                 reply = await self.client.post(path, json=payload)
-        self.assertEqual(reply.status_code, 200, reply.text[:400])
+        self.assertEqual(reply.status_code, expected_status, reply.text[:400])
         self.assertEqual([s.closes for s in sources], [1] * len(attempts))
         trace = request_registry.get(reply.headers["x-trace-id"]).snapshot()
         self.assertEqual((trace["attempts"], trace["retries"]), (len(attempts), len(attempts) - 1))
@@ -165,3 +173,73 @@ class CookiePromptBlockUsageRoutes(SchemaRouteHarness):
                     self.assertIn('"code": 429', failure.text)
                     self.assertNotIn('"usage"', failure.text)
                 self.assertEqual(trace["usage"], {})
+
+    async def test_wrapped_prompt_refusal_matches_plain_in_all_delivery_modes(self):
+        self.settings.update(anti_truncation_mode="both", usage_estimation=False)
+        neutral = envelope({"promptFeedback": {"blockReason": "BLOCKED_REASON_UNSPECIFIED"}})
+        for protocol in ("chat", "claude"):
+            cases = ([block(META)], metered(protocol)), (
+                [neutral, block(candidates=None)], metered(protocol, 0, 0)), (
+                [block({"totalTokenCount": 0}, candidates=[])], metered(protocol, 0, 0))
+            for mode in ("true", "json", "fake"):
+                for records, expected_usage in cases:
+                    with self.subTest(protocol=protocol, mode=mode, records=records):
+                        received, trace = await self.request(protocol, records, mode=mode, wrapped=True)
+                        plain, reference = await self.request(protocol, records, mode=mode)
+                        refusal = self.refusal(received, protocol, stream=mode != "json")
+                        self.assertEqual(refusal, self.refusal(plain, protocol, stream=mode != "json"))
+                        self.assertEqual(refusal[0], expected_usage)
+                        self.assertEqual((trace["outcome"], trace["usage"]),
+                                         (reference["outcome"], reference["usage"]))
+            # Same-record counts must not displace a prior cumulative snapshot.
+            prior = {"promptTokenCount": 19, "cachedContentTokenCount": 6, "totalTokenCount": 19}
+            records = [envelope({"usageMetadata": prior}), block(META)]
+            received, _ = await self.request(protocol, records, wrapped=True)
+            self.assertEqual(self.refusal(received, protocol)[0], metered(protocol, 19, 6))
+
+    async def test_wrapped_prompt_refusal_needs_unambiguous_raw_evidence(self):
+        self.settings.update(anti_truncation_mode="both", usage_estimation=False)
+        empty_candidate = envelope({"candidates": [{}]})
+        candidate_finish = envelope({"candidates": [{"finishReason": "SAFETY"}]})
+        usage_only = envelope({"usageMetadata": META})
+        independent_results = {"results": block(META)["results"] + usage_only["results"]}
+        nested_error = envelope({"error": {"code": 503, "message": "Offline provider is busy."}})
+        result_error = {"results": [{"error": {"code": 503, "message": "Offline provider is busy."}}]}
+        for protocol in ("chat", "claude"):
+            for mode in ("true", "json", "fake"):
+                cases = ([empty_candidate, block(META)], [independent_results], [candidate_finish],
+                         [usage_only], [block(META, reason="safety")], [nested_error, block(META)],
+                         [result_error, block(META)])
+                if mode != "true":
+                    cases += ([block(META), empty_candidate], [block(META), block()],
+                              [block(META), nested_error], [block(META), result_error])
+                for records in cases:
+                    with self.subTest(protocol=protocol, mode=mode, records=records):
+                        reply, _ = await self.request(protocol, records, mode=mode, wrapped=True,
+                                                      expected_status=502 if mode == "json" else 200)
+                        self.assertNotIn(TEXT, reply.text)
+                        if mode == "json":
+                            self.assertIn("抗截断", reply.json()["error"]["message"])
+                        else:
+                            events = [json.loads(line[6:]) for line in reply.text.splitlines()
+                                      if line.startswith("data: {")]
+                            if protocol == "claude":
+                                self.assertEqual(events[-1]["type"], "error")
+                                self.assertFalse(any(e["type"] == "message_stop" for e in events))
+                            else:
+                                self.assertEqual([e["error"]["code"] for e in events if "error" in e], [502])
+                                self.assertEqual(reply.text.count("data: [DONE]"), 1)
+                            self.assertFalse(any(event.get("usage") for event in events))
+
+    async def test_wrapped_whole_keeps_http_and_later_provider_errors_and_retry_after(self):
+        self.settings["anti_truncation_mode"] = "both"
+        busy_message = "Offline provider is busy."
+        busy = {"errors": [{"code": 429, "message": busy_message}]}
+        for protocol in ("chat", "claude"):
+            for provider_status, records in ((200, [block(META), busy]), (429, [busy])):
+                with self.subTest(protocol=protocol, provider_status=provider_status):
+                    reply, _ = await self.request(protocol, records, mode="json", wrapped=True, expected_status=429,
+                                                  provider_status=provider_status, retry_after="19")
+                    self.assertEqual(reply.headers["retry-after"], "19")
+                    self.assertIn(busy_message, reply.text)
+                    self.assertNotIn(TEXT, reply.text)

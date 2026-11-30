@@ -322,28 +322,34 @@ def _prompt_feedback_events(feedback: Any, usage: Any, *, preserve_parts: bool,
 
 @dataclass(frozen=True, slots=True)
 class StreamPromptBlock:
-    """Private same-record counters on an already terminal translated event."""
+    """Private evidence and same-record counters on a translated stream terminal."""
     message: str
     usage: dict[str, int]
+    before_generation: bool = False
 
 
 _MAX_PROMPT_BLOCK_COUNT = (1 << 31) - 1
 
 
-def _stream_prompt_block(data: dict, message: str) -> StreamPromptBlock | None:
-    reason = data["promptFeedback"].get("blockReason")
+def _has_no_candidates(data: dict) -> bool:
     candidates = data.get("candidates")
+    return candidates is None or type(candidates) is list and not candidates
+
+
+def _known_prompt_block(reason: Any) -> bool:
+    return type(reason) is str and reason in KNOWN_PROMPT_BLOCK_REASONS
+
+
+def _stream_prompt_block(data: dict, message: str, before_generation: bool) -> StreamPromptBlock | None:
+    reason = data["promptFeedback"].get("blockReason")
     usage = data.get("usageMetadata")
-    if (type(reason) is not str or reason not in KNOWN_PROMPT_BLOCK_REASONS
-            or candidates is not None and not (type(candidates) is list and not candidates)
-            or not isinstance(usage, dict)):
-        return None
-    # Keep only known counters within a nonnegative signed 32-bit range, not
-    # arbitrary JSON numbers or provider metadata on the terminal event.
-    counts = {camel: value for snake, camel in NATIVE_USAGE_COUNTERS.items()
-              if type(value := usage.get(camel, usage.get(snake))) is int
-              and 0 <= value <= _MAX_PROMPT_BLOCK_COUNT}
-    return StreamPromptBlock(message, counts) if counts else None
+    counts = {}
+    if _known_prompt_block(reason) and _has_no_candidates(data) and isinstance(usage, dict):
+        # Only a known nonnegative signed 32-bit counter, not arbitrary metadata.
+        counts = {camel: value for snake, camel in NATIVE_USAGE_COUNTERS.items()
+                  if type(value := usage.get(camel, usage.get(snake))) is int
+                  and 0 <= value <= _MAX_PROMPT_BLOCK_COUNT}
+    return StreamPromptBlock(message, counts, before_generation) if counts or before_generation else None
 
 
 def envelope_errors(obj: dict) -> list:
@@ -370,10 +376,28 @@ def has_pending_inline_image(obj: dict) -> bool:
 
 
 class CookieCandidateBoundary:
-    """A Cookie attempt has exactly one candidate; remember only its first finish."""
+    """Track a single candidate finish and whether a prompt block preceded generation."""
     def __init__(self, *, check_tool_ids: bool = False) -> None:
         self.finish: str | None = None
         self.tool_ids = StreamToolCallIds() if check_tool_ids else None
+        self.prompt_refused = False
+        self._awaiting_prompt_refusal = True
+
+    def observe_prompt(self, data: dict, *, isolated: bool, result_error: bool) -> None:
+        if not (self._awaiting_prompt_refusal or self.prompt_refused):
+            return
+        feedback = data.get("promptFeedback")
+        if (not _has_no_candidates(data) or (feedback is not None and type(feedback) is not dict)
+                or result_error or data.get("error") or data.get("errors")):
+            # Even an empty raw candidate shell, or a contradictory error in
+            # an unrecognized location, defeats pre-generation proof.
+            self._awaiting_prompt_refusal = self.prompt_refused = False
+            return
+        reason = feedback.get("blockReason") if feedback is not None else None
+        if reason not in (None, "", "BLOCKED_REASON_UNSPECIFIED"):
+            self.prompt_refused = self._awaiting_prompt_refusal and isolated and _known_prompt_block(reason)
+            # A duplicate or unrecognized block cannot establish fresh proof.
+            self._awaiting_prompt_refusal = False
 
     def observe(self, reason: Any, parts: list) -> None:
         finish = str(reason) if has_finish_reason(reason) else None
@@ -384,6 +408,23 @@ class CookieCandidateBoundary:
                 raise IncompleteResponseError("上游候选返回了相互矛盾的结束原因。")
         elif finish is not None:
             self.finish = finish
+
+
+def _candidate_prompt_events(data: dict, boundary: CookieCandidateBoundary, *, preserve_parts: bool,
+                             responses_output: bool, stream_prompt_usage: bool, isolated: bool,
+                             result_error: bool) -> tuple[tuple[tuple[str, Any], ...], Any]:
+    usage = data.get("usageMetadata")
+    block = _prompt_feedback_events(data.get("promptFeedback"), usage, preserve_parts=preserve_parts,
+                                    responses_output=responses_output)
+    if preserve_parts or responses_output:
+        return block, usage
+    boundary.observe_prompt(data, isolated=isolated, result_error=result_error)
+    if stream_prompt_usage and block:
+        attached = _stream_prompt_block(data, block[0][1], boundary.prompt_refused)
+        if attached is not None:
+            # True streams stop at this event, before any separate usage tail.
+            return (("blocked", attached),), None
+    return block, usage
 
 
 def _inline_wire_fields(blob: dict, *, responses_output: bool) -> tuple[str, str]:
@@ -453,24 +494,17 @@ def extract_events(obj: dict, *, preserve_parts: bool = False, strip_thoughts: b
             return
 
         data = _wire_object(result.get("data"), "data")
-        if not data:
+        result_error = bool(result.get("error"))
+        if not (data or result_error):
             continue
 
-        # 提示词级拦截（promptFeedback.blockReason）：无候选、直接被挡。
-        # 注意：batchGraphql 每个流式块都会带 blockReason=BLOCKED_REASON_UNSPECIFIED
-        # （proto 枚举默认值 = 未拦截），必须过滤掉，只透出真实拦截。
-        usage = data.get("usageMetadata")
-        if block := _prompt_feedback_events(data.get("promptFeedback"), usage, preserve_parts=preserve_parts,
-                                            responses_output=responses_output):
-            attached = (_stream_prompt_block(data, block[0][1])
-                        if stream_prompt_usage and not (preserve_parts or responses_output) else None)
-            if attached is None:
-                yield from block
-            else:
-                # True translated streams stop at this event; any separate
-                # usage tail in the same record would never be consumed.
-                yield "blocked", attached
-                usage = None
+        # batchGraphql often sends BLOCKED_REASON_UNSPECIFIED on ordinary records.
+        block, usage = _candidate_prompt_events(
+            data, boundary, preserve_parts=preserve_parts, responses_output=responses_output,
+            stream_prompt_usage=stream_prompt_usage, isolated=len(results) == 1, result_error=result_error,
+        )
+        if block:
+            yield from block
             if responses_output:
                 # This is a terminal prompt outcome; neither malformed nor
                 # well-formed candidate Parts in the same record are output.

@@ -24,6 +24,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from google.genai.types import BlockedReason
 from starlette.background import BackgroundTasks
+from starlette.requests import HTTPConnection
 from request_connection import ClientConnection
 from request_ingress import hold_ingress
 from replay_event import ReplayEvent, data_only_frame
@@ -1007,10 +1008,15 @@ async def _resumable_native(request: Request, api_key: str, model: str, action: 
                     await iterator.aclose()
 
     if new:
+        # The producer owns the final wire bytes, not the reader's original
+        # body cache, which can differ after an alias or console rewrite.
+        metadata = HTTPConnection(request.scope) if type(request) is Request else request
+        detached = DetachedRequest(metadata)
+
         async def setup():
             try:
                 response = await _passthrough_request(
-                    DetachedRequest(request), model, action, query, payload)
+                    detached, model, action, query, payload)
                 if not isinstance(response, StreamingResponse):
                     if 400 <= response.status_code <= 599:
                         hint = response_retry_after(response)

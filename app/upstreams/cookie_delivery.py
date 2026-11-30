@@ -948,6 +948,10 @@ async def _stream_attempt_frames(gen: "CookieGeneration", events: AsyncIterator,
             st.usage_meta = merge_usage_metadata(st.usage_meta, data)
         elif status == "blocked":
             st.note_block(data)
+            if gen.text_transport and type(data) is StreamPromptBlock and data.before_generation:
+                # The existing upstream stream ends at this prompt refusal. No
+                # candidate was received, so there is no private call to finish.
+                return
 
         elif status == "cookie_error":
             stats.add_error()
@@ -1215,6 +1219,7 @@ class _WholeBodyState:
     usage_meta: Optional[dict] = None
     finish_raw: Optional[str] = None
     blocked_msg: Optional[str] = None
+    prompt_refused: bool = False
     sampler: RawSampler = field(default_factory=RawSampler)
 
 
@@ -1333,6 +1338,8 @@ async def _collect_whole_body(gen: "CookieGeneration", response_text: str, text_
                 break
         events = None
     cursor = None
+    # Only use the proof after the full buffered parse can invalidate it.
+    st.prompt_refused = boundary.prompt_refused
     # 片段表立即释放：join 后它们只是全量拷贝的额外钉子。
     st.full_text = "".join(st.text_pieces)
     st.reasoning_text = "".join(st.thought_pieces)
@@ -1592,9 +1599,8 @@ async def deliver_collect_response(gen: "CookieGeneration") -> "Response":
                     content=_cookie_error_payload(st.api_error_status, st.api_error, retry_after=st.api_error_hint),
                 )
 
-            if text_decoder and not (gen.request_obj._completion_target == "responses" and st.blocked_msg):
-                # A prompt blocked before generation has no text-transport
-                # call or candidate finish for the decoder to complete.
+            if text_decoder and not (st.prompt_refused or (
+                    gen.request_obj._completion_target == "responses" and st.blocked_msg)):
                 text_decoder.validate_end()
 
             return _assemble_whole_response(gen, st)

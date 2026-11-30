@@ -1,12 +1,22 @@
 """Native retries identify the pre-rewrite request, not the normalized provider wire."""
+import asyncio
 from decimal import Decimal
+import gc
 import json
 from unittest.mock import patch
+from weakref import ref
 
 import httpx
+from starlette.requests import Request
 
+from admission import generation_limiter
+from express_fingerprint import sdk_label
+from request_ingress import ingress_budget
 from resumable import ResumableStore
+from routes import gemini_native
 from test_native_sdk_sse_keepalive import NativeSDKHarness, encoded, mime
+from test_native_sse_setup_peer_ownership import PhysicalBody, observed
+from test_replay_http_delivery import Peer
 from upstreams import native_passthrough
 
 
@@ -67,6 +77,73 @@ class NativeAliasReplayIdentity(NativeSDKHarness):
             self.assertEqual(body["tools"], [{"google_search": {}}])
         else:
             self.assertEqual(gen["imageConfig"]["imageSize"], "2K")
+
+    async def test_rewritten_generation_does_not_keep_the_departed_reader_request(self):
+        replay = gemini_native._resumable_native
+        self.settings.update(first_reply_timeout_seconds=0, resumable_disconnect_grace_seconds=10)
+        for (base, suffix), spec in zip(ALIASES, ("2.3", "2.4"), strict=True):
+            with self.subTest(alias=suffix, spec=spec):
+                alias = SCOPE + base + suffix
+                peer = Peer(f"/v1beta/models/{alias}:streamGenerateContent", query=b"alt=sse", spec=spec,
+                            headers=[(b"x-resumable", b"true")])
+                peer.body = PRECISE
+                first = PhysicalBody((b'{"error":{"code":503,"message":"Offline provider busy."}}',), gated=True)
+                wire = encoded(STOP, studio=False)
+                second = PhysicalBody((wire,))
+                opened = asyncio.Event()
+                refs = []
+                active, ingress = generation_limiter.active, tuple(ingress_budget.used)
+
+                async def observe(request, *args, **kwargs):
+                    if kwargs.get("allow_admit", True):
+                        self.assertIs(type(request), Request)
+                        refs.append(ref(request))  # No input bytes or Request stored by the observer.
+                    return await replay(request, *args, **kwargs)
+
+                async def sent(message):
+                    if message["type"] == "http.response.start":
+                        opened.set()
+
+                def provider(_request, attempt):
+                    if attempt == 1:
+                        return httpx.Response(503, stream=first, headers={"content-type": "application/json"})
+                    return httpx.Response(200, stream=second, headers=mime(False))
+
+                with (patch.object(gemini_native, "_resumable_native", observe),
+                      patch.object(native_passthrough, "SETUP_FAST_WINDOW_SECONDS", 0)):
+                    async with self.provider(provider, retries=(1, 0, 0)) as calls:
+                        task = asyncio.create_task(peer.run(sent))
+                        try:
+                            await observed(first.closing)
+                            await observed(opened)
+                            generation = peer.receipt
+                            (reader,) = refs
+                            self.assertIsNotNone(reader())
+                            await peer.drop()
+                            await asyncio.wait_for(task, 2)
+                            gc.collect()
+                            self.assertIsNone(reader())
+                            self.assertEqual((len(calls), generation_limiter.active, first.close_count), (1, active + 1, 1))
+                            self.assertFalse(first.closed.is_set())
+                            self.assertEqual(ingress_budget.used[1], ingress[1] + len(PRECISE))
+                        finally:
+                            first.release.set()
+                            if not task.done():
+                                await asyncio.wait_for(task, 2)
+                        follow = await self.post(alias, PRECISE, cursor=generation)
+                        self.assert_replay(follow, generation)
+                        self.assertEqual(follow.content, b": keep-alive\n\n" + f"id: {generation}:0\n".encode() + wire)
+                        sdk = await self.client.post(peer.scope["path"] + "?alt=sse", content=PRECISE, headers={
+                            "X-Resumable": "true", "X-Resume-Id": generation,
+                            "User-Agent": f"{sdk_label()} gl-python/3.12.14"})
+                        self.assert_replay(sdk, generation)
+                        self.assertEqual(sdk.content, b"\n\n" + wire)
+                        self.assertEqual((len(calls), first.close_count, second.close_count), (2, 1, 1))
+                        self.assert_alias_wire(calls[0], base, suffix)
+                        self.assertNotEqual(calls[0].content, PRECISE)
+                        self.assertEqual((calls[0].url, calls[0].content), (calls[1].url, calls[1].content))
+                        self.assertIn(LEFT, calls[0].content)
+                        self.assertEqual((generation_limiter.active, tuple(ingress_budget.used)), (active, ingress))
 
     async def test_original_numeric_literals_control_alias_replay(self):
         changed = PRECISE.replace(LEFT, RIGHT)
