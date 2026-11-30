@@ -502,9 +502,10 @@ class ResumableBuffer:
     async def finish(self, status: str = "done", error: str | dict | None = None,
                      payload: Optional[dict] = None, status_code: Optional[int] = None,
                      *, terminal_frame: str | ReplayEvent | None = None, retry_after: Optional[str] = None,
-                     chat_origins=()) -> None:
+                     chat_origins=()) -> bool:
+        """Report whether this call settled the buffer; a prior winner stays immutable."""
         if self.done:
-            return
+            return False
         # Account potentially large JSON outside the condition. A watchdog can
         # publish its timeout and wake waiters while counting is still in flight.
         size = 0
@@ -514,7 +515,7 @@ class ResumableBuffer:
                 size += len(retry_after)  # validated Retry-After is ASCII
         async with self._cond:
             if self.done:
-                return
+                return False
             if self._source_terminal is None or terminal_frame is not self._source_terminal:
                 self._check_write_deadline_locked()
             if terminal_frame is not None:
@@ -543,6 +544,7 @@ class ResumableBuffer:
             if chat_origins and self.status == "done" and 200 <= self.status_code < 300:
                 self._retain_chat_origins(chat_origins)
             self._settled_locked()
+            return True
 
     def _retain_chat_origins(self, batches):
         account = self._account_chat_origins

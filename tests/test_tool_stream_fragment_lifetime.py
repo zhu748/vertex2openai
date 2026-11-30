@@ -39,3 +39,35 @@ class HeaderFragmentLifetime(unittest.TestCase):
         self.assertIsNone(fc.will_continue)
         self.assertGreater(stream.bytes, start_bytes)  # Release lifetime, not the cumulative budget.
         self.assertEqual(close.function_call.partial_args[0].string_value, "✓")
+
+    def test_completed_sibling_keeps_only_its_ordered_materialized_call(self):
+        stream = ToolStreamAssembler()
+        first = call(id="summary", name="write_document", will_continue=True,
+                     partial_args=[fragment("$.text", "Summary ", continuing=True)])
+        second = call(id="detail", name="write_document", will_continue=True,
+                      partial_args=[fragment("$.sections[0].text", "项目复核", continuing=True)])
+        first.thought_signature, second.thought_signature = b"summary signature", b"detail signature"
+        self.assertEqual(parts(stream.restore_sdk(chunk(first, second))), [])
+        charged = stream.bytes
+
+        close_second = call(id="detail", will_continue=False, partial_args=[
+            fragment("$.sections[0].text", " complete"), fragment("$.file", "detail.txt")])
+        self.assertEqual(parts(stream.restore_sdk(chunk(close_second))), [])
+        pending, completed = stream.queues[0]
+        self.assertEqual(list(stream.active[0]), ["summary"])
+        self.assertTrue(pending.arguments.root)
+        self.assertFalse(completed.arguments.root)
+        self.assertEqual(completed.complete.function_call.args,
+                         {"sections": [{"text": "项目复核 complete"}], "file": "detail.txt"})
+        self.assertGreater(stream.bytes, charged)
+        charge_after_second = stream.bytes
+
+        close_first = call(id="summary", will_continue=False, partial_args=[fragment("$.text", "ready")])
+        delivered = parts(stream.restore_sdk(chunk(close_first, finish="STOP")))
+        self.assertEqual([part.function_call.id for part in delivered], ["summary", "detail"])
+        self.assertEqual([part.thought_signature for part in delivered], [b"summary signature", b"detail signature"])
+        self.assertEqual(delivered[0].function_call.args, {"text": "Summary ready"})
+        self.assertIs(delivered[1], completed.complete)
+        self.assertGreater(stream.bytes, charge_after_second)
+        self.assertEqual(stream.calls, 2)
+        stream.validate_end()

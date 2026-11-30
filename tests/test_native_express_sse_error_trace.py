@@ -9,7 +9,7 @@ from starlette.requests import ClientDisconnect
 
 from admission import generation_limiter
 from replay_event import ReplayEvent
-from request_tracking import request_registry
+from request_tracking import RequestTrace, request_registry
 import resumable
 from test_native_sdk_sse_keepalive import HEAD, PADDING, PATH, PROMPT, TAIL, NativeSDKHarness, encoded, mime
 from test_replay_http_delivery import Peer
@@ -18,9 +18,11 @@ from upstreams import native_passthrough
 
 TEXT = encoded(HEAD, studio=False)
 DETAIL = "ordinary offline quota"
+TRACE_ERROR = "上游原生流式请求失败。"
 QUOTA = {"error": {"code": 429, "message": DETAIL, "status": "RESOURCE_EXHAUSTED",
                    "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "RATE_LIMIT",
                                 "metadata": {"retryAfter": "17"}}]}}
+CANCELLED = {"error": {"code": 499, "message": "ordinary provider cancellation", "status": "CANCELLED"}}
 
 
 def event(payload):
@@ -31,9 +33,10 @@ TERMINAL = event(QUOTA)
 
 
 class GatedQuota(httpx.AsyncByteStream):
-    def __init__(self, *, slow):
+    def __init__(self, *, slow, terminal=TERMINAL):
         self.head, self.tail, self.closing, self.release, self.closed = (asyncio.Event() for _ in range(5))
         self.close_calls = 0
+        self.terminal = terminal
         if not slow:
             self.head.set()
 
@@ -41,7 +44,8 @@ class GatedQuota(httpx.AsyncByteStream):
         await self.head.wait()
         yield TEXT
         await self.tail.wait()
-        yield TERMINAL
+        if self.terminal is not None:
+            yield self.terminal
 
     async def aclose(self):
         self.close_calls += 1
@@ -60,7 +64,7 @@ class NativeExpressSSEErrorTraceTests(NativeSDKHarness):
         self.assertEqual((trace["http_status"], trace["outcome"], trace.get("error_code"), trace["connection"],
                           trace["attempts"], trace["retries"]), (200, "error", 429, connection, 1, 0))
         self.assertFalse(trace["active"])
-        self.assertEqual(trace["last_error"], DETAIL if diagnostics else "上游原生流式请求失败。")
+        self.assertEqual(trace["last_error"], DETAIL if diagnostics else TRACE_ERROR)
         self.assertEqual(sum(event["kind"] == "error" for event in trace["events"]), 2 if diagnostics else 0)
 
     async def test_raw_and_pinned_sdk_receive_same_typed_error_with_or_without_inspection(self):
@@ -190,18 +194,112 @@ class NativeExpressSSEErrorTraceTests(NativeSDKHarness):
         self.assertEqual((trace["outcome"], trace["attempts"], trace["retries"]), ("succeeded", 2, 1))
         self.assertNotIn("error_code", trace)
 
-    async def test_retained_terminal_keeps_its_buffered_outcome_without_a_direct_note(self):
-        self.settings.update(request_diagnostics=False, resumable_enabled=True)
+    async def test_retained_typed_terminal_notes_only_the_accepted_owner(self):
+        original_note = RequestTrace.note_error
+        for diagnostics in (False, True):
+            with self.subTest(diagnostics=diagnostics):
+                self.settings.update(request_diagnostics=diagnostics, resumable_enabled=True)
+                store = resumable.ResumableStore()
+                self.addAsyncCleanup(store.aclose)
+                fixed_notes = []
+
+                def note(trace, message, code=None):
+                    if message == TRACE_ERROR:
+                        fixed_notes.append((trace.id, code))
+                    original_note(trace, message, code)
+
+                with (patch.object(native_passthrough, "resumable_store", store),
+                      patch.object(RequestTrace, "note_error", note)):
+                    async with self.provider(lambda *_: httpx.Response(200, headers=mime(False),
+                                                                         content=TEXT + TERMINAL)) as requests:
+                        raw = await self.client.post(PATH + "?alt=sse", json={"contents": PROMPT},
+                                                     headers={"X-Resumable": "true"})
+                        receipt = raw.headers["x-resume-id"]
+                        buf = await store.get_exact(receipt)
+                        replay = await self.client.post(PATH + "?alt=sse", json={"contents": PROMPT}, headers={
+                            "X-Resumable": "true", "X-Resume-Id": receipt, "Last-Event-ID": f"{receipt}:0"})
+                        if buf._response_cleanup is not None:
+                            await asyncio.wait_for(asyncio.shield(buf._response_cleanup), 2)
+                self.assertEqual((raw.status_code, buf.status, buf.status_code, buf.next_seq, len(requests)),
+                                 (200, "error", 429, 2, 1))
+                self.assertEqual(json.loads(ReplayEvent(buf.events[-1]).data()), QUOTA)
+                self.assertIn("".join(buf.events).encode(), raw.content)
+                self.assertIn(buf.events[-1].encode(), replay.content)
+                self.assertNotIn(buf.events[0].encode(), replay.content)
+                self.assertEqual(replay.headers["x-resumable-replay"], "1")
+                self.assertIs(request_registry.get(raw.headers["x-trace-id"]), buf.owner_trace)
+                self.assert_error_trace(buf.owner_trace.snapshot(detail=True), diagnostics)
+                self.assertEqual(fixed_notes, [] if diagnostics else [(buf.owner_trace.id, 429)])
+                reader = request_registry.get(replay.headers["x-trace-id"]).snapshot()
+                self.assertEqual((reader["parent_id"], reader["attempts"], reader.get("error_code")),
+                                 (buf.owner_trace.id, 0, 429 if diagnostics else None))
+
+    async def check_retained_terminal(self, spec, case):
         store = resumable.ResumableStore()
         self.addAsyncCleanup(store.aclose)
-        with patch.object(native_passthrough, "resumable_store", store):
-            async with self.provider(lambda *_: httpx.Response(200, headers=mime(False),
-                                                                 content=TEXT + TERMINAL)) as requests:
-                raw = await self.client.post(PATH + "?alt=sse", json={"contents": PROMPT},
-                                             headers={"X-Resumable": "true"})
-        buf = await store.get_exact(raw.headers["x-resume-id"])
-        self.assertEqual((raw.status_code, buf.status, buf.status_code, buf.next_seq, len(requests)),
-                         (200, "error", 429, 2, 1))
-        self.assertEqual(json.loads(ReplayEvent(buf.events[-1]).data()), QUOTA)
-        trace = request_registry.get(raw.headers["x-trace-id"]).snapshot()
-        self.assertNotIn("error_code", trace)
+        terminal = CANCELLED if case == "cancelled" else QUOTA
+        stream = GatedQuota(slow=False, terminal=None if case == "eof" else event(terminal))
+        peer = Peer(PATH, query=b"alt=sse", payload={"contents": PROMPT}, spec=spec,
+                    headers=[(b"x-resumable", b"true")])
+        text_sent, finish_pending, finish_allowed = (asyncio.Event() for _ in range(3))
+        finish = resumable.ResumableBuffer.finish
+        text_data = ReplayEvent(TEXT.decode()).data().encode()
+
+        async def send(message):
+            if text_data in message.get("body", b""):
+                text_sent.set()
+
+        async def gate_finish(buf, *args, **kwargs):
+            if case == "competing":
+                finish_pending.set()
+                await finish_allowed.wait()
+            return await finish(buf, *args, **kwargs)
+
+        base = generation_limiter.active
+        with (patch.object(native_passthrough, "resumable_store", store),
+              patch.object(resumable.ResumableBuffer, "finish", gate_finish)):
+            async with self.provider(lambda *_: httpx.Response(200, headers=mime(False), stream=stream)) as requests:
+                task = asyncio.create_task(peer.run(send))
+                try:
+                    await asyncio.wait_for(text_sent.wait(), 2)
+                    buf = await store.get_exact(peer.receipt)
+                    stream.tail.set()
+                    await asyncio.wait_for(stream.closing.wait(), 2)
+                    self.assertEqual((buf.status, buf.next_seq, generation_limiter.active), ("running", 1, base + 1))
+                    self.assertNotIn("error_code", self.peer_trace(peer))
+                    stream.release.set()
+                    if case == "competing":
+                        await asyncio.wait_for(finish_pending.wait(), 2)
+                        self.assertEqual(buf.next_seq, 2)
+                        # Equal status is not proof that the typed relay won settlement.
+                        self.assertTrue(await finish(buf, "error", error="prior settled result", status_code=429))
+                        finish_allowed.set()
+                    await asyncio.wait_for(task, 2)
+                    if buf._response_cleanup is not None:
+                        await asyncio.wait_for(asyncio.shield(buf._response_cleanup), 2)
+                finally:
+                    stream.tail.set()
+                    stream.release.set()
+                    finish_allowed.set()
+                    if not task.done():
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            self.assertEqual((len(requests), stream.close_calls, generation_limiter.active), (1, 1, base))
+        self.assertTrue(stream.closed.is_set())
+        expected_code = 502 if case == "eof" else terminal["error"]["code"]
+        self.assertEqual((buf.status, buf.status_code, buf.next_seq), ("error", expected_code, 2))
+        error = json.loads(ReplayEvent(buf.events[-1]).data())
+        trace = self.peer_trace(peer)
+        if case == "eof":
+            self.assertEqual(error["error"]["code"], 502)
+        else:
+            self.assertEqual(error, terminal)
+        self.assertEqual(trace.get("error_code"), 429 if case == "accepted" else None)
+        self.assertEqual(trace["outcome"], "cancelled" if case == "cancelled" else "error")
+
+    async def test_retained_owner_waits_for_physical_close_and_requires_its_own_typed_settlement(self):
+        self.settings.update(request_diagnostics=False, resumable_enabled=True, first_reply_timeout_seconds=2)
+        for spec in ("2.3", "2.4"):
+            for case in ("accepted", "competing", "eof", "cancelled"):
+                with self.subTest(spec=spec, case=case):
+                    await self.check_retained_terminal(spec, case)

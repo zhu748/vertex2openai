@@ -41,7 +41,7 @@ from response_validation import FINISH_CONTENT_FILTER, IncompleteResponseError, 
 from admission import (count_slow_setup_failure, GenerationCapacityError, limit_generation, ManagedStreamingResponse,
                        run_with_image_limit, SETUP_FAST_WINDOW_SECONDS)
 from logger import stats
-from request_tracking import configure as track_configure, current_trace, upstream_attempt, upstream_chunk
+from request_tracking import RequestTrace, configure as track_configure, current_trace, upstream_attempt, upstream_chunk
 from native_sse import NativeSSEDeadlineReceipt, NativeSSEReceiptResponse
 from native_thinking import native_destination_fields
 from native_signature_fallback import (fallback_supported, missing_signature_error,
@@ -292,8 +292,8 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
     deadline = note_retry_deadline(fastapi_request, started_at + request_timeout_seconds())
     # Only the creating retained native producer carries its cutoff and
     # retirement authority, not a direct request or a later replay reader.
-    retained_setup_owner = (vars(fastapi_request).get("_native_retained_setup_owner")
-                            if type(fastapi_request) is DetachedRequest else None)
+    detached_fields = vars(fastapi_request) if type(fastapi_request) is DetachedRequest else {}
+    retained_setup_owner = detached_fields.get("_native_retained_setup_owner")
     manager = fastapi_request.app.state.express_key_manager
     if manager.get_total_keys() == 0:
         return _native_error(
@@ -541,7 +541,8 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
                 model=model, started_at=started_at,
                 state=stream_state if stream_state is not None else None,
                 data_only=direct_sse and _sdk_native_data_only_view(fastapi_request),
-                connection=ClientConnection.for_request(fastapi_request) if direct_sse else None)
+                connection=ClientConnection.for_request(fastapi_request) if direct_sse else None,
+                retained_provider_error=detached_fields.get("_native_retained_provider_error"))
 
         # 错误（或非流式响应）：缓冲 body 再透传，顺带供钉定失败判定
         status, ctype, headers, body = await _buffered_upstream_result(upstream)
@@ -593,6 +594,26 @@ class NativeStreamError(RuntimeError):
         self.code = code if isinstance(code, int) and 400 <= code <= 599 else 502
         self.provider_code = code if type(code) is int and 400 <= code <= 599 else None
         super().__init__(str(error))
+
+
+class _RetainedProviderError:
+    """One pending typed status, private to the creating native relay and pump."""
+
+    __slots__ = ("code",)
+
+    def __init__(self):
+        self.code: int | None = None
+
+    def take(self) -> int | None:
+        code, self.code = self.code, None
+        return code
+
+
+def _note_native_sse_provider_error(trace: RequestTrace | None, code: int) -> None:
+    if trace is not None:
+        with trace._lock:
+            if trace.data["outcome"] != "error" or trace.data.get("error_code") != code:
+                trace.note_error("上游原生流式请求失败。", code)
 
 
 class _NativeStreamState:
@@ -789,7 +810,8 @@ def _native_body_usage(body: bytes) -> Optional[dict]:
 async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, deadline: float=None, source: Optional[AsyncIterator]=None,
                         model: str = "", started_at: Optional[float] = None,
                         state: Optional[_NativeStreamState] = None, data_only: bool = False,
-                        connection: ClientConnection | None = None) -> StreamingResponse:
+                        connection: ClientConnection | None = None,
+                        retained_provider_error: _RetainedProviderError | None = None) -> StreamingResponse:
     """把上游 SSE（或 JSON array 流）以解压后的字节转发给客户端。
 
     用 aiter_bytes()（透明解压）：上游可能按我们的 accept-encoding
@@ -874,14 +896,14 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
             await _close_upstream(upstream)
         if error_frame is not None:
             if (provider_code is not None and connection is not None and not connection.closed
-                    and connection.delivery_possible and (trace := current_trace.get()) is not None):
+                    and connection.delivery_possible):
                 # Offer the known terminal only after cleanup. No extra payload
                 # inspection or claim of a successful write to the peer.
-                with trace._lock:
-                    if trace.data["outcome"] != "error" or trace.data.get("error_code") != provider_code:
-                        trace.note_error("上游原生流式请求失败。", provider_code)
+                _note_native_sse_provider_error(current_trace.get(), provider_code)
             if receipt is not None and deadline_message is not None:
                 receipt.stage(error_frame, deadline_message)
+            if retained_provider_error is not None and provider_code is not None:
+                retained_provider_error.code = provider_code
             yield error_frame
 
     async def cleanup():
@@ -1070,9 +1092,14 @@ async def _resumable_native(request: Request, api_key: str, model: str, action: 
                 error = event.error()
                 if error:
                     code = error.get("code") if isinstance(error, dict) else None
-                    await buf.finish("error", error=error, status_code=(
+                    provider_code = provider_error.take()
+                    accepted = await buf.finish("error", error=error, status_code=(
                         code if isinstance(code, int) and 400 <= code <= 599 else 502))
                     terminal_error = buf.status == "error" and buf.status_code != 499
+                    # A matching wire code alone could come from a local error;
+                    # only this pump's accepted, non-cancelled provider terminal counts.
+                    if accepted and terminal_error and type(code) is int and code == provider_code:
+                        _note_native_sse_provider_error(buf.owner_trace, code)
                     return
             await buf.finish()
         except (asyncio.CancelledError, TimeoutError):
@@ -1096,6 +1123,7 @@ async def _resumable_native(request: Request, api_key: str, model: str, action: 
         metadata = HTTPConnection(request.scope) if type(request) is Request else request
         detached = DetachedRequest(metadata)
         detached._native_retained_setup_owner = (buf.deadline_monotonic, ref(buf))
+        provider_error = detached._native_retained_provider_error = _RetainedProviderError()
 
         async def setup():
             try:

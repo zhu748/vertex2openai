@@ -310,6 +310,9 @@ class ToolStreamAssembler:
             _complete_arguments(complete)
             call.complete = call.part.model_copy(update={"function_call": complete})
             del active[complete.id or None]
+            # A finished sibling may still wait behind an open call. Keep its
+            # materialized result, but not the source fragments used to build it.
+            call.arguments.root.clear()
 
     def restore_sdk(self, response: Any, *, can_discard_on_cap: Callable[[int], bool] | None = None,
                     _lend_unchanged: bool = False) -> Any:
