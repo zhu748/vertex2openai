@@ -1083,18 +1083,40 @@ async def _resumable_native(request: Request, api_key: str, model: str, action: 
         terminal_error = False
         try:
             async for frame in response.body_iterator:
-                text = frame.decode("utf-8") if isinstance(frame, bytes) else frame
-                event = ReplayEvent(text)
-                if not event.has_data:
-                    continue
-                if await buf.append(buf.event_frame(event)) is None:
-                    return
-                error = event.error()
+                event = ReplayEvent(frame.decode("utf-8") if isinstance(frame, bytes) else frame)
+                terminal_frame = None
+                try:
+                    if not event.has_data:
+                        continue
+                    expected = provider_error.code
+                    atomic_provider = expected is not None and expected != 499
+                    if atomic_provider and buf.done:
+                        return
+                    error = event.error() if atomic_provider else None
+                    if isinstance(error, dict):
+                        parsed = error.get("code")
+                        if type(parsed) is int and parsed == expected:
+                            # The deadline must not publish a second terminal
+                            # between buffering this error and settling it.
+                            terminal_frame = event
+                    if terminal_frame is None:
+                        if await buf.append(buf.event_frame(event)) is None:
+                            return
+                        if not atomic_provider:
+                            error = event.error()
+                finally:
+                    # The accepted numbered receipt is separate. Neither the
+                    # next read nor cleanup needs this temporary parsing view.
+                    del event
                 if error:
                     code = error.get("code") if isinstance(error, dict) else None
                     provider_code = provider_error.take()
-                    accepted = await buf.finish("error", error=error, status_code=(
-                        code if isinstance(code, int) and 400 <= code <= 599 else 502))
+                    try:
+                        accepted = await buf.finish("error", error=error, status_code=(
+                            code if isinstance(code, int) and 400 <= code <= 599 else 502),
+                            terminal_frame=terminal_frame)
+                    finally:
+                        del terminal_frame
                     terminal_error = buf.status == "error" and buf.status_code != 499
                     # A matching wire code alone could come from a local error;
                     # only this pump's accepted, non-cancelled provider terminal counts.

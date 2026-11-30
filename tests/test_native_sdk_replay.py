@@ -1,6 +1,7 @@
 """Pinned Python SDK buffered replay over in-process ASGI and offline providers."""
 import asyncio
 import json
+import weakref
 from typing import ClassVar
 from unittest.mock import patch
 
@@ -49,6 +50,61 @@ class NativeSDKReplay(NativeSDKHarness):
             return await client.post(PATH + "?" + query,
                                      headers={"x-goog-api-key": "test-key", "content-type": "application/json",
                                               **headers}, content=request.content)
+
+    async def test_numbered_receipt_does_not_hold_unnumbered_event_during_next_read(self):
+        head, tail = (encoded(event, studio=False) for event in (HEAD, TAIL))
+        waiting, release, sent = (asyncio.Event() for _ in range(3))
+        refs, closes = [], []
+
+        class PhysicalBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield head
+                waiting.set()
+                await release.wait()
+                yield tail
+
+            async def aclose(self):
+                closes.append(True)
+
+        class ObservedEvent(native_passthrough.ReplayEvent):
+            def __init__(self, raw):
+                super().__init__(raw)
+                if raw == head.decode():
+                    refs.append(weakref.ref(self))
+
+        async def observe(message):
+            if head in message.get("body", b""):
+                sent.set()
+
+        peer = Peer(PATH, query=b"alt=sse", payload={"contents": PROMPT}, headers=[(b"x-resumable", b"true")])
+        with patch.object(native_passthrough, "ReplayEvent", ObservedEvent):
+            async with self.provider(lambda *_: httpx.Response(200, headers=mime(False), stream=PhysicalBody())) as requests:
+                sender = asyncio.create_task(peer.run(observe))
+                try:
+                    await asyncio.wait_for(asyncio.gather(waiting.wait(), sent.wait()), 2)
+                    buf = await self.store.get_exact(peer.receipt)
+                    numbered = f"id: {buf.id}:0\n".encode() + head
+                    self.assertEqual((len(requests), len(closes), buf.next_seq, buf.done), (1, 0, 1, False))
+                    self.assertEqual((buf.events[0].encode(), self.store._bytes_used), (numbered, len(numbered)))
+                    self.assertEqual(len(refs), 1)
+                    self.assertIsNone(refs[0]())
+
+                    release.set()
+                    await asyncio.wait_for(sender, 2)
+                    numbered_tail = f"id: {buf.id}:1\n".encode() + tail
+                    self.assertEqual(b"".join(message.get("body", b"") for message in peer.messages),
+                                     self.RAW_PING + numbered + numbered_tail)
+                    replay = await self.raw_reader(requests[0], {"X-Resumable": "true", "X-Resume-Id": buf.id,
+                                                   "Last-Event-ID": f"{buf.id}:0"})
+                    self.assertEqual((replay.status_code, replay.headers["x-resumable-replay"], replay.content),
+                                     (200, "1", self.RAW_PING + numbered_tail))
+                    self.assertEqual((len(requests), len(closes), self.store._bytes_used),
+                                     (1, 1, len(numbered) + len(numbered_tail)))
+                finally:
+                    release.set()
+                    if not sender.done():
+                        sender.cancel()
+                    await asyncio.gather(sender, return_exceptions=True)
 
     async def test_sdk_opt_in_and_explicit_offsets_preserve_the_standard_numbered_receipt(self):
         # Include upstream controls next to genuine typed fields. The selected
