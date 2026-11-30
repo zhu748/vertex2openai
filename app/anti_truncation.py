@@ -58,14 +58,16 @@ class TextTransport:
     mode: str
     native_stream: bool = False
     client_tool_names: frozenset[str] = frozenset()
+    preserve_exact_empty_thought: bool = False
 
     def decoder(self, *, allow_empty_incomplete=False):
-        return TextDecoder(self.tool_name, self.client_tool_names, allow_empty_incomplete=allow_empty_incomplete)
+        return TextDecoder(self.tool_name, self.client_tool_names, allow_empty_incomplete=allow_empty_incomplete,
+                           preserve_exact_empty_thought=self.preserve_exact_empty_thought)
 
 
 def prepare_transport(request, base_model: str, settings: dict, *,
                       search: bool = False, native_stream: bool = False,
-                      prefill: bool = False):
+                      prefill: bool = False, preserve_exact_empty_thought: bool = False):
     """Called AFTER console injection/prefill so synthetic tools cannot disable them.
 
     Only an enabled model suffix opts in. Neither console defaults nor the
@@ -132,12 +134,19 @@ def prepare_transport(request, base_model: str, settings: dict, *,
     history = any(m.tool_calls or m.role == "tool" for m in request.messages)
     incremental = bool(native_stream and request.stream and mode == "stream"
                        and not request.tools and not history and supports_argument_stream(base_model))
-    transport = TextTransport(name, mode, incremental, frozenset(names))
+    transport = TextTransport(name, mode, incremental, frozenset(names),
+                              preserve_exact_empty_thought=preserve_exact_empty_thought)
     print(f"🛡️ [抗截断] {base_model} | {mode} | "
           f"{'原生增量参数流' if incremental else '完整函数参数还原'}。")
     return request.model_copy(update={"messages": messages,
                                       "tools": [*(request.tools or []), tool],
                                       "tool_choice": choice}), transport
+
+
+def _exact_signed_empty_thought(part: types.Part) -> bool:
+    return (type(part) is types.Part and part.model_fields_set == {"text", "thought", "thought_signature"}
+            and type(part.text) is str and part.text == "" and part.thought is True
+            and type(part.thought_signature) is bytes)
 
 
 class TextDecoder:
@@ -147,8 +156,10 @@ class TextDecoder:
     when a synthetic call follows. Genuine tool calls and thoughts pass through.
     No upstream signatures from a synthetic call are attached to rewritten text.
     """
-    def __init__(self, tool_name: str, client_tool_names=None, *, allow_empty_incomplete=False):
+    def __init__(self, tool_name: str, client_tool_names=None, *, allow_empty_incomplete=False,
+                 preserve_exact_empty_thought: bool = False):
         self.response_owner = ResponsesTextCallOwner(tool_name) if allow_empty_incomplete else None
+        self.preserve_exact_empty_thought = preserve_exact_empty_thought
         self.tool_name = tool_name
         self.client_tool_names = client_tool_names
         self.seen = False
@@ -295,9 +306,11 @@ class TextDecoder:
                         elif not self.response_owner:
                             self.pending_text.append(part)
                 elif (not part.text and part.thought_signature and self.last_call_owned
-                      and not (self.response_owner and part.thought is True and part.text == "")):
+                      and not (self.response_owner and part.thought is True and part.text == "")
+                      and not (self.preserve_exact_empty_thought and self.closed and _exact_signed_empty_thought(part))):
                     # A bare late signature can belong to the private call. An
-                    # explicit empty thought is a different typed carrier.
+                    # explicit empty thought can keep its own Part; Chat needs
+                    # an exact shape and a completed private call to tell them apart.
                     continue
                 else:
                     if self.response_owner and part.thought is True and part.text and not part.text.isspace():

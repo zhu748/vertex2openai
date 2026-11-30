@@ -157,6 +157,81 @@ class ChatNativeToolSignatures(SchemaRouteHarness):
                             call, = msg["tool_calls"]
                             self.assertEqual(call["extra_content"]["google"]["thought_signature"], b64(CALL_BYTES))
 
+    async def test_private_text_keeps_a_separate_explicit_signed_empty_thought_on_exact_echo(self):
+        self.settings["anti_truncation_mode"] = "both"
+        name, ident = "v2o_emit_fixture", "city-tool-with-empty-thought"
+        private = {"functionCall": {"id": "private", "name": name, "args": {"content": "decoded"}},
+                   "thoughtSignature": b64(b"private text call")}
+        bare = {"thoughtSignature": b64(b"private late signature")}
+        thought = {"text": "Reviewing parks.", "thought": True, "thoughtSignature": b64(b"ordinary thought")}
+        empty = {"text": "", "thought": True, "thoughtSignature": b64(b"empty ordinary thought")}
+        real = provider_call(ident, CALL_BYTES)
+        with patch.object(anti_truncation.secrets, "token_hex", return_value="fixture"):
+            for self.channel in ("api_key", "web_proxy"):
+                for alias, stream in (("stream", False), ("stream", True), ("nonstream", True)):
+                    with self.subTest(channel=self.channel, alias=alias, stream=stream):
+                        path, body = _request("openai", "auto", stream=stream)
+                        body["model"] = MODEL + "-antitruncation-" + alias
+                        reply = await self.post(path, body, [private, bare, thought, empty, real])
+                        for hidden in (name, private["thoughtSignature"], bare["thoughtSignature"]):
+                            self.assertNotIn(hidden, reply.text)
+                        msg = exact_message(reply, stream)
+                        self.assertEqual((msg["content"], msg["reasoning_content"]), ("decoded", thought["text"]))
+                        call, = msg["tool_calls"]
+                        self.assertEqual((call["id"], call["extra_content"]["google"]["thought_signature"]),
+                                         (ident, real["thoughtSignature"]))
+                        google = msg["extra_content"]["google"]
+                        self.assertEqual(google["ordinary_parts"], [
+                            {"kind": "text", "text": "decoded"},
+                            *({"kind": "thought", "text": part["text"], "thought_signature": part["thoughtSignature"]}
+                              for part in (thought, empty)),
+                        ])
+                        self.assertEqual(google["part_order"], [
+                            *({"type": "ordinary", "index": index} for index in range(3)),
+                            {"type": "tool_call", "index": 0},
+                        ])
+                        parts = await self.echo_wire(path, body, "openai", msg, ident)
+                        # The SDK serializes bytes with the Base64URL alphabet.
+                        replayed = [{**part, "thoughtSignature": b64(base64.urlsafe_b64decode(part["thoughtSignature"]))}
+                                    if "thoughtSignature" in part else part for part in parts]
+                        self.assertEqual(replayed, [{"text": "decoded"}, thought, empty, real])
+                        sent = self.sent[0].get("variables", self.sent[0])
+                        result, = (part for turn in sent["contents"] for part in turn["parts"] if "functionResponse" in part)
+                        self.assertEqual(result, {"functionResponse": {
+                            "id": ident, "name": real["functionCall"]["name"], "response": {"result": "OK"},
+                        }})
+
+    async def test_chat_empty_thought_extension_does_not_change_buffered_claude_order(self):
+        self.settings["anti_truncation_mode"] = "both"
+        self.channel = "api_key"
+        name = "v2o_emit_fixture"
+        private = {"functionCall": {"id": "private", "name": name, "args": {"content": "Checking both cities."}}}
+        empty = {"text": "", "thought": True, "thoughtSignature": b64(b"separate empty thought")}
+        first, second = (provider_call(f"city-{n}", bytes([n])) for n in (1, 2))
+
+        def tool(part):
+            call = part["functionCall"]
+            return {"type": "tool_use", "id": call["id"], "name": call["name"], "input": call["args"]}
+
+        with patch.object(anti_truncation.secrets, "token_hex", return_value="fixture"):
+            for alias, fake in (("stream", True), ("nonstream", False)):
+                self.settings["fake_streaming"] = fake
+                for omitted in (False, True):
+                    with self.subTest(alias=alias, omitted=omitted):
+                        path, body = _request("claude", "auto", stream=True)
+                        body["model"] = MODEL + "-antitruncation-" + alias
+                        if omitted:
+                            body["thinking"] = {"type": "enabled", "budget_tokens": 1024, "display": "omitted"}
+                        reply = await self.post(path, body, [first, private, empty, second])
+                        events = read_events(reply.text)
+                        self.assertEqual(reconstruct(self, events), [
+                            tool(first), {"type": "text", "text": "Checking both cities."}, tool(second),
+                        ])
+                        self.assertEqual((events[-2]["delta"]["stop_reason"], events[-1]["type"]),
+                                         ("tool_use", "message_stop"))
+                        for hidden in (name, first["thoughtSignature"], empty["thoughtSignature"], second["thoughtSignature"]):
+                            self.assertNotIn(hidden, reply.text)
+
     async def test_unmarked_missing_chat_and_untouched_native_input_keep_their_existing_policies(self):
         call = provider_call("no-hosted-part")
         for self.channel in ("api_key", "web_proxy"):

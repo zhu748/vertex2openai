@@ -8,6 +8,11 @@ from starlette.requests import ClientDisconnect
 from stream_cleanup import await_owned_close
 
 
+# Private ASGI scope marker, only while dispatching the initial retained JSON
+# reader's own known-disconnected response. Never part of an HTTP message.
+RETAINED_JSON_READER_DISCONNECT = "_retained_json_reader_disconnect"
+
+
 class BodyTooLargeError(HTTPException):
     """请求体字节数超过调用方设定的上限（在 receive 层边读边计数抛出）。
 

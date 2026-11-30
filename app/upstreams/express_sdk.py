@@ -254,6 +254,9 @@ class ExpressSDKUpstream(BaseUpstream):
             request_obj, profile, generation_policy
         )
 
+        # Only Chat exposes this exact Part extension. Claude's shared SDK
+        # adapter must retain its existing buffered block ordering.
+        matched_route = getattr(fastapi_request, "scope", {}).get("route")
         request_obj, text_transport = prepare_transport(
             request_obj,
             base_model_name,
@@ -261,6 +264,7 @@ class ExpressSDKUpstream(BaseUpstream):
             search=is_grounded_search,
             native_stream=not app_state.get_setting("fake_streaming", False),
             prefill=prefill_active or bool(prefill_text),
+            preserve_exact_empty_thought=getattr(matched_route, "path", None) == "/v1/chat/completions",
         )
         gen_config_dict = create_generation_config(request_obj, settings=search_settings)
         # The translated endpoint owns this terminal and output budget. Do not

@@ -6,7 +6,7 @@ from request_validation import validate_model_response_format, validate_openai_a
 from schema_validation import SchemaValidationError, preflight_schema_contracts, validate_openai_tool_strictness
 from starlette.background import BackgroundTask, BackgroundTasks
 from starlette.requests import ClientDisconnect
-from request_connection import ClientConnection
+from request_connection import ClientConnection, RETAINED_JSON_READER_DISCONNECT
 from signature_origin import ChatOriginDelivery, bind_signature_origins
 from models import OpenAIRequest
 from tool_policy import validate_model_tool_choice, validate_parallel_tool_calls
@@ -280,15 +280,35 @@ def _delivery_ack(buf, connection, *, full_chat_reply=False):
     return BackgroundTask(buf.acknowledge_http_send, connection, full_chat_reply=full_chat_reply)
 
 
-async def _read_while_connected(connection, operation, headers):
+class _RetainedJSONReaderDisconnect(JSONResponse):
+    def __init__(self, connection, **options):
+        super().__init__(**options)
+        self.connection = connection
+
+    async def __call__(self, scope, receive, send):
+        state = scope.get("state", {})
+        if state.get("client_connection") is self.connection and self.connection.disconnected:
+            state[RETAINED_JSON_READER_DISCONNECT] = self.connection
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                state.pop(RETAINED_JSON_READER_DISCONNECT, None)
+        else:
+            await super().__call__(scope, receive, send)
+
+
+async def _read_while_connected(connection, operation, headers, *, initial_retained_json=False):
     """Cancel only this reader's wait/render; leave the detached generation alone."""
     if connection is None:
         return await operation()
     try:
         return await connection.while_connected(operation)
     except ClientDisconnect:
-        return JSONResponse(status_code=499, headers=headers, content=create_openai_error_response(
+        options = dict(status_code=499, headers=headers, content=create_openai_error_response(
             499, "客户端已断开连接，可重发请求续接。", "client_closed_request"))
+        if initial_retained_json and connection.disconnected:
+            return _RetainedJSONReaderDisconnect(connection, **options)
+        return JSONResponse(**options)
 
 
 async def _json_from_buffer(request, buf, *, replay: bool):
@@ -312,7 +332,7 @@ async def _json_from_buffer(request, buf, *, replay: bool):
                                            headers=result_headers,
                                            background=_delivery_ack(buf, connection, full_chat_reply=True))
 
-    return await _read_while_connected(connection, read_response, headers)
+    return await _read_while_connected(connection, read_response, headers, initial_retained_json=not replay)
 
 
 async def _resumable_json(fastapi_request: Request, request_obj: OpenAIRequest, api_key: str):

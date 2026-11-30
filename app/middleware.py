@@ -6,7 +6,7 @@ import re
 import anyio
 import console_auth
 from generation_policy import generation_settings_scope
-from request_connection import BodyTooLargeError, ClientConnection, ConnectionReceiver
+from request_connection import BodyTooLargeError, ClientConnection, ConnectionReceiver, RETAINED_JSON_READER_DISCONNECT
 from request_errors import (MAX_GENERATION_BODY_BYTES, MAX_RESPONSES_REQUEST_BYTES, body_too_large_response,
                             declared_body_exceeds, ingress_error_response)
 from request_ingress import IngressError, IngressReceive, current_ingress, early_generation_auth
@@ -298,7 +298,12 @@ class StatsMiddleware:
                 if message["status"] >= 400:
                     stats.add_error()
                     error_counted = True
-                    trace.fail(f"HTTP {message['status']}", message["status"])
+                    # This reader's local disconnect is not an error from the
+                    # independently running generation sharing its trace.
+                    if not (message["status"] == 499 and path == "/v1/chat/completions"
+                            and scope["state"].pop(RETAINED_JSON_READER_DISCONNECT, None) is connection
+                            and connection.disconnected):
+                        trace.fail(f"HTTP {message['status']}", message["status"])
             try:
                 await receiver.forward_send(send, message)
             except BaseException:
