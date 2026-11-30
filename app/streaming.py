@@ -238,6 +238,13 @@ def _frame_bytes(buffer: bytearray, start: int, end: int) -> bytes:
         return frame.tobytes()
 
 
+def _drain_frame(buffer: bytearray, start: int, end: int) -> bytes:
+    """Take an owned frame before releasing its fully consumed staging buffer."""
+    frame = _frame_bytes(buffer, start, end)
+    buffer.clear()
+    return frame
+
+
 class ByteBoundedQueue:
     """Backpressure on both item count and retained frame bytes.
 
@@ -327,6 +334,14 @@ async def sse_frames(source: AsyncIterable, max_frame_bytes: int=64 * 1024 * 102
                 end = match.end()
                 if end - start > max_frame_bytes:
                     raise IncompleteResponseError("上游 SSE 事件超过字节上限。")
+                if end == len(buffer) and end - start >= 64 * 1024:
+                    # No pending suffix. Release the large mutable copy before
+                    # a slow downstream send, without holding the owned frame
+                    # in a generator local during source cleanup.
+                    frame_start = start
+                    start = scan = 0
+                    yield _drain_frame(buffer, frame_start, end)
+                    break
                 yield _frame_bytes(buffer, start, end)
                 start = end
                 scan = start

@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 import request_tracking as tracking
+import streaming
 from response_validation import IncompleteResponseError
 from streaming import sse_frames
 
@@ -77,6 +78,61 @@ class WireFramingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(StopAsyncIteration):
             await anext(events)
         self.assertEqual(saved, large)
+
+    async def test_large_drained_staging_is_empty_while_reader_and_close_wait(self):
+        head, end = b'data: {"text":"', b'"}\r\n\r\n'
+        large = head + b"x" * (64 * 1024 - len(head) - len(end)) + end
+        small = b": upstream is ready\n\n"
+        tail = b'data: {"text":"finished"}\n\n'
+        parts = (small + large[:4096], large[4096:-1], large[-1:])
+        frame_bytes = streaming._frame_bytes
+        for abandon in (False, True):
+            with self.subTest(abandon=abandon):
+                reading_tail, closing, release = (asyncio.Event() for _ in range(3))
+                staged = []
+
+                async def source():
+                    try:
+                        for fragment in parts:
+                            yield fragment
+                        reading_tail.set()
+                        yield tail
+                    finally:
+                        closing.set()
+                        await release.wait()
+
+                def observe(buffer, start, end):
+                    if end - start == len(large):
+                        self.assertGreater(start, 0)  # owned slice, not bytes(buffer)
+                        staged.append(buffer)
+                    return frame_bytes(buffer, start, end)
+
+                events = sse_frames(source(), max_frame_bytes=len(large))
+                closer = None
+                try:
+                    with mock.patch.object(streaming, "_frame_bytes", side_effect=observe):
+                        self.assertEqual(await anext(events), small)
+                        self.assertEqual(await anext(events), large)
+                    self.assertFalse(reading_tail.is_set())
+                    self.assertEqual(len(staged), 1)
+                    self.assertEqual(len(staged[0]), 0, "staged bytes held across backpressure")
+                    if not abandon:
+                        self.assertEqual(await anext(events), tail)
+                    closer = asyncio.create_task(events.aclose())
+                    await asyncio.wait_for(closing.wait(), 2)
+                    self.assertFalse(closer.done())
+                    self.assertEqual(reading_tail.is_set(), not abandon)
+                    if abandon:
+                        self.assertEqual(len(staged[0]), 0, "staged bytes held across close")
+                finally:
+                    release.set()
+                    if closer is not None:
+                        await asyncio.wait_for(closer, 2)
+                    else:
+                        await events.aclose()
+
+        with self.assertRaisesRegex(IncompleteResponseError, "超过字节上限"):
+            _ = [event async for event in sse_frames(chunks(parts), max_frame_bytes=len(large) - 1)]
 
     async def test_single_crlf_is_not_a_blank_line(self):
         with self.assertRaises(IncompleteResponseError):
