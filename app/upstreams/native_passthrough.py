@@ -18,6 +18,7 @@ from functools import partial
 from typing import Any, AsyncIterator, Iterable, Optional
 
 from urllib.parse import parse_qs
+from weakref import ReferenceType, ref
 
 import anyio
 import httpx
@@ -72,9 +73,11 @@ from upstreams.native_catalog import (
 _PROMPT_BLOCK_REASONS = frozenset(reason.value for reason in BlockedReason
                                   if reason is not BlockedReason.BLOCKED_REASON_UNSPECIFIED)
 _UPSTREAM_TIMEOUT = httpx.Timeout(connect=30.0, read=600.0, write=60.0, pool=10.0)
-# The audited client parser treats non-data SSE lines as JSON. This is a
-# client-version match, not the server's installed SDK version or an identity.
-_DATA_ONLY_PYTHON_SDK = "google-genai-sdk/2.31.0"
+# Only the audited Python SDK version and its emitted chat/AFC usage labels.
+# This selects a reader format, not an identity or a server SDK version.
+_DATA_ONLY_PYTHON_SDK_LABELS = frozenset(
+    f"google-genai-sdk/2.31.0{suffix}" for suffix in ("", "+chat", "+afc", "+afc+chat")
+)
 _PYTHON_RUNTIME_LABEL = re.compile(r"gl-python/[0-9]+\.[0-9]+\.[0-9]+(?:(?:a|b|rc)[0-9]+)?\+?")
 
 
@@ -238,9 +241,18 @@ async def _run_admitted_native_attempt(
     return await operation_factory()
 
 
-def _retained_setup_checkpoint(deadline: float | None, *, key_attempts: int = 0) -> None:
-    if deadline is None:
+_RetainedSetupOwner = tuple[float, ReferenceType[ResumableBuffer]]
+
+
+def _retained_setup_checkpoint(owner: _RetainedSetupOwner | None, *, key_attempts: int = 0) -> None:
+    if owner is None:
         return
+    deadline, buffer_ref = owner
+    buffer = buffer_ref()
+    # Grace retirement can also mark an already-settled 200/504 as stale for
+    # readers. Only its own 410 terminal abandons the still-running setup.
+    if buffer is not None and buffer._retired_by == "grace" and buffer.status_code == 410:
+        raise asyncio.CancelledError()
     if time.monotonic() >= deadline:
         # A nested first-reply timer can consume its own cancellation after
         # the retained deadline has published while physical close was pending.
@@ -270,10 +282,10 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
     """
     started_at = time.monotonic()
     deadline = note_retry_deadline(fastapi_request, started_at + request_timeout_seconds())
-    # Only the new retained native producer carries this server-owned cutoff,
-    # independent of the existing per-route advisory and relay budgets.
-    retained_setup_deadline = (vars(fastapi_request).get("_native_retained_setup_deadline")
-                               if type(fastapi_request) is DetachedRequest else None)
+    # Only the creating retained native producer carries its cutoff and
+    # retirement authority, not a direct request or a later replay reader.
+    retained_setup_owner = (vars(fastapi_request).get("_native_retained_setup_owner")
+                            if type(fastapi_request) is DetachedRequest else None)
     manager = fastapi_request.app.state.express_key_manager
     if manager.get_total_keys() == 0:
         return _native_error(
@@ -340,14 +352,14 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
     while True:
         if await fastapi_request.is_disconnected():
             return Response(status_code=499)
-        _retained_setup_checkpoint(retained_setup_deadline)
+        _retained_setup_checkpoint(retained_setup_owner)
 
         new_key = record is None
         if new_key:
             record = manager.get_express_record(exclude_key=previous_key)
             if record is None:
                 break
-            if key_attempts and retained_setup_deadline is None:
+            if key_attempts and retained_setup_owner is None:
                 # 仅实际发起的重试计入大盘，不把退避中断计为重试。
                 stats.add_retry()
             express_key = record["key"]
@@ -368,7 +380,7 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
                 if proxy_chain.current:
                     proxy_chain.log_current()
             except ProxyResolveError as e:
-                _retained_setup_checkpoint(retained_setup_deadline, key_attempts=key_attempts)
+                _retained_setup_checkpoint(retained_setup_owner, key_attempts=key_attempts)
                 print(f"❌ [Gemini 透传] 出站代理不可用：{e}")
                 if key_attempts >= retry_max:
                     return _native_error(502, f"出站代理不可用：{e}", "UNAVAILABLE")
@@ -378,7 +390,7 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
                 record = None
                 continue
 
-            _retained_setup_checkpoint(retained_setup_deadline)
+            _retained_setup_checkpoint(retained_setup_owner)
             # A new logical (Key) attempt owns one absolute first-reply window.
             # Switching transport candidates, even after HTTP headers, does not reset it.
             # 非流式透传是整取路径：不参与首回复计时（2026-11 语义，见
@@ -402,7 +414,7 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
 
         # Count a retained key retry only after preparation and path resolution
         # are both done, at the check immediately before dispatch.
-        _retained_setup_checkpoint(retained_setup_deadline, key_attempts=key_attempts if new_key else 0)
+        _retained_setup_checkpoint(retained_setup_owner, key_attempts=key_attempts if new_key else 0)
         upstream = None
         prefetched = None
         try:
@@ -446,7 +458,7 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
         except Exception as e:
             if upstream is not None:
                 await _close_upstream(upstream)
-            _retained_setup_checkpoint(retained_setup_deadline)
+            _retained_setup_checkpoint(retained_setup_owner)
             if compatibility_payload is not None:
                 last_error_status, last_error_body, last_error_headers = _classify_attempt_error(e, upstream)
                 break  # Exactly one compatibility attempt; never rotate keys or exits.
@@ -494,7 +506,7 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
         retryable_status = is_retryable_status(upstream.status_code)
         if compatibility_payload is None and retryable_status and key_attempts < retry_max:
             last_error_status, ctype, last_error_headers, last_error_body = await _buffered_upstream_result(upstream)
-            _retained_setup_checkpoint(retained_setup_deadline)
+            _retained_setup_checkpoint(retained_setup_owner)
             hint = last_error_headers.get("retry-after")
             if not advisory_fits(hint, fastapi_request, deadline=deadline):
                 # Recheck after the diagnostic read and close: all of it spends
@@ -525,7 +537,7 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
 
         # 错误（或非流式响应）：缓冲 body 再透传，顺带供钉定失败判定
         status, ctype, headers, body = await _buffered_upstream_result(upstream)
-        _retained_setup_checkpoint(retained_setup_deadline)
+        _retained_setup_checkpoint(retained_setup_owner)
 
         if patched := _try_native_signature_retry(
                 fallback_allowed and compatibility_payload is None, upstream, status, ctype, body, payload,
@@ -989,7 +1001,8 @@ def _sdk_native_data_only_view(request: Request) -> bool:
     headers = getattr(request, "headers", {})
     for name in ("x-goog-api-client", "user-agent"):
         labels = headers.get(name, "").split()
-        if _DATA_ONLY_PYTHON_SDK in labels and any(_PYTHON_RUNTIME_LABEL.fullmatch(label) for label in labels):
+        if (not _DATA_ONLY_PYTHON_SDK_LABELS.isdisjoint(labels)
+                and any(_PYTHON_RUNTIME_LABEL.fullmatch(label) for label in labels)):
             return True
     return False
 
@@ -1052,7 +1065,7 @@ async def _resumable_native(request: Request, api_key: str, model: str, action: 
         # body cache, which can differ after an alias or console rewrite.
         metadata = HTTPConnection(request.scope) if type(request) is Request else request
         detached = DetachedRequest(metadata)
-        detached._native_retained_setup_deadline = buf.deadline_monotonic
+        detached._native_retained_setup_owner = (buf.deadline_monotonic, ref(buf))
 
         async def setup():
             try:

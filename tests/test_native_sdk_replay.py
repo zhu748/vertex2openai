@@ -5,12 +5,14 @@ from typing import ClassVar
 from unittest.mock import patch
 
 import httpx
+from google import genai
 from google.genai import errors, types
 
 from admission import generation_limiter
 from express_fingerprint import sdk_label
 import resumable
 import streaming
+from test_native_cookie_candidate_groups import PARTS, RESULTS, USER, candidate, model
 from test_native_sdk_sse_keepalive import (
     ERROR, HEAD, MODEL, PADDING, PART, PATH, PROMPT, TAIL,
     GatedBody, NativeSDKHarness, encoded, mime,
@@ -99,6 +101,8 @@ class NativeSDKReplay(NativeSDKHarness):
                 {"User-Agent": f"{sdk_label()} gl-node/22.14.0"},
                 {"User-Agent": f"{sdk_label()}0 gl-python/3.12.1"},
                 {"User-Agent": sdk_label(), "X-Goog-Api-Client": "gl-python/3.12.1"},
+                {"User-Agent": f"{sdk_label()}+afc", "X-Goog-Api-Client": "gl-python/3.12.1"},
+                {"User-Agent": f"{sdk_label()}+afc+chat+other gl-python/3.12.1"},
                 {"User-Agent": f"{sdk_label()} gl-python/"},
             ):
                 with self.subTest(profile=profile):
@@ -113,6 +117,87 @@ class NativeSDKReplay(NativeSDKHarness):
             self.assertEqual(by_api_client.content, PADDING + head + sdk_tail)
             self.assertEqual((tuple(buf.events), self.store._bytes_used), snapshot)
             self.assertEqual((buf.fully_delivered, buf.has_live_delivery, len(requests)), (True, False, 1))
+
+    async def test_sdk_usage_labels_keep_direct_and_retained_native_streams_parseable(self):
+        for enterprise in (False, True):
+            for retained in (False, True):
+                for kind in ("chat", "afc", "afc+chat"):
+                    with self.subTest(enterprise=enterprise, retained=retained, kind=kind):
+                        await self.check_usage_label(enterprise, retained, kind)
+
+    async def check_usage_label(self, enterprise, retained, kind):
+        afc = kind.startswith("afc")
+        version = "v1" if enterprise else "v1beta"
+        model_name = "models/" + MODEL if enterprise else MODEL
+        path = f"/{version}/models/{MODEL}:streamGenerateContent?alt=sse"
+        contents, invokes, seen, sent, starts = [], [], [], [], []
+
+        def read_color_one() -> str:
+            """Return the first offline fixture color."""
+            invokes.append("one")
+            return "blue"
+
+        def read_color_two() -> str:
+            """Return the second offline fixture color."""
+            invokes.append("two")
+            return "red"
+
+        controls = b": provider note\r\nevent: message\r\nretry: 8\r\n"
+        head = encoded(candidate(PARTS) if afc else HEAD, studio=False)
+        tail = encoded(TAIL, studio=False)
+        answer = encoded(candidate([{"text": "Blue and red."}], finishReason="STOP"), studio=False)
+
+        def provider(request, attempt):
+            contents.append(json.loads(request.content)["contents"])
+            data = head + tail if attempt == 1 else answer
+            return httpx.Response(200, content=b"id: provider-cursor\r\n" + controls + data, headers=mime(False))
+
+        def observe(scope):
+            headers = dict(scope["headers"])
+            seen.append(tuple(headers[name].split()[0].decode() for name in (b"user-agent", b"x-goog-api-client")))
+
+        sdk = genai.Client(enterprise=enterprise, api_key="test-key", http_options=types.HttpOptions(
+            base_url="http://local", api_version=version, headers={"X-Resumable": "true" if retained else "false"},
+            retry_options=types.HttpRetryOptions(attempts=1),
+            async_client_args={"transport": self.transport(sent.append, observe, on_start=starts.append)},
+        ))
+        self.addCleanup(sdk.close)
+        self.addAsyncCleanup(sdk.aio.aclose)
+        config = (types.GenerateContentConfig(tools=[read_color_one, read_color_two]) if afc else
+                  types.GenerateContentConfig(automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)))
+        prompt = USER["parts"][0]["text"]
+        async with self.provider(provider) as outbound, asyncio.timeout(5):
+            if kind.endswith("chat"):
+                chat = sdk.aio.chats.create(model=model_name, config=config)
+                source = await chat.send_message_stream(prompt)
+            else:
+                source = await sdk.aio.models.generate_content_stream(model=model_name, contents=prompt, config=config)
+            chunks = [chunk async for chunk in source]
+            label = sdk_label() + "+" + kind
+            self.assertEqual(seen, [(label, label)] * (2 if afc else 1))
+            self.assertTrue(all(write == PADDING or write.startswith(b"data:") for write in sent))
+            self.assertEqual(chunks[-1].candidates[0].finish_reason, types.FinishReason.STOP)
+            if afc:
+                self.assertEqual(invokes, ["one", "two"])
+                self.assertEqual(contents, [[USER], [USER, model(PARTS), RESULTS]])
+                self.assertTrue(any(chunk.text == "Blue and red." for chunk in chunks))
+            else:
+                self.assert_success(chunks)
+                self.assertEqual(contents, [[USER]])
+                self.assertEqual(invokes, [])
+            count = 2 if afc else 1
+            self.assertEqual(len(outbound), count)
+            if retained:
+                first = dict(starts[0]["headers"])[b"x-resume-id"]
+                if afc:
+                    self.assertNotEqual(first, dict(starts[1]["headers"])[b"x-resume-id"])
+                rid = first.decode()
+                raw = await self.client.post(path, content=outbound[0].content,
+                                             headers={"X-Resumable": "true", "X-Resume-Id": rid})
+                expected = (self.RAW_PING + f"id: {rid}:0\n".encode() + controls + head
+                            + f"id: {rid}:1\n".encode() + tail)
+                self.assertEqual((raw.status_code, raw.headers["x-resumable-replay"], raw.content), (200, "1", expected))
+                self.assertEqual(len(outbound), count)
 
     async def test_sdk_empty_data_padding_keeps_the_original_numbered_replay_event(self):
         head, tail = (encoded(item, studio=False) for item in (HEAD, TAIL))
