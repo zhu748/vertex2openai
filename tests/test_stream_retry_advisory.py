@@ -208,7 +208,7 @@ class StreamRetryAdvisoryTests(SchemaRouteHarness):
                         call.assert_awaited_once()
                     status = peer.messages[0]["status"]
                     headers = dict(peer.messages[0]["headers"])
-                    wire = b"".join(m.get("body", b"") for m in peer.messages).decode()
+                    wire = peer.delivered_body.decode()
                     expected = hint if hint in ("8", "0") else None
                     if not late:
                         self.assertEqual(status, 429)

@@ -92,7 +92,7 @@ class NativeSDKReplay(NativeSDKHarness):
                     release.set()
                     await asyncio.wait_for(sender, 2)
                     numbered_tail = f"id: {buf.id}:1\n".encode() + tail
-                    self.assertEqual(b"".join(message.get("body", b"") for message in peer.messages),
+                    self.assertEqual(peer.delivered_body,
                                      self.RAW_PING + numbered + numbered_tail)
                     replay = await self.raw_reader(requests[0], {"X-Resumable": "true", "X-Resume-Id": buf.id,
                                                    "Last-Event-ID": f"{buf.id}:0"})
@@ -341,7 +341,7 @@ class NativeSDKReplay(NativeSDKHarness):
                     await asyncio.wait_for(asyncio.gather(leader, *([raw_task] if raw_task else [])), 2)
                 self.assert_success(leader.result())
                 self.assertEqual([chunk for chunk in sent if chunk != PADDING], [head, tail])
-                raw_bytes = b"".join(msg.get("body", b"") for msg in raw.messages)
+                raw_bytes = raw.delivered_body
                 self.assertTrue(raw_bytes.startswith(self.RAW_PING))
                 self.assertIn(f"id: {buf.id}:0\n".encode() + head, raw_bytes)
                 self.assertEqual((closed.is_set(), len(requests), generation_limiter.active), (True, 1, 0))
@@ -371,7 +371,7 @@ class NativeSDKReplay(NativeSDKHarness):
             peer, = peers
             buf, = self.store._buffers.values()
             self.assertEqual((buf.fully_delivered, buf.has_live_delivery, buf.readers), (False, False, 0))
-            self.assertEqual(b"".join(msg.get("body", b"") for msg in peer.messages), PADDING + wire)
+            self.assertEqual(peer.delivered_body, PADDING + wire)
             self.channel = "web_proxy"
             sent, starts = [], []
             self.assert_success(await self.receive(self.sdk_reader(self.KEY, sent, starts)))

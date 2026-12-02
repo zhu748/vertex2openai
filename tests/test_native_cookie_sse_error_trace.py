@@ -125,7 +125,7 @@ class NativeCookieSSEErrorTraceTests(NativeSDKHarness):
                     task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
         self.assertEqual((len(requests), closes, peer.reads), (1, ["closed"], 2))
-        self.assertEqual(b"".join(message.get("body", b"") for message in peer.messages), PADDING)
+        self.assertEqual(peer.delivered_body, PADDING)
         trace_id = dict(peer.messages[0]["headers"])[b"x-trace-id"].decode()
         trace = request_registry.get(trace_id).snapshot()
         self.assertEqual((trace["connection"], trace["outcome"]), ("disconnected", "cancelled"))

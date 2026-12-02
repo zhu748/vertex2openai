@@ -11,7 +11,7 @@ from starlette.background import BackgroundTask
 from resumable import DONE_FRAME, ResumableStore
 import resumable
 from routes import chat_api
-from asgi_peer import Peer
+from asgi_peer import Peer, joined_body
 
 
 ERROR = {"error": {"message": "wait for capacity", "type": "rate_limit_error",
@@ -38,7 +38,7 @@ class OpenAIStreamSetupReceiptTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def wire(peer):
-        return b"".join(m.get("body", b"") for m in peer.messages)
+        return joined_body(peer.messages)
 
     def assert_http(self, peer, error=ERROR, code=429, hint=b"5"):
         self.assertEqual(peer.messages[0]["status"], code)

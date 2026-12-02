@@ -14,6 +14,7 @@ JSON_STRING_CHARS = 64 * 1024
 # 同步 json.dumps + encode（轮询一次可拉 500 帧、单缓冲上限 64MB，生图
 # 巨帧场景数百毫秒至秒级全站停顿），改在线程池构造响应。
 LARGE_RESPONSE_CHARS = 1024 * 1024
+_RESPONSE_ESTIMATE_BATCH = 256
 
 
 def estimate_json_chars(value) -> int:
@@ -32,23 +33,101 @@ def estimate_json_chars(value) -> int:
     return 8
 
 
+class _ResponseProbeLimit(Exception):
+    """This response's renderer cannot be decided within the inline probe."""
+
+
+def _response_exceeds_threshold(content, threshold: int, *,
+                                cancel_render: threading.Event | None = None) -> bool | None:
+    """Return the old estimate's threshold decision, or None if the probe runs out."""
+    inline = cancel_render is None
+    visits_left = _RESPONSE_ESTIMATE_BATCH if inline else 0
+
+    def visit(node) -> int:
+        nonlocal visits_left
+        if visits_left == 0:
+            if inline:
+                raise _ResponseProbeLimit()
+            if cancel_render.is_set():
+                raise asyncio.CancelledError()
+            visits_left = _RESPONSE_ESTIMATE_BATCH
+        visits_left -= 1
+        kind = type(node)
+        if kind is str:
+            return len(node) + 2
+        if node is None or kind is int or kind is float or kind is bool:
+            return 8
+        if kind is not dict and kind is not list and kind is not tuple:
+            if inline:
+                # Only built-in shapes promise constant-time width and string length.
+                raise _ResponseProbeLimit()
+            if isinstance(node, str):
+                return len(node) + 2
+            if isinstance(node, dict):
+                kind = dict
+            elif isinstance(node, (list, tuple)):
+                kind = list
+            else:
+                return 8
+
+        # Match estimate_json_chars. A partial sum can already prove "large"
+        # because all later contributions are nonnegative.
+        size = 2
+        if kind is dict:
+            if inline and 2 * len(node) > visits_left:
+                raise _ResponseProbeLimit()
+            for key, value in node.items():
+                size += visit(key) + 2 + visit(value)
+                if size > threshold:
+                    break
+        else:
+            if inline and len(node) > visits_left:
+                raise _ResponseProbeLimit()
+            for value in node:
+                size += visit(value) + 1
+                if size > threshold:
+                    break
+        return size
+
+    try:
+        return visit(content) > threshold
+    except _ResponseProbeLimit:
+        return None
+
+
+def _render_json_response(content, *, threshold: int, use_large: bool | None, cancel_render: threading.Event,
+                          status_code: int, headers, background) -> JSONResponse:
+    if use_large is None:
+        use_large = _response_exceeds_threshold(content, threshold, cancel_render=cancel_render)
+    # The direct renderer cannot be interrupted once its C encoder starts.
+    if cancel_render.is_set():
+        raise asyncio.CancelledError()
+    if use_large:
+        return LargeJSONResponse(content, status_code=status_code, headers=headers,
+                                 background=background, cancel_render=cancel_render)
+    return JSONResponse(content, status_code=status_code, headers=headers, background=background)
+
+
 async def json_response_offloop(content, *, status_code: int = 200,
                                 headers=None, background=None) -> JSONResponse:
-    """JSON 响应构造：小负载直路；超过阈值移到线程池（REQ-P2-2）。
+    """Keep small replies inline; estimate and render dense replies off loop.
 
-    大响应复用按片段编码的渲染器，避免同时持有整份 JSON 文本和编码后的字节。
-    两条路径返回相同的 JSONResponse 线格式，并保留交付完成后的回调。
+    Only replies above the size threshold use the less memory-intensive
+    chunked renderer. Both paths keep the wire format and delivery callback.
     """
-    if estimate_json_chars(content) <= LARGE_RESPONSE_CHARS:
+    threshold = LARGE_RESPONSE_CHARS
+    use_large = _response_exceeds_threshold(content, threshold)
+    if use_large is False:
         return JSONResponse(status_code=status_code, content=content,
                             headers=headers, background=background)
 
-    # Cancelling the awaiting task alone cannot interrupt an already-running
-    # worker. Stop its abandoned per-reader copy at the next encoded chunk.
+    # Cancelling the awaiter alone cannot stop a running worker. Stop an
+    # abandoned estimate at its next checkpoint and a large render per chunk.
     cancel_render = threading.Event()
     try:
-        return await asyncio.to_thread(LargeJSONResponse, status_code=status_code, content=content,
-                                       headers=headers, background=background, cancel_render=cancel_render)
+        return await asyncio.to_thread(_render_json_response, content, threshold=threshold, use_large=use_large,
+                                       status_code=status_code, headers=headers, background=background,
+                                       cancel_render=cancel_render)
     except asyncio.CancelledError:
         cancel_render.set()
         raise

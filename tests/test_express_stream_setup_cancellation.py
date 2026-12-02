@@ -107,7 +107,7 @@ class TrueStreamSetupCancellation(SchemaRouteHarness):
             self.assertTrue(source.closed)
             self.assertEqual((len(self.calls), self.chains[0].index, source.closes, generation_limiter.active),
                              (1, 0, 1, 0))
-            wire = b"".join(msg.get("body", b"") for msg in peer.messages)
+            wire = peer.delivered_body
             self.assertNotIn(b"second outlet", wire)
             self.assertNotIn(b"[DONE]", wire)
         finally:
@@ -143,7 +143,7 @@ class TrueStreamSetupCancellation(SchemaRouteHarness):
             self.assertTrue(source.closed)
             self.assertEqual((len(self.calls), self.chains[0].index, generation_limiter.active, source.closes),
                              (2, 1, 0, 1))
-            wire = b"".join(m.get("body", b"") for m in peer.messages)
+            wire = peer.delivered_body
             self.assertIn(b"second outlet", wire)
             self.assertIn(b"[DONE]", wire)
         finally:
@@ -198,7 +198,7 @@ class TrueStreamSetupCancellation(SchemaRouteHarness):
                     self.assertEqual((len(self.calls), generation_limiter.active), (1, 1))
                     source.release.set()
                     await asyncio.wait_for(asyncio.shield(sender), 2)
-                    wire = b"".join(m.get("body", b"") for m in peer.messages)
+                    wire = peer.delivered_body
                     events = [line[6:] for line in wire.splitlines() if line.startswith(b"data: ")]
                     self.assertEqual((json.loads(events[-2])["error"]["code"], events[-1]), (504, b"[DONE]"))
                     self.assertNotIn(b"second outlet", wire)

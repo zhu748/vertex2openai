@@ -153,7 +153,7 @@ class PhysicalOwnershipTests(SchemaRouteHarness):
             self.assertTrue(source.closed.is_set())
             self.assertEqual((source.closes, generation_limiter.active), (1, 0))
             self.assertEqual(peer.reads, 2)
-            self.assertNotIn(b"[DONE]", b"".join(m.get("body", b"") for m in peer.messages))
+            self.assertNotIn(b"[DONE]", peer.delivered_body)
             trace_id = dict(peer.messages[0]["headers"])[b"x-trace-id"].decode()
             trace = request_registry.get(trace_id).snapshot()
             self.assertEqual((trace["connection"], trace["outcome"], trace["generation_active"]),
@@ -257,7 +257,7 @@ class PhysicalOwnershipTests(SchemaRouteHarness):
             self.assertEqual((self.calls, source.reads, source.closes, generation_limiter.active),
                              ([channel], 1 if before_next_pull else 2, 1, 1))
             self.assertEqual(source.waiting_for_tail.is_set(), not before_next_pull)
-            body = b"".join(message.get("body", b"") for message in peer.messages)
+            body = peer.delivered_body
             self.assertEqual(PARTIAL.encode() in body, content)
             self.assertNotIn(COMPLETE.encode(), body)
             if before_next_pull:
@@ -364,7 +364,7 @@ class PhysicalOwnershipTests(SchemaRouteHarness):
                 source.release.set()
                 await asyncio.wait_for(asyncio.shield(sender), 2)
         payloads = [m["body"] for m in peer.messages if b'"error":' in m.get("body", b"")]
-        body = b"".join(m.get("body", b"") for m in peer.messages)
+        body = peer.delivered_body
         self.assertIn(PARTIAL.encode(), body)
         self.assertEqual(len(payloads), 1)
         self.assertEqual(body.count(b"[DONE]"), 1)
@@ -450,7 +450,7 @@ class PhysicalOwnershipTests(SchemaRouteHarness):
                     self.calls.clear()
                     peer = Peer(PATH, payload=REQUEST, headers=DIRECT)
                     await asyncio.wait_for(peer.run(), 2)
-                    body = b"".join(message.get("body", b"") for message in peer.messages)
+                    body = peer.delivered_body
                     self.assertIn(COMPLETE.encode(), body)
                     self.assertEqual(body.count(b"[DONE]"), 1)
                     self.assertNotIn(b'"error":', body)
@@ -486,7 +486,7 @@ class PhysicalOwnershipTests(SchemaRouteHarness):
                 release_send.set()
                 source.release.set()
                 await asyncio.wait_for(asyncio.shield(sender), 2)
-        raw = b"".join(message.get("body", b"") for message in peer.messages)
+        raw = peer.delivered_body
         self.assertEqual((raw.count(b'"code": 504'), raw.count(b"[DONE]")), (1, 1))
         self.assertFalse(peer.messages[-1]["more_body"])
         self.assertEqual((self.calls, source.closes, generation_limiter.active), (["express"], 1, 0))
@@ -549,7 +549,7 @@ class PhysicalOwnershipTests(SchemaRouteHarness):
                 await asyncio.wait_for(asyncio.shield(follower_task), 2)
                 self.assertEqual((buf.status, buf.fully_delivered), ("done", True))
                 self.assertEqual(follower.receipt, peer.receipt)
-                full = b"".join(message.get("body", b"") for message in follower.messages)
+                full = follower.delivered_body
                 self.assertIn(COMPLETE.encode(), full)
                 self.assertEqual(full.count(b"[DONE]"), 1)
                 reader = trace_for(follower).snapshot()
@@ -567,7 +567,7 @@ class PhysicalOwnershipTests(SchemaRouteHarness):
             self.assertNotIn("first_sent_reply", after["timings"])
             self.assertEqual((after["attempts"], after["retries"], after["sent_content_chars"]), (1, 0, 0))
             self.assertEqual([event["kind"] for event in after["events"]].count("connection_end"), 1)
-            self.assertNotIn(b"[DONE]", b"".join(message.get("body", b"") for message in peer.messages))
+            self.assertNotIn(b"[DONE]", peer.delivered_body)
             self.assertTrue(source.closed.is_set())
             self.assertEqual((self.calls, source.closes, generation_limiter.active), ([channel], 1, 0))
         finally:
@@ -608,7 +608,7 @@ class PhysicalOwnershipTests(SchemaRouteHarness):
                     await asyncio.wait_for(asyncio.shield(sender), 2)
                     buf = await store.get_exact(peer.receipt)
                     self.assertEqual((buf.status, buf.status_code, buf.fully_delivered), ("error", 504, True))
-                    body = b"".join(message.get("body", b"") for message in peer.messages)
+                    body = peer.delivered_body
                     self.assertEqual((body.count(b'"code": 504'), body.count(b"[DONE]")), (1, 1))
                     self.assertFalse(peer.messages[-1]["more_body"])
                     trace_id = dict(peer.messages[0]["headers"])[b"x-trace-id"].decode()
@@ -661,7 +661,7 @@ class PhysicalOwnershipTests(SchemaRouteHarness):
             self.assertEqual((right.closes, generation_limiter.active), (1, 1))
             self.assertFalse(first.done())
             self.assertFalse(left.closed.is_set())
-            self.assertIn(b"[DONE]", b"".join(message.get("body", b"") for message in keep.messages))
+            self.assertIn(b"[DONE]", keep.delivered_body)
 
             left.release.set()
             await asyncio.wait_for(asyncio.shield(first), 2)

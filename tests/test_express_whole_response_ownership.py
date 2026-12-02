@@ -117,7 +117,7 @@ class WholeResponseOwnershipTests(SchemaRouteHarness):
             self.assertTrue(body.closed.is_set())
             self.assertEqual((len(self.requests), generation_limiter.active, body.closes), (1, 0, 1))
             self.assertEqual((peer.reads, tuple(ingress_budget.used)), (2, known_budget))
-            wire = b"".join(message.get("body", b"") for message in peer.messages)
+            wire = peer.delivered_body
             self.assertNotIn(b"peer never received this reply", wire)
             self.assertNotIn(b"[DONE]", wire)
             self.assertNotIn(b"event: message_stop", wire)

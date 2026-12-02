@@ -73,7 +73,7 @@ class NativeTerminalConsistencyTests(SchemaRouteHarness):
         self.assertEqual((self.attempts, self.closes, generation_limiter.active), (1, 1, baseline))
         trace_id = dict(peer.messages[0]["headers"])[b"x-trace-id"].decode()
         trace = request_registry.get(trace_id).snapshot()
-        return peer.messages[0]["status"], b"".join(m.get("body", b"") for m in peer.messages), trace
+        return peer.messages[0]["status"], peer.delivered_body, trace
 
     async def test_rejected_before_first_reply_same_frame_or_invalid_bool_index(self):
         for broken in (sample(candidate(0, "MAX_TOKENS", "must not be exposed"), candidate(0, "STOP")),

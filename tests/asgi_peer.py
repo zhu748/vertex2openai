@@ -6,6 +6,10 @@ import json
 from main import app
 
 
+def joined_body(messages):
+    return b"".join(message.get("body", b"") for message in messages)
+
+
 class Peer:
     """In-process ASGI peer: its send may legally return after a lost connection."""
     def __init__(self, path, *, method="POST", payload=None, query=b"", headers=(), spec="2.4"):
@@ -37,6 +41,11 @@ class Peer:
                 await on_send(message)
             (self.discarded if self.gone.is_set() else self.messages).append(message)
         await app(self.scope, self.receive, send)
+
+    @property
+    def delivered_body(self):
+        """Response bytes the peer has received so far, excluding discarded sends."""
+        return joined_body(self.messages)
 
     @property
     def receipt(self):

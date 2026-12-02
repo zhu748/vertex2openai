@@ -15,7 +15,7 @@ from request_tracking import request_registry
 from routes import gemini_native
 import streaming
 from test_native_sdk_sse_keepalive import HEAD, PADDING, PATH, PROMPT, TAIL, NativeSDKHarness, encoded, mime
-from asgi_peer import Peer
+from asgi_peer import Peer, joined_body
 from upstreams import native_passthrough
 
 
@@ -65,7 +65,7 @@ def trace_for(start):
 
 
 def wire_for(peer):
-    return b"".join(message.get("body", b"") for message in peer.messages)
+    return joined_body(peer.messages)
 
 
 class NativeActiveDeadlineReceiptTests(NativeSDKHarness):

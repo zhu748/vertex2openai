@@ -569,7 +569,7 @@ class ResponsesItemWitnessTests(SchemaRouteHarness):
                             await asyncio.wait_for(peer.run(stop_at_final_body), 2)
                         body, = attempted
                         if stream:
-                            raw = b"".join(m.get("body", b"") for m in peer.messages)
+                            raw = peer.delivered_body
                             terminal = event_list(raw.decode())[-1]
                             self.assertEqual(terminal["type"], "response.completed")
                             abandoned = terminal["response"]["output"]

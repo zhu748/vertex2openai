@@ -33,11 +33,9 @@ import time
 from contextlib import aclosing
 from typing import Any, Callable, Optional
 
-import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-import config as app_config
 import model_capabilities as mc
 from json_encoding import LargeJSONResponse, estimate_json_chars, iter_json_bytes
 from admission import GenerationCapacityError, limit_generation, run_with_image_limit
@@ -76,6 +74,7 @@ from upstreams.cookie_candidate_metadata import check_grounding_references, merg
 from upstreams.cookie_response import RawSampler
 from upstreams.cookie_transport import (
     _event_has_reply,
+    cookie_generation_client_options,
     cookie_retry_backoff_heartbeats,
     stream_events,
 )
@@ -861,18 +860,7 @@ async def _events_with_retry(fastapi_request: Request, record: dict, body: dict,
     """
     cookie_str = record["cookie"]
     account_id = record.get("id", "")
-    client_kwargs = {
-        "timeout": httpx.Timeout(connect=30.0, read=180.0, write=30.0, pool=10.0),
-        "follow_redirects": False,
-        "trust_env": False,
-    }
-    if app_config.SSL_CERT_FILE:
-        client_kwargs["verify"] = app_config.SSL_CERT_FILE
-    proxy_chain = ProxyChain(record)
-    # 与 Express 通道同款出站可观测性（直连静默）。
-    if proxy_chain.current:
-        proxy_chain.log_current()
-    client_kwargs["_proxy_chain"] = proxy_chain.bind_to_generation()
+    client_kwargs = cookie_generation_client_options(ProxyChain(record))
 
     retry_max, backoff_sec, jitter_sec = get_retry_settings()
     for attempt in range(retry_max + 1):

@@ -11,11 +11,13 @@ from typing import Any, AsyncGenerator, AsyncIterator, Callable, Optional
 import httpx
 from fastapi import Request
 
+import config as app_config
 from cookie_auth import BATCH_GRAPHQL_URL
 from json_encoding import estimate_json_chars
 from media_tasks import run_media_task
 from http_io import UNAVAILABLE_DIAGNOSTIC, read_status_body
 from first_reply import check_private_retry, FirstReplyGuard, FirstReplyTimeout, timeout_seconds
+from proxy_failover import ProxyChain
 from request_tracking import upstream_attempt, upstream_chunk
 from response_validation import (
     IncompleteResponseError,
@@ -44,6 +46,19 @@ from upstreams.cookie_response import (
     has_pending_inline_image,
     iter_json_objects,
 )
+
+
+def cookie_generation_client_options(chain: ProxyChain) -> dict:
+    """Bind a generation's route once; its retries share the same options and cursor."""
+    options = {"timeout": httpx.Timeout(connect=30.0, read=180.0, write=30.0, pool=10.0),
+               "follow_redirects": False, "trust_env": False}
+    if app_config.SSL_CERT_FILE:
+        options["verify"] = app_config.SSL_CERT_FILE
+    if chain.current:
+        chain.log_current()
+    options["_proxy_chain"] = chain.bind_to_generation()
+    return options
+
 
 COOKIE_EXPIRED_KEYWORDS = [
     # 短语级匹配：2026-10 收窄——旧的单词级 "denied"/"permission" 会把安全拒绝类

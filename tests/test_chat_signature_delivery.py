@@ -156,7 +156,7 @@ class ChatSignatureDeliveryRoutes(SchemaRouteHarness):
                                           query=f"resume_from={buf.next_seq - 1}".encode())
                             await asyncio.wait_for(cursor.run(), 2)
                             self.assertEqual(cursor.receipt, rid)
-                            raw = b"".join(m.get("body", b"") for m in cursor.messages)
+                            raw = cursor.delivered_body
                             self.assertIn(DONE_FRAME.encode(), raw)
                             self.assertNotIn(b"tool_calls", raw)
                             self.assertEqual(await self.replay(path, body, prior), [A])
@@ -235,7 +235,7 @@ class ChatSignatureDeliveryRoutes(SchemaRouteHarness):
                     peer = Peer(path, payload=body)
                     with patch.object(upstream, "chat_completions", side_effect=wrong_source):
                         await asyncio.wait_for(peer.run(), 2)
-                    raw = b"".join(m.get("body", b"") for m in peer.messages)
+                    raw = peer.delivered_body
                     self.assertIn(b'"error"' if mode == "json" else DONE_FRAME.encode(), raw)
                     self.assertTrue((await store.get_exact(peer.receipt)).fully_delivered)
                     self.assertEqual((store._chat_origin_key_bytes, store._chat_origin_signature_bytes), (0, 0))
@@ -259,7 +259,7 @@ class ChatSignatureDeliveryRoutes(SchemaRouteHarness):
                     await asyncio.wait_for(later.run(), 2)
                     # The explicit original is still on the public wire, even
                     # when the proof cannot keep a second in-memory copy.
-                    raw = b"".join(m.get("body", b"") for m in later.messages)
+                    raw = later.delivered_body
                     self.assertIn(base64.b64encode(B), raw)
                     self.assertEqual(await self.replay(path, body, prior), [None])
                     self.assertEqual((store._chat_origin_key_bytes, store._chat_origin_signature_bytes), (0, 0))
@@ -568,7 +568,7 @@ class ChatSignatureDeliveryRoutes(SchemaRouteHarness):
                     release.set()
                     await asyncio.wait_for(asyncio.shield(sender), 2)
                 self.assertTrue(closed.is_set())
-                raw = b"".join(message.get("body", b"") for message in peer.messages)
+                raw = peer.delivered_body
                 self.assertIn(CALL_ID.encode(), raw)
                 self.assertEqual((raw.count(DONE_FRAME.encode()), raw.count(b'"code": 504')),
                                  (1, int(variant == "late_done")))

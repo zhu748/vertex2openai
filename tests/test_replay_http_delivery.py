@@ -76,7 +76,7 @@ class ReplayHTTPDeliveryTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(retry.run(), 2)
             self.assertEqual(peer.receipt, retry.receipt)
             self.assertEqual(dict(retry.messages[0]["headers"])[b"x-resumable-replay"], b"1")
-            self.assertIn(body_marker, b"".join(m.get("body", b"") for m in retry.messages))
+            self.assertIn(body_marker, retry.delivered_body)
             self.assertTrue(buf.fully_delivered)
             self.assertEqual((gemini if native else openai).await_count, 1)
 
@@ -409,7 +409,7 @@ class ReplayHTTPDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 tail = self.cursor_peer(buf, at_end=True)
                 await tail.run()
                 self.assertEqual(tail.messages[0]["status"], 200)
-                self.assertNotIn(b"data:", b"".join(m.get("body", b"") for m in tail.messages))
+                self.assertNotIn(b"data:", tail.delivered_body)
                 self.assertFalse(buf.fully_delivered or buf.has_live_delivery)
                 self.assertEqual((buf.last_disconnect_monotonic, buf.last_disconnected_at,
                                   buf.last_disconnect_grace_seconds), old)

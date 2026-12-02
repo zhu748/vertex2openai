@@ -145,7 +145,7 @@ class NativeExpressSSEErrorTraceTests(NativeSDKHarness):
                              (1, 1, 1, base))
         self.assertTrue(stream.closed.is_set())
         trace = self.peer_trace(peer)
-        sent = b"".join(message.get("body", b"") for message in peer.messages)
+        sent = peer.delivered_body
         self.assertEqual(sent, PADDING * (2 if slow else 1) + TEXT + (TERMINAL if end == "complete" else b""))
         if end == "drop":
             # A fast relay may still resume and attempt one already-discarded
@@ -369,7 +369,7 @@ class NativeExpressSSEErrorTraceTests(NativeSDKHarness):
                     self.assertEqual(validated, [True])
                     self.assertEqual((buf.status_code, buf.next_seq, buf.fully_delivered), (504, 2, True))
                     self.assertEqual(self.peer_trace(peer).get("error_code"), 504)
-                    raw = b"".join(message.get("body", b"") for message in peer.messages)
+                    raw = peer.delivered_body
                     self.assertNotIn(TERMINAL, raw)
                     self.assertEqual(raw.count(b'"code": 504'), 1)
                     replay = await self.client.post(PATH + "?alt=sse", content=peer.body, headers={

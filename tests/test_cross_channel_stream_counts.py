@@ -17,7 +17,7 @@ from request_tracking import request_registry
 from resumable import ResumableStore
 from routes import chat_api, claude_api
 from test_parallel_tool_controls import _request
-from asgi_peer import Peer
+from asgi_peer import Peer, joined_body
 from test_req_round15_contracts import chunks
 from test_schema_contract_fidelity import SchemaRouteHarness
 from upstreams import cookie_delivery, express_pipeline, express_sdk
@@ -118,7 +118,7 @@ class CrossChannelStreamCountsTests(SchemaRouteHarness):
 
     @staticmethod
     def wire(peer):
-        return b"".join(m.get("body", b"") for m in peer.messages)
+        return joined_body(peer.messages)
 
     @staticmethod
     def output_text(body, dialect):

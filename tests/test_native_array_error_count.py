@@ -89,7 +89,7 @@ class DirectNativeArrayErrors(NativeSDKHarness):
                     async with asyncio.timeout(3):
                         if end not in ("failed-start", "failed-prefix"):
                             await stream.reading.wait()
-                            self.assertEqual(b"".join(m.get("body", b"") for m in peer.messages), PREFIX)
+                            self.assertEqual(peer.delivered_body, PREFIX)
                             if end == "cancel":
                                 task.cancel()
                             elif end == "drop":
@@ -123,7 +123,7 @@ class DirectNativeArrayErrors(NativeSDKHarness):
         self.assertEqual((start["status"], headers[b"content-type"], headers[b"retry-after"]),
                          (200, b"application/json", b"7"))
         self.assertFalse(any(b"counted" in key or b"provider-code" in key for key in headers))
-        self.assertEqual(b"".join(m.get("body", b"") for m in peer.messages), wire)
+        self.assertEqual(peer.delivered_body, wire)
         self.assertEqual(any(m["type"] == "http.response.body" and not m.get("more_body") for m in peer.messages),
                          success)
         self.assertEqual((trace.snapshot().get("error_code"), trace.snapshot()["active"]), (code, False))

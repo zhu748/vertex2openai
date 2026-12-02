@@ -10,7 +10,6 @@ import time
 import uuid
 from dataclasses import dataclass, field
 import config as app_config
-import httpx
 import model_capabilities as mc
 from anti_truncation import TextTransport, prepare_transport, split_model_alias
 from fastapi import Request
@@ -45,7 +44,7 @@ from upstreams.cookie_delivery import (  # noqa: F401
     deliver_stream_events,
     deliver_stream_frames,
 )
-from upstreams.cookie_transport import stream_events  # noqa: F401  # 测试 seam
+from upstreams.cookie_transport import cookie_generation_client_options, stream_events  # noqa: F401  # 测试 seam
 from usage import estimate_usage, map_usage, messages_prompt_text, wants_usage  # noqa: F401
 
 _THINKING_RUNAWAY_HINT = (
@@ -276,19 +275,7 @@ def _prepare_cookie_generation(
     # ===== 4. HTTP 客户端配置 =====
     # One account snapshot binds Cookie, project and proxy chain for this
     # generation. The transport tries dedicated candidates before globals.
-    client_kwargs = {
-        "timeout": httpx.Timeout(connect=30.0, read=180.0, write=30.0, pool=10.0),
-        "follow_redirects": False,
-        "trust_env": False,
-    }
-    if app_config.SSL_CERT_FILE:
-        client_kwargs["verify"] = app_config.SSL_CERT_FILE
-    proxy_chain = ProxyChain(record)
-    # 与 Express 通道同款出站可观测性：本次请求的实际首选出口（账号级优先、
-    # 全局兑底）；直连（无候选）静默，与 express_sdk 的行为一致。
-    if proxy_chain.current:
-        proxy_chain.log_current()
-    client_kwargs["_proxy_chain"] = proxy_chain.bind_to_generation()
+    client_kwargs = cookie_generation_client_options(ProxyChain(record))
 
     # 重试配置（控制台可调）；语义与 Express 通道统一：总尝试次数 = retry_max + 1
     # 间隔为固定值 + 抖动（backoff ± jitter/2，不随次数放大）

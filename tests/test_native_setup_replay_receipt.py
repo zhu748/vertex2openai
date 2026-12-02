@@ -14,7 +14,7 @@ from main import app
 from proxy_failover import ProxyChain
 import resumable
 from routes import gemini_native
-from asgi_peer import Peer
+from asgi_peer import Peer, joined_body
 from upstreams import cookie_native, native_passthrough as native
 
 
@@ -63,7 +63,7 @@ class NativeSetupReceiptTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def body(peer):
-        return b"".join(message.get("body", b"") for message in peer.messages)
+        return joined_body(peer.messages)
 
     def assert_http_error(self, peer):
         self.assertEqual(peer.messages[0]["status"], 429)

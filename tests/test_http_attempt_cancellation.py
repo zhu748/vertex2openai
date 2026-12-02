@@ -160,7 +160,7 @@ class HttpAttemptCancellationTests(SchemaRouteHarness):
                     await asyncio.wait_for(asyncio.shield(sender), 2)
             else:
                 await asyncio.wait_for(asyncio.shield(sender), 2)
-            wire = b"".join(m.get("body", b"") for m in peer.messages)
+            wire = peer.delivered_body
             self.assertEqual((len(self.calls), self.chains[0].index, generation_limiter.active), (1, 0, 0))
             self.assertEqual(self.body.closed, phase == "body" or mode.startswith("late"))
             self.assertNotIn(b"fixture answer", wire)
@@ -260,7 +260,7 @@ class HttpAttemptCancellationTests(SchemaRouteHarness):
                     await asyncio.wait_for(asyncio.shield(sender), 2)
                     self.assertEqual((len(self.calls), self.chains[0].index, generation_limiter.active), (2, 1, 0))
                     self.assertTrue(self.body.closed)
-                    self.assertIn(b"fixture answer", b"".join(m.get("body", b"") for m in peer.messages))
+                    self.assertIn(b"fixture answer", peer.delivered_body)
                 finally:
                     self.body.release.set()
                     await asyncio.gather(sender, return_exceptions=True)

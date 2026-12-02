@@ -176,7 +176,7 @@ class NativeCookieProvider499(NativeSDKHarness):
                 await asyncio.gather(task, return_exceptions=True)
         self.assertEqual((len(requests), closes, generation_limiter.active), (1, [1], slots))
         self.assertTrue(closed.is_set())
-        self.assertEqual(b"".join(m.get("body", b"") for m in peer.messages),
+        self.assertEqual(peer.delivered_body,
                          PADDING if alt == "sse" else b"[")
         trace_id = dict(peer.messages[0]["headers"])[b"x-trace-id"].decode()
         trace = request_registry.get(trace_id).snapshot()

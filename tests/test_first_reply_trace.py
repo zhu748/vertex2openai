@@ -79,7 +79,7 @@ class FirstReplyTraceTests(SchemaRouteHarness):
 
                     identifier = dict(peer.messages[0]["headers"])[b"x-trace-id"].decode()
                     trace = trace_store.get(identifier).snapshot(detail=True)
-                    wire_body = b"".join(msg.get("body", b"") for msg in peer.messages)
+                    wire_body = peer.delivered_body
                     self.assertEqual((len(attempts), trace["attempts"], trace["retries"]), (1 + retries, 1 + retries, retries))
                     timeout, = [event for event in trace["events"] if event["kind"] == "first_reply_timeout"]
                     self.assertNotIn("重试", timeout["message"])
