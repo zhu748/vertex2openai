@@ -435,6 +435,8 @@ class ResumableBuffer:
         self.openai_setup_failed = False  # a pre-stream HTTP error is replayable as HTTP or numbered SSE
         # None unless native HTTP setup failed before it could return an SSE body.
         self.native_setup_headers: Optional[dict[str, str]] = None
+        # Identity of the accepted numbered provider terminal, not another copy.
+        self.native_sdk_error_first_frame: str | None = None
         self.fully_delivered = False          # 是否已有读者完整读到终止帧
         self.readers = 0
         self.clients: dict[object, bool] = {}  # value: this reader can deliver terminal cargo
@@ -502,7 +504,7 @@ class ResumableBuffer:
     async def finish(self, status: str = "done", error: str | dict | None = None,
                      payload: Optional[dict] = None, status_code: Optional[int] = None,
                      *, terminal_frame: str | ReplayEvent | None = None, retry_after: Optional[str] = None,
-                     chat_origins=()) -> bool:
+                     chat_origins=(), native_sdk_error_first: bool = False) -> bool:
         """Report whether this call settled the buffer; a prior winner stays immutable."""
         if self.done:
             return False
@@ -520,7 +522,10 @@ class ResumableBuffer:
                 self._check_write_deadline_locked()
             if terminal_frame is not None:
                 # Readers and the deadline must observe the frame and its outcome together.
-                self._append_locked(self.event_frame(terminal_frame))
+                numbered = self.event_frame(terminal_frame)
+                self._append_locked(numbered)
+                if native_sdk_error_first:
+                    self.native_sdk_error_first_frame = numbered
             self.status = status
             self.error = _replay_error_summary(error)
             if payload is not None:
@@ -1366,7 +1371,7 @@ async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any], *
 
 async def sse_from_buffer(buf: ResumableBuffer, start_seq: int = 0, *,
                           heartbeat_frame: str = HEARTBEAT_FRAME,
-                          render_frame: Callable[[str], str] | None = None) -> AsyncIterator[str]:
+                          render_frame: Callable[[str], str | bytes] | None = None) -> AsyncIterator[str | bytes]:
     """Deliver retained SSE from a sequence, optionally rendering it for this reader only."""
     if start_seq > 0:
         print(f"↩️ [续传] {buf.id} 从事件 #{start_seq} 续传（缓冲区已有 {buf.next_seq} 个事件）。")
@@ -1386,7 +1391,7 @@ async def sse_from_buffer(buf: ResumableBuffer, start_seq: int = 0, *,
 class ReplayStreamResponse(StreamingResponse):
     """Only a successful, connected ASGI send through EOF can consume a replay."""
     def __init__(self, request, buf: ResumableBuffer, start: int, *, headers, heartbeat_frame: str = HEARTBEAT_FRAME,
-                 render_frame: Callable[[str], str] | None = None):
+                 render_frame: Callable[[str], str | bytes] | None = None):
         self.connection = ClientConnection.for_request(request)
         self.buffer, self.start = buf, start
         content = sse_from_buffer(buf, start, heartbeat_frame=heartbeat_frame, render_frame=render_frame)

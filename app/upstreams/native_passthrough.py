@@ -44,6 +44,7 @@ from logger import stats
 from request_tracking import (MAX_INSPECTION_BYTES, RequestTrace, configure as track_configure,
                               current_trace, upstream_attempt, upstream_chunk)
 from native_sse import NativeSSEDeadlineReceipt, NativeSSEReceiptResponse
+from native_thinking import _members as _json_members
 from native_thinking import native_destination_fields
 from native_signature_fallback import (fallback_supported, missing_signature_error,
                                        with_missing_native_signatures)
@@ -841,6 +842,22 @@ def _record_buffered_outcome(model: str, action: str, started_at: float, status:
     _log_native_usage(_native_body_usage(body))
 
 
+def _sdk_native_provider_error_frame(raw: bytes, start: int, end: int) -> bytes:
+    """The pinned SDK only raises when a streamed envelope starts with error."""
+    # The producer already classified this as a typed provider terminal, and
+    # wrote the object with json.dumps' default separators. Move just this
+    # member, without interpreting or re-encoding any of its siblings.
+    with memoryview(raw) as view:
+        for member in _json_members(raw, start, end):
+            if not raw.startswith(b'"error"', member.key_start, member.key_end):
+                continue
+            if member.delimiter == start:
+                break
+            return b"".join((b"data: {", view[member.key_start:member.end], b", ",
+                             view[start + 1:member.delimiter], view[member.end:end], b"\n\n"))
+        return b"".join((b"data: ", view[start:end], b"\n\n"))
+
+
 async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, deadline: float=None, source: Optional[AsyncIterator]=None,
                         model: str = "", started_at: Optional[float] = None,
                         state: Optional[_NativeStreamState] = None, data_only: bool = False,
@@ -914,7 +931,10 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
                 else:
                     message = "上游流未完整传输，请重新生成或检查网络。"
                 body = _native_error(code, message).body
-            error_frame = b"data: " + body + b"\n\n"
+            if data_only and provider_code is not None and not body.startswith(b'{"error":'):
+                error_frame = _sdk_native_provider_error_frame(body, 0, len(body))
+            else:
+                error_frame = b"data: " + body + b"\n\n"
         finally:
             if events:
                 with anyio.CancelScope(shield=True):
@@ -1163,7 +1183,9 @@ async def _resumable_native(request: Request, api_key: str, model: str, action: 
                     try:
                         accepted = await buf.finish("error", error=error, status_code=(
                             code if isinstance(code, int) and 400 <= code <= 599 else 502),
-                            terminal_frame=terminal_frame)
+                            terminal_frame=terminal_frame,
+                            native_sdk_error_first=(terminal_frame is not None
+                                                    and not terminal_frame.raw.startswith('data: {"error":')))
                     finally:
                         del terminal_frame
                     terminal_error = buf.status == "error" and buf.status_code != 499
@@ -1252,8 +1274,16 @@ async def _resumable_native(request: Request, api_key: str, model: str, action: 
             return _acknowledge_native_http(
                 JSONResponse(buf.payload, status_code=buf.status_code, headers=headers), request, buf)
     if _sdk_native_data_only_view(request):
+        def render(frame: str) -> str | bytes:
+            if frame is buf.native_sdk_error_first_frame:
+                raw = frame.encode()
+                # Numbering a relay-generated terminal adds only the id line.
+                start = raw.index(b"\ndata: ") + len(b"\ndata: ")
+                return _sdk_native_provider_error_frame(raw, start, len(raw) - 2)
+            return data_only_frame(frame)
+
         return ReplayStreamResponse(request, buf, start, headers=headers, heartbeat_frame=GEMINI_HEARTBEAT_FRAME,
-                                    render_frame=data_only_frame)
+                                    render_frame=render)
     return ReplayStreamResponse(request, buf, start, headers=headers)
 
 

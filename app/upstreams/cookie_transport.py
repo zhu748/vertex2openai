@@ -157,13 +157,17 @@ def is_native_tool_error(error_msg: str) -> bool:
     )
 
 
-def is_native_tool_rejection(error: Any) -> bool:
+def is_native_tool_rejection(error: Any, *, http_validation: bool = False) -> bool:
     """A documented error message, not a stringified dictionary of arbitrary data."""
     if isinstance(error, dict):
         code = error.get("code")
         if isinstance(code, int) and 400 <= code <= 599 and code not in (400, 422):
             return False
         grpc = grpc_status_code(error)
+        # A lower-priority cancellation must not change an explicit HTTP
+        # 400/422 validation rejection's existing eligibility for fallback.
+        if grpc == 1 and (http_validation or type(code) is int and code in (400, 422)):
+            grpc = None
         if grpc in _GRPC_TO_HTTP and _GRPC_TO_HTTP[grpc] != 400:
             return False
         error = error.get("message")
@@ -184,13 +188,13 @@ def is_native_tool_error_response(status_code: int, payload: str | bytes) -> boo
         for obj in value if isinstance(value, list) else [value]:
             if not isinstance(obj, dict):
                 continue
-            if any(is_native_tool_rejection(err) for err in envelope_errors(obj)):
+            if any(is_native_tool_rejection(err, http_validation=True) for err in envelope_errors(obj)):
                 return True
             results = obj.get("results")
             if isinstance(results, list):
                 for result in results:
                     errors = result.get("errors") if isinstance(result, dict) else None
-                    if isinstance(errors, list) and any(is_native_tool_rejection(err) for err in errors):
+                    if isinstance(errors, list) and any(is_native_tool_rejection(err, http_validation=True) for err in errors):
                         return True
     except (ValueError, RecursionError, IncompleteResponseError):
         pass
@@ -209,6 +213,7 @@ def _event_has_reply(event: tuple[str, Any]) -> bool:
 # gRPC 状态码 → HTTP：batchGraphql 的 GraphQL 错误块带 extensions.status.code
 # （gRPC 码），结构化信号优先于文本关键词（8=RESOURCE_EXHAUSTED 实测回传）。
 _GRPC_TO_HTTP = {
+    1: 499,  # CANCELLED
     2: 500,  # UNKNOWN
     3: 400,  # INVALID_ARGUMENT
     4: 504,  # DEADLINE_EXCEEDED

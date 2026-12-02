@@ -154,7 +154,7 @@ _MISSING_SETTING = object()
 
 
 def _same_settings_tree(before, after) -> bool:
-    """Cache equality for durable JSON, not Python's True == 1 == 1.0 or editor CAS."""
+    """Exact durable JSON equality for caches and receipts, not editor CAS."""
     if before is after:
         return True
     if type(before) is not type(after):
@@ -1071,13 +1071,16 @@ class AppState:
             intended = {key: current[key] for key in accepted} if expected is not None else {}
             self._state["settings"] = current
             commit()
-        updated = self._merged_settings(saved[0])
+        applied = saved[0]
+        stored = applied.get("settings")
         # If a reload won before I/O, a guarded edit may acknowledge only the
-        # actual accepted values (including canonicalized proxies). A later
-        # writer must not invalidate this write's already durable receipt.
+        # actual accepted values (including canonicalized proxies). Defaults
+        # in the merged response do not stand in for explicitly saved fields.
         for key, value in intended.items():
-            if updated[key] != value:
+            if (not isinstance(stored, dict)
+                    or not _same_settings_tree(stored.get(key, _MISSING_SETTING), value)):
                 raise SettingsConflictError(key)
+        updated = self._merged_settings(applied)
         print(f"🔧 [状态管理器] 已更新 {len(accepted)} 项运行时设置。")
         return updated, any(updated[key] != value for key, value in previous.items())
 
@@ -1132,8 +1135,16 @@ class AppState:
             settings["model_overrides"] = overrides
             self._state["settings"] = settings
             commit()
-        receipt = model_override_receipt(model_name, _saved_model_map(applied[0]).get(model_name, {}))
-        if receipt["saved_override"] != previous:
+        saved_rows = _saved_model_map(applied[0])
+        saved_row = saved_rows.get(model_name, {})
+        receipt = model_override_receipt(model_name, saved_row)
+        if expected is not None:
+            # The public receipt flattens absent and empty rows, but an empty
+            # row still owns its key and prevents selecting a fallback.
+            matches = _same_settings_tree(saved_row, previous) if previous else model_name not in saved_rows
+        else:
+            matches = receipt["saved_override"] == previous
+        if not matches:
             # Explicit reload won before I/O. Keep the editor's draft and require
             # a fresh comparison instead of acknowledging a write that never landed.
             raise SettingsConflictError(model_name)
@@ -1157,7 +1168,9 @@ class AppState:
             settings["model_overrides"] = overrides
             self._state["settings"] = settings
             commit()
-        if _saved_model_map(applied[0]).get(model_name):
+        saved_rows = _saved_model_map(applied[0])
+        retained = model_name in saved_rows if expected is not None else bool(saved_rows.get(model_name))
+        if retained:
             raise SettingsConflictError(model_name)
         print(f"🔧 [状态管理器] 已清除模型 {model_name} 的专属参数。")
         return True
