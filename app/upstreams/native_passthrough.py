@@ -544,7 +544,7 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
                 state=stream_state if stream_state is not None else None,
                 data_only=direct and is_sse_request and _sdk_native_data_only_view(fastapi_request),
                 connection=ClientConnection.for_request(fastapi_request) if direct else None,
-                retained_provider_error=detached_fields.get("_native_retained_provider_error"))
+                retained_terminal=detached_fields.get("_native_retained_terminal"))
 
         # 错误（或非流式响应）：缓冲 body 再透传，顺带供钉定失败判定
         status, ctype, headers, body = await _buffered_upstream_result(upstream)
@@ -594,17 +594,19 @@ class NativeStreamError(RuntimeError):
         super().__init__(str(error))
 
 
-class _RetainedProviderError:
-    """One pending typed status, private to the creating native relay and pump."""
+class _RetainedRelayTerminal:
+    """One post-cleanup error offer, private to the creating relay and pump."""
 
-    __slots__ = ("code",)
+    __slots__ = ("pending",)
 
     def __init__(self):
-        self.code: int | None = None
+        # A disposition (including a local 502) is not proof of a provider code.
+        self.pending: tuple[int, int | None] | None = None
 
-    def take(self) -> int | None:
-        code, self.code = self.code, None
-        return code
+    def take(self) -> tuple[int, int | None] | None:
+        if (offer := self.pending) is not None:
+            self.pending = None
+        return offer
 
 
 def _note_native_sse_provider_error(trace: RequestTrace | None, code: int) -> None:
@@ -862,7 +864,7 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
                         model: str = "", started_at: Optional[float] = None,
                         state: Optional[_NativeStreamState] = None, data_only: bool = False,
                         connection: ClientConnection | None = None,
-                        retained_provider_error: _RetainedProviderError | None = None) -> StreamingResponse:
+                        retained_terminal: _RetainedRelayTerminal | None = None) -> StreamingResponse:
     """把上游 SSE（或 JSON array 流）以解压后的字节转发给客户端。
 
     用 aiter_bytes()（透明解压）：上游可能按我们的 accept-encoding
@@ -921,7 +923,7 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
                     array_provider = (id(exc), exc.provider_code)
                 raise
             if isinstance(exc, NativeStreamError):
-                body, provider_code = exc.payload, exc.provider_code
+                body, code, provider_code = exc.payload, exc.code, exc.provider_code
             else:
                 code, _ = extract_upstream_error(exc)
                 if isinstance(exc, StreamDeadlineExceeded):
@@ -970,8 +972,9 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
                 _note_native_sse_provider_error(current_trace.get(), provider_code)
             if receipt is not None and deadline_message is not None:
                 receipt.stage(error_frame, deadline_message)
-            if retained_provider_error is not None and provider_code is not None:
-                retained_provider_error.code = provider_code
+            if retained_terminal is not None:
+                # Mark this yield, not an earlier read or a still-closing response.
+                retained_terminal.pending = (code, provider_code)
             yield error_frame
 
     async def cleanup():
@@ -1156,42 +1159,40 @@ async def _resumable_native(request: Request, api_key: str, model: str, action: 
                 try:
                     if not event.has_data:
                         continue
-                    expected = provider_error.code
-                    # A genuine 499 can settle the wire without being an error for the owner trace.
-                    atomic_provider = expected is not None
-                    if atomic_provider and buf.done:
+                    offer = relay_terminal.take()
+                    if offer is not None and buf.done:
                         return
-                    error = event.error() if atomic_provider else None
-                    if isinstance(error, dict):
-                        parsed = error.get("code")
-                        if type(parsed) is int and parsed == expected:
-                            # The deadline must not publish a second terminal
-                            # between buffering this error and settling it.
-                            terminal_frame = event
-                    if terminal_frame is None:
+                    if offer is not None and (error := event.error()):
+                        # Any relay-owned error (including local or untyped)
+                        # competes with the deadline in the same locked finish.
+                        terminal_frame = event
+                    else:
                         if await buf.append(buf.event_frame(event)) is None:
                             return
-                        if not atomic_provider:
-                            error = event.error()
+                        error = event.error() if offer is None else None
                 finally:
                     # The accepted numbered receipt is separate. Neither the
                     # next read nor cleanup needs this temporary parsing view.
                     del event
                 if error:
                     code = error.get("code") if isinstance(error, dict) else None
-                    provider_code = provider_error.take()
+                    if offer is None:
+                        status = code if type(code) is int and 400 <= code <= 599 else 502
+                        provider_code = None
+                    else:
+                        status, provider_code = offer
+                    typed_provider = provider_code is not None and type(code) is int and code == provider_code
                     try:
-                        accepted = await buf.finish("error", error=error, status_code=(
-                            code if isinstance(code, int) and 400 <= code <= 599 else 502),
+                        accepted = await buf.finish("error", error=error, status_code=status,
                             terminal_frame=terminal_frame,
-                            native_sdk_error_first=(terminal_frame is not None
+                            native_sdk_error_first=(typed_provider and terminal_frame is not None
                                                     and not terminal_frame.raw.startswith('data: {"error":')))
                     finally:
                         del terminal_frame
                     terminal_error = buf.status == "error" and buf.status_code != 499
                     # A matching wire code alone could come from a local error;
                     # only this pump's accepted, non-cancelled provider terminal counts.
-                    if accepted and terminal_error and type(code) is int and code == provider_code:
+                    if accepted and terminal_error and typed_provider:
                         _note_native_sse_provider_error(buf.owner_trace, code)
                     return
             await buf.finish()
@@ -1216,7 +1217,7 @@ async def _resumable_native(request: Request, api_key: str, model: str, action: 
         metadata = HTTPConnection(request.scope) if type(request) is Request else request
         detached = DetachedRequest(metadata)
         detached._native_retained_setup_owner = (buf.deadline_monotonic, ref(buf))
-        provider_error = detached._native_retained_provider_error = _RetainedProviderError()
+        relay_terminal = detached._native_retained_terminal = _RetainedRelayTerminal()
 
         async def setup():
             try:

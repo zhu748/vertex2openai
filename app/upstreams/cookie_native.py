@@ -237,6 +237,17 @@ class _NativeClientDisconnected(NativeBridgeError):
         super().__init__(499, "客户端已断开连接。")
 
 
+def _note_delivered_bridge_failure(request: Request) -> None:
+    """Record the bridge's own 502 without logging exception text or duplicating observer events."""
+    connection = ClientConnection.for_request(request)
+    if (connection is None or connection.closed or not connection.delivery_possible
+            or (trace := current_trace.get()) is None):
+        return
+    seen = trace.snapshot()
+    if seen["outcome"] != "error" or seen.get("error_code") != 502:
+        trace.note_error("Cookie 原生流式桥接失败。", 502)
+
+
 # ============================================================
 # 请求侧：Gemini 原生 JSON → batchGraphql variables
 # ============================================================
@@ -1074,15 +1085,15 @@ async def _handle_native_request_impl(fastapi_request: Request, model: str, acti
                             and (trace := current_trace.get()) is not None):
                         trace.note_error("上游原生流式请求失败。", exc.code)
                     yield chunk
-            except IncompleteResponseError as exc:
-                stats.add_error()
-                for chunk in encode(_google_error_body(502, str(exc), "UNAVAILABLE")):
-                    yield chunk
             except Exception as exc:
                 stats.add_error()
-                for chunk in encode(_google_error_body(502, f"Cookie 通道桥接异常：{type(exc).__name__}: {exc}"[:1024],
-                                                       "UNAVAILABLE")):
+                message = (str(exc) if isinstance(exc, IncompleteResponseError) else
+                           f"Cookie 通道桥接异常：{type(exc).__name__}: {exc}"[:1024])
+                for chunk in encode(_google_error_body(502, message, "UNAVAILABLE")):
                     yield chunk
+                # The direct ASGI sender only pulls again after the terminal's
+                # send returns. A rejected or silently discarded write isn't a receipt.
+                _note_delivered_bridge_failure(fastapi_request)
             if not use_sse:
                 yield "]"
 

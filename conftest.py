@@ -158,6 +158,8 @@ def _reset_shared_singletons() -> None:
     # 模型清单缓存：强制下一模块重新加载（单文件运行同样从冷缓存开始）。
     model_loader._model_cache = None
     model_loader._next_refresh_allowed = 0.0
+    model_loader._source_retry_deadlines.clear()
+    model_loader._source_key.cache_clear()
     model_loader._refresh_task = None
     # 控制台登录会话与失败计数。
     console_auth._sessions.clear()
