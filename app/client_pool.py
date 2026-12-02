@@ -330,46 +330,35 @@ def _make_sdk_closer(client: Any) -> Callable[[], Any]:
     return _close
 
 
-class HttpxClientPool:
-    """httpx.AsyncClient 池（签名 → 客户端），LRU 上限 6。
+class _LeasedAsyncClientPool:
+    """Signature-keyed LRU for clients with an async close; no transport policy."""
 
-    Gemini 原生透传通道已支持 **Key 级代理**：不同 Key 可能挂不同出口，
-    同一时刻需要的客户端形态不再唯一，单槽换新会造成频繁重建——
-    改为按（解析后代理, 证书）分桶 LRU。签名变化（控制台热改代理 /
-    换 Key 换代理）时旧客户端延迟回收，不打断飞行中的流。
-    """
+    _namespace: str
+    _maxsize: int
 
-    def __init__(self, maxsize: int = 6):
+    def __init__(self):
         self._lock = threading.Lock()
-        self._maxsize = max(1, int(maxsize))
         self._entries: dict[tuple, Any] = {}
 
-    def get(self, factory: Callable[[], Any], proxy_uri: Optional[str] = None) -> Any:
-        """取（或建）当前签名对应的共享客户端。调用方**不要关闭**它。
-
-        proxy_uri：该次调用的代理原始 URI（None=跟随全局，""=直连）。
-        factory 收到的 client_kwargs 已由调用方按同一代理构造。
-        """
-        sig = _direct_signature(proxy_uri)
+    def _get_or_create(self, sig, closer, factory, *args, usage=None, schedule=None):
         with self._lock:
             hit = self._entries.get(sig)
             if hit is not None:
-                # LRU 触碰：pop 再放回，dict 插入序 = 最近使用序
                 self._entries.pop(sig)
                 self._entries[sig] = hit
-                return _closer.track(hit)
+                return closer.track(hit, usage)
 
-        # ensure_capacity 先于 reclaim（同上 C-10：回收成功后腾容量抛错会孤儿化客户端）。
-        _closer.ensure_capacity(int(len(self._entries) >= self._maxsize))
-        client = _closer.reclaim(("httpx", id(self), sig))
+        # A capacity rejection must leave a reclaimable client with its owner.
+        closer.ensure_capacity(int(len(self._entries) >= self._maxsize))
+        client = closer.reclaim((self._namespace, id(self), sig))
         if client is None:
-            client = factory()
+            client = factory(*args)  # construct outside the LRU lock
         stale: list = []
         with self._lock:
             hit = self._entries.get(sig)
             if hit is not None:
-                # 竞态窗口：别的协程刚建好同签名客户端，用它；
-                # 我们手里这个没人用过，直接进宽限关闭。
+                # A competing factory already published its client. The loser
+                # must close once, but must never shadow that signature in retirement.
                 stale.append((None, client))
                 client = hit
             else:
@@ -378,21 +367,21 @@ class HttpxClientPool:
                     oldest = next(iter(self._entries))
                     if oldest == sig:
                         break
-                    stale.append((("httpx", id(self), oldest), self._entries.pop(oldest)))
+                    stale.append(((self._namespace, id(self), oldest), self._entries.pop(oldest)))
 
         for retired_key, c in stale:
-            _closer.schedule(_make_httpx_closer(c), key=retired_key, resource=c)
-        return _closer.track(client)
+            (schedule or closer.schedule)(_make_async_closer(c), key=retired_key, resource=c)
+        return closer.track(client, usage)
 
     async def aclose(self) -> None:
         with self._lock:
-            clients = [c for c in self._entries.values()]
+            clients = list(self._entries.values())
             self._entries.clear()
         for client in clients:
-            await _make_httpx_closer(client)()
+            await _make_async_closer(client)()
 
 
-def _make_httpx_closer(client: Any) -> Callable[[], Any]:
+def _make_async_closer(client: Any) -> Callable[[], Any]:
     async def _aclose():
         try:
             await client.aclose()
@@ -400,6 +389,20 @@ def _make_httpx_closer(client: Any) -> Callable[[], Any]:
             pass
 
     return _aclose
+
+
+class HttpxClientPool(_LeasedAsyncClientPool):
+    """Gemini 透传客户端按解析后代理和证书分桶，不因换 Key 打断飞行中的流。"""
+
+    _namespace = "httpx"
+
+    def __init__(self, maxsize: int = 6):
+        super().__init__()
+        self._maxsize = max(1, int(maxsize))
+
+    def get(self, factory: Callable[[], Any], proxy_uri: Optional[str] = None) -> Any:
+        """取共享客户端，不要关闭；None 跟随全局代理，空串直连。"""
+        return self._get_or_create(_direct_signature(proxy_uri), _closer, factory)
 
 
 def schedule_graceful_close(close: Callable[[], Any], *, key=None, resource=None) -> None:

@@ -10,7 +10,6 @@ from contextlib import asynccontextmanager
 import asyncio
 import codecs
 import math
-import threading
 from typing import Any, AsyncIterator, Callable
 
 import httpx
@@ -20,7 +19,7 @@ from proxy_tls import build_httpx_proxy
 from stream_cleanup import AttemptCancellation
 
 from runtime_state import app_state
-from client_pool import register_extra_pool_closer, schedule_graceful_close, _closer
+from client_pool import _LeasedAsyncClientPool, _closer, register_extra_pool_closer, schedule_graceful_close
 
 # 控制台可选的伪装档案（curl_cffi 泛别名会跟随其内置的最新浏览器版本）
 SUPPORTED_PROFILES = ("off", "chrome", "edge", "safari", "firefox", "safari_ios")
@@ -369,24 +368,18 @@ def _create_upstream_client(client_kwargs: dict, shape: tuple[str, int | None] |
 # ============================================================
 # Cookie 通道客户端池：签名 → 客户端，跨请求复用
 # ============================================================
-# 上限 16：签名含（伪装档案 × 解析后代理 URL × 超时形态）。多 Cookie 账号
-# 各挂账号级代理 + 全局兑底时活跃组合轻松超过旧上限 4——每请求 LRU 淘汰
-# 意味着新建 + 重新 TCP/TLS 握手（池化核心收益被抵消），每个被淘汰客户端
-# 还要挂 7230s 延迟关闭任务。16 覆盖典型多账号部署且内存开销可忽略。
+# 多账号会用不同的代理和超时形态，保留足够的桶以避免反复握手。
 _UPSTREAM_POOL_MAX = 16
 
 
-class _UpstreamClientPool:
-    """（伪装档案, 代理, 超时, 重定向, 证书）→ 客户端，LRU 上限 _UPSTREAM_POOL_MAX。
+class _UpstreamClientPool(_LeasedAsyncClientPool):
+    """按生效的 Cookie 传输形态分桶；纯 HTTPX 不因 curl 容量变化分桶。"""
 
-    客户端创建/登记在锁内完成（两个构造器都是纯内存操作，无 IO）；
-    被淘汰的客户端交给延迟关闭器（护住飞行中的流）。签名覆盖
-    连接设置与 curl 实际生效的档案/容量；纯 HTTPX 不因 curl 容量变化分桶。
-    """
+    _namespace = "cookie"
 
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._entries: dict[tuple, Any] = {}
+    @property
+    def _maxsize(self):
+        return _UPSTREAM_POOL_MAX
 
     @staticmethod
     def _signature(client_kwargs: dict, shape: tuple[str, int | None]) -> tuple:
@@ -405,54 +398,8 @@ class _UpstreamClientPool:
     def get(self, client_kwargs: dict, factory: Callable[[dict, tuple[str, int | None]], Any], *, usage=None) -> Any:
         shape = _transport_shape()
         sig = self._signature(client_kwargs, shape)
-        with self._lock:
-            hit = self._entries.get(sig)
-            if hit is not None:
-                # LRU 触碰：pop 再放回，dict 插入序 = 最近使用序
-                self._entries.pop(sig)
-                self._entries[sig] = hit
-                return _closer.track(hit, usage)
-
-        # ensure_capacity 先于 reclaim（同 C-10：避免回收成功后腾容量抛错孤儿化客户端）。
-        _closer.ensure_capacity(int(len(self._entries) >= _UPSTREAM_POOL_MAX))
-        client = _closer.reclaim(("cookie", id(self), sig))
-        if client is None:
-            client = factory(client_kwargs, shape)
-        stale: list = []
-        with self._lock:
-            hit = self._entries.get(sig)
-            if hit is not None:
-                # 竞态窗口：别的协程先建好同签名客户端，用它
-                stale.append((None, client))
-                client = hit
-            else:
-                self._entries[sig] = client
-                while len(self._entries) > _UPSTREAM_POOL_MAX:
-                    oldest = next(iter(self._entries))
-                    if oldest == sig:
-                        break
-                    stale.append((("cookie", id(self), oldest), self._entries.pop(oldest)))
-
-        for retired_key, c in stale:
-            schedule_graceful_close(_make_upstream_closer(c), key=retired_key, resource=c)
-        return _closer.track(client, usage)
-
-    async def aclose(self) -> None:
-        with self._lock:
-            clients = list(self._entries.values())
-            self._entries.clear()
-        for client in clients:
-            await _make_upstream_closer(client)()
-
-
-def _make_upstream_closer(client: Any) -> Callable[[], Any]:
-    async def _aclose():
-        try:
-            await client.aclose()
-        except Exception:
-            pass
-
-    return _aclose
+        return self._get_or_create(sig, _closer, factory, client_kwargs, shape,
+                                   usage=usage, schedule=schedule_graceful_close)
 
 
 _upstream_client_pool = _UpstreamClientPool()

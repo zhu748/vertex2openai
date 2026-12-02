@@ -38,7 +38,8 @@ if _APP_DIR not in sys.path:
 #    依赖失败的直接根源之一，已同步改为该值）。
 # ---------------------------------------------------------------------------
 TEST_API_KEY = "test-key"
-_STATE_DIR = tempfile.mkdtemp(prefix="v2o-conftest-state-")
+_STATE_OWNER = tempfile.TemporaryDirectory(prefix="v2o-conftest-state-")
+_STATE_DIR = _STATE_OWNER.name
 _CANONICAL_ENV = {
     "STATE_DIR": _STATE_DIR,
     "API_KEY": TEST_API_KEY,
@@ -55,7 +56,7 @@ _apply_canonical_env()
 
 # 抢先导入：config / main / runtime_state 等单例自此固定为规范环境取值，
 # 测试模块导入期的 os.environ 覆盖不再影响它们。
-import config  # noqa: E402,F401  isort:skip
+import config as _app_config  # noqa: E402,F401  isort:skip
 import main  # noqa: E402,F401  isort:skip
 
 import client_pool  # noqa: E402  isort:skip
@@ -170,6 +171,11 @@ def _reset_shared_singletons() -> None:
 # 3. pytest 钩子。
 # ---------------------------------------------------------------------------
 _current_module_key = None
+
+
+def pytest_configure(config):
+    # 收集模式也会导入应用；只回收本会话在导入前创建的目录。
+    config.add_cleanup(_STATE_OWNER.cleanup)
 
 
 def pytest_collection_modifyitems(session, config, items):  # noqa: A002 —— 钩子签名固定

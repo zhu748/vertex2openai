@@ -1080,6 +1080,10 @@ class AppState:
             if (not isinstance(stored, dict)
                     or not _same_settings_tree(stored.get(key, _MISSING_SETTING), value)):
                 raise SettingsConflictError(key)
+        # A legacy-only edit writes the entire fallback order, not just its first-entry alias.
+        if ("proxy_url" in intended and "proxy_urls" not in intended
+                and not _same_settings_tree(stored.get("proxy_urls", _MISSING_SETTING), current["proxy_urls"])):
+            raise SettingsConflictError("proxy_url")
         updated = self._merged_settings(applied)
         print(f"🔧 [状态管理器] 已更新 {len(accepted)} 项运行时设置。")
         return updated, any(updated[key] != value for key, value in previous.items())

@@ -116,7 +116,7 @@ class AppStateEncryptionTests(unittest.TestCase):
 
     def setUp(self):
         _strip_state_crypto_caches()
-        self.directory = tempfile.mkdtemp(prefix="round17-state-")
+        self.directory = self.enterContext(tempfile.TemporaryDirectory(prefix="round17-state-"))
         self.state_file = str(Path(self.directory) / "web_state.json")
         self._state_file_patch = mock.patch.object(runtime_state, "STATE_FILE", self.state_file)
         self._state_file_patch.start()

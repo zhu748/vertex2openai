@@ -159,3 +159,42 @@ def test_guard_admission_still_accepts_the_editors_json_number(editor):
     })
     assert response.status_code == 200, response.text
     assert response.json()["default_temperature"] == 0.5
+
+
+@pytest.mark.parametrize(("winning_order", "guarded", "status"), [
+    pytest.param(("a", "x", "c"), True, 409, id="changed-fallback"),
+    pytest.param(("a", "c", "b"), True, 409, id="reordered-fallbacks"),
+    pytest.param(None, True, 409, id="only-implicit-list"),
+    pytest.param(("a", "b", "c"), True, 200, id="canonical-order"),
+    pytest.param(("a", "x", "c"), False, 200, id="unguarded-winner"),
+])
+def test_legacy_proxy_receipt_requires_its_explicit_ordered_list(editor, monkeypatch, winning_order, guarded, status):
+    _, state, _ = editor
+    old = "http://old.example:80"
+    state.update_settings({"proxy_url": old})
+    # The singular input accepts multiple lines and normalizes ports and duplicates.
+    requested = ("a",) if winning_order is None else ("a", "b", "c", "b")
+    payload = {"proxy_url": "\n".join(f"http://{name}.example" for name in requested)}
+    if guarded:
+        payload["_expected"] = {"proxy_url": {"present": True, "value": old}}
+    first = "http://a.example:80"
+    winners = [f"http://{name}.example:80" for name in winning_order] if winning_order is not None else None
+
+    def change(settings):
+        settings["proxy_url"] = first
+        if winners is None:
+            del settings["proxy_urls"]
+        else:
+            settings["proxy_urls"] = winners
+
+    response = _reload_before_save(editor, monkeypatch, "POST", GLOBAL_URL, payload, change)
+    disk = runtime_state.AppState()
+    monkeypatch.setattr(runtime_state, "app_state", disk)
+    assert disk.get_raw_stored_setting("proxy_url") == first
+    assert disk.get_raw_stored_setting("proxy_urls") == winners
+    assert runtime_state.get_effective_proxy_urls() == (winners if winners is not None else [first])
+    assert response.status_code == status, response.text
+    if status == 409:
+        assert response.json()["field"] == "proxy_url"
+    else:
+        assert (response.json()["proxy_url"], response.json()["proxy_urls"]) == (first, winners)
