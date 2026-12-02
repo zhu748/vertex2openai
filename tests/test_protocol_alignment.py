@@ -188,7 +188,9 @@ class KeyManager:
         return dict(self.records[0])
 
 
-class SearchVariantPassthroughTests(unittest.TestCase):
+class NativeAliasPassthroughHarness(unittest.TestCase):
+    """Shared offline provider setup for the native model alias tests."""
+
     def setUp(self):
         self.stats = ProxyStats()
         self.settings = dict(config.DEFAULT_SETTINGS, retry_max=2,
@@ -221,6 +223,8 @@ class SearchVariantPassthroughTests(unittest.TestCase):
         self.addCleanup(lambda: asyncio.run(self.upstream.aclose()))
         self.client = TestClient(main.app)
 
+
+class SearchVariantPassthroughTests(NativeAliasPassthroughHarness):
     def test_generate_content_strips_suffix_and_injects_search_tool(self):
         response = self.client.post(
             "/v1beta/models/gemini-test-search:generateContent",
@@ -273,9 +277,7 @@ class SearchVariantPassthroughTests(unittest.TestCase):
 # ============================================================
 # 4b. 透传生图分辨率后缀变体（剥后缀 + 注入 imageConfig.imageSize）
 # ============================================================
-class ImageSizeVariantPassthroughTests(SearchVariantPassthroughTests):
-    """复用 -search 透传测试的全部基建（同一上游 MockTransport / 补丁）。"""
-
+class ImageSizeVariantPassthroughTests(NativeAliasPassthroughHarness):
     def test_generate_content_strips_suffix_and_injects_image_size(self):
         response = self.client.post(
             "/v1beta/models/gemini-3.1-flash-image-4k:generateContent",

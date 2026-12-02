@@ -48,6 +48,10 @@ class ClientConnection:
         self.final_body_sent = False
         self.event = asyncio.Event()
         self.listeners = []
+        # A direct native array can both charge an error and re-raise it. The
+        # optional (exception identity, HTTP code) cannot retain its payload.
+        self.native_array_error_counted = False
+        self.native_array_provider: tuple[int, int] | None = None
 
     @classmethod
     def for_request(cls, request):

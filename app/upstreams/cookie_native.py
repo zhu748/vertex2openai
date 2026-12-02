@@ -231,6 +231,13 @@ class NativeBridgeError(Exception):
         super().__init__(message)
 
 
+class _NativeClientDisconnected(NativeBridgeError):
+    """The downstream request reported a disconnect; a provider's HTTP 499 is not this signal."""
+
+    def __init__(self):
+        super().__init__(499, "客户端已断开连接。")
+
+
 # ============================================================
 # 请求侧：Gemini 原生 JSON → batchGraphql variables
 # ============================================================
@@ -870,7 +877,7 @@ async def _events_with_retry(fastapi_request: Request, record: dict, body: dict,
     retry_max, backoff_sec, jitter_sec = get_retry_settings()
     for attempt in range(retry_max + 1):
         if await fastapi_request.is_disconnected():
-            raise NativeBridgeError(499, "客户端已断开连接。")
+            raise _NativeClientDisconnected()
         if attempt:
             stats.add_retry()
         req_headers = build_headers(cookie_str)
@@ -934,7 +941,7 @@ async def _events_with_retry(fastapi_request: Request, record: dict, body: dict,
             ):
                 yield "heartbeat", None
             if await fastapi_request.is_disconnected():
-                raise NativeBridgeError(499, "客户端已断开连接。")
+                raise _NativeClientDisconnected()
     raise NativeBridgeError(429, "上游持续限流，重试多次仍失败。")
 
 
@@ -1066,12 +1073,13 @@ async def _handle_native_request_impl(fastapi_request: Request, model: str, acti
                 print(f"✅ [Cookie 原生桥] {model} | 流式完成 | {assembler.part_count} parts")
             except asyncio.CancelledError:
                 raise
+            except _NativeClientDisconnected:
+                return
             except NativeBridgeError as exc:
-                if exc.code == 499:
-                    return
                 stats.add_error()
                 for chunk in encode(_google_error_body(exc.code, exc.message, retry_after=exc.retry_after)):
-                    if (use_sse and type(exc.code) is int and 400 <= exc.code <= 599
+                    # A provider 499 is a real terminal even for an array reader.
+                    if ((use_sse or exc.code == 499) and type(exc.code) is int and 400 <= exc.code <= 599
                             and (connection := ClientConnection.for_request(fastapi_request)) is not None
                             and not connection.closed and connection.delivery_possible
                             and (trace := current_trace.get()) is not None):

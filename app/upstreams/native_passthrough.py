@@ -26,7 +26,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from google.genai.types import BlockedReason
 from starlette.background import BackgroundTasks
-from starlette.requests import HTTPConnection
+from starlette.requests import ClientDisconnect, HTTPConnection
 from request_connection import ClientConnection
 from request_ingress import hold_ingress
 from replay_event import ReplayEvent, data_only_frame
@@ -535,14 +535,14 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
         if is_stream and upstream.status_code < 400:
             # Match the existing replay reader profile, but do not project a
             # detached producer: its receipt must still serve raw readers.
-            direct_sse = is_sse_request and not isinstance(fastapi_request, DetachedRequest)
+            direct = not isinstance(fastapi_request, DetachedRequest)
             return await _relay_stream(
                 upstream, keepalive=is_sse_request,
                 deadline=deadline, source=prefetched,
                 model=model, started_at=started_at,
                 state=stream_state if stream_state is not None else None,
-                data_only=direct_sse and _sdk_native_data_only_view(fastapi_request),
-                connection=ClientConnection.for_request(fastapi_request) if direct_sse else None,
+                data_only=direct and is_sse_request and _sdk_native_data_only_view(fastapi_request),
+                connection=ClientConnection.for_request(fastapi_request) if direct else None,
                 retained_provider_error=detached_fields.get("_native_retained_provider_error"))
 
         # 错误（或非流式响应）：缓冲 body 再透传，顺带供钉定失败判定
@@ -867,6 +867,8 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
         started = True
         total = 0
         completed = False
+        array_failure = False
+        array_provider = None
         events = None
         error_frame = None
         provider_code = None
@@ -895,6 +897,11 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
             completed = True
         except Exception as exc:
             if not keepalive:
+                # The array has no in-band error frame. Keep the original
+                # exception and its cleanup; only a producer failure qualifies.
+                array_failure = connection is not None and not isinstance(exc, ClientDisconnect)
+                if array_failure and isinstance(exc, NativeStreamError) and exc.provider_code is not None:
+                    array_provider = (id(exc), exc.provider_code)
                 raise
             if isinstance(exc, NativeStreamError):
                 body, provider_code = exc.payload, exc.provider_code
@@ -924,10 +931,17 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
             else:
                 # 响应头已发送为 200，中间件无法根据状态码捕获流中失败。
                 stats.add_error()
+                if array_failure:
+                    # Keep the producer as owner: ASGI 2.4 can translate even
+                    # an upstream OSError into ClientDisconnect above this point.
+                    connection.native_array_error_counted = True
                 print(f"✂️ [Gemini 透传] {model or '未知模型'} | 流式中止 | "
                       f"已转发 {total} 字节 | 耗时 {elapsed:.1f}s"
                       "（客户端断开或上游/网络异常）。")
             await _close_upstream(upstream)
+            if array_provider is not None:
+                # A failed close must not pass a superseded provider status.
+                connection.native_array_provider = array_provider
         if error_frame is not None:
             if (provider_code is not None and connection is not None and not connection.closed
                     and connection.delivery_possible):

@@ -363,10 +363,13 @@ class StatsMiddleware:
             # 未开始时计数，这类请求在大盘上既非 success 也非 error，
             # total ≠ success + error 的差值永久累积（口径漂移，2026-10 修复）。
             # error_counted 防止 4xx/5xx start 后再抛异常的双重计数。
-            if not error_counted:
+            if not error_counted and not connection.native_array_error_counted:
                 stats.add_error()
                 error_counted = True
-            trace.fail(str(exc))
+            provider = connection.native_array_provider
+            code = (provider[1] if provider is not None and provider[0] == id(exc)
+                    and not connection.closed and connection.delivery_possible else None)
+            trace.fail(str(exc), code)
             raise
         finally:
             if body_gate is not None:

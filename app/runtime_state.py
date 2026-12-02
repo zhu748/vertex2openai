@@ -950,7 +950,9 @@ class AppState:
         # Return this write's durable view, never a subsequently staged draft.
         saved = []
         with self._write_transaction(on_saved=saved.append) as commit:
-            _check_expected_settings(self.get_settings(committed=False), expected)
+            # Only None and a plain empty dict are guaranteed to have no checks.
+            if expected is not None and (type(expected) is not dict or expected):
+                _check_expected_settings(self.get_settings(committed=False), expected)
             previous = self.get_committed_settings(*watch) if watch else {}
             current = self._state.get("settings")
             current = dict(current) if isinstance(current, dict) else {}
