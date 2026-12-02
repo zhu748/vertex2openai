@@ -7,7 +7,7 @@ const path=require('node:path');
 const {JSDOM,VirtualConsole}=require('jsdom');
 const root=path.resolve(__dirname,'..');
 const tick=()=>new Promise(r=>setTimeout(r,20));
-async function main(){
+async function main(beforeBootstrap){
  const errors=[],requests=[],clipboard=[];
  let passed=0;const check=label=>{passed++;console.log('✓ '+label);};
  const virtualConsole=new VirtualConsole();virtualConsole.on('jsdomError',e=>errors.push(e.message));
@@ -80,9 +80,11 @@ async function main(){
  function edit(id,value){const input=el(id);if(input.type==='checkbox')input.checked=value;else input.value=value;input.dispatchEvent(new w.Event('input',{bubbles:true}));input.dispatchEvent(new w.Event('change',{bubbles:true}));}
  async function save(id){el(id).click();await tick();}
  try{
+  const verifyBootstrap=beforeBootstrap?.({w,d,el,edit,requests,tick,intercept:handler=>{transport=handler;}});
   for(const name of [...d.querySelectorAll('script[src]')].map(script=>new URL(script.src).pathname).filter(src=>src.startsWith('/static/')&&src.endsWith('.js')).map(src=>path.basename(src)))require('node:vm').runInContext(fs.readFileSync(path.join(root,'app/static',name),'utf8'),dom.getInternalVMContext(),{filename:name});
   await tick();
   assert.deepEqual(errors,[]);
+  if(verifyBootstrap){await verifyBootstrap();assert.deepEqual(errors,[]);return;}
   assert.equal(w.consoleForms.dirty(),false);
   assert.equal(el('recent-rate').textContent,'50.0%');
   assert.equal(el('runtime-save-bar').closest('[role=tabpanel]').id,'view-runtime');
@@ -1125,4 +1127,5 @@ async function main(){
   console.log(`${passed} groups of console DOM checks passed. Layout requires the browser suite.`);
  }finally{dom.window.close();}
 }
-main().catch(error=>{console.error(error);process.exitCode=1;});
+module.exports=main;
+if(require.main===module)main().then(()=>require('./verify_console_channel_reads.cjs')(main)).catch(error=>{console.error(error);process.exitCode=1;});

@@ -14,6 +14,41 @@
 (() => {
   if (window.credentialList) return;
 
+  // Each channel dataset has its own clock. Order successful snapshots, not
+  // attempts: a failed retry can still leave the startup GET as the only data.
+  function orderedReads(endpoint, publish, errorText) {
+    let issued = 0,
+      applied = 0,
+      reported = 0;
+    async function load() {
+      const order = ++issued;
+      try {
+        const data = await readJSON(endpoint);
+        if (order > applied) {
+          publish(data); // validation must succeed before advancing the clock
+          applied = order;
+        }
+        if (order > reported) {
+          reported = order;
+          loadNotice('channel', '', endpoint);
+        }
+      } catch (e) {
+        if (order > reported) {
+          reported = order;
+          loadNotice('channel', errorText(e), endpoint);
+        }
+      }
+    }
+    function confirmed() {
+      // A GET started even during the POST may have sampled pre-commit data.
+      // Do not block GETs started after this authoritative acknowledgement.
+      applied = reported = issued;
+      loadNotice('channel', '', endpoint);
+    }
+    return { load, confirmed };
+  }
+  const validRevision = (value) => typeof value === 'string' && value.trim() !== '';
+
   /* cfg 字段：
    *   endpoint       列表端点（GET 加载 / POST 保存）
    *   itemsKey       请求与响应里的列表字段名（'keys' / 'accounts'）
@@ -28,7 +63,7 @@
   function create(cfg) {
     // A 2xx alone does not confirm what was durably saved. Validate and copy
     // before touching any row, revision or dirty baseline (a valid [] is fine).
-    function publishList(data) {
+    function listReceipt(data) {
       const rows = data?.[cfg.itemsKey];
       if (
         !Array.isArray(rows) ||
@@ -41,14 +76,14 @@
       const revision = data.revision ?? null;
       // Older consoles may genuinely have no revision. Once the server has
       // demonstrated compare-and-set support, a partial receipt cannot turn it off.
-      if (
-        (revision !== null || cfg.getRevision() !== null) &&
-        (typeof revision !== 'string' || !revision.trim())
-      ) {
+      if ((revision !== null || cfg.getRevision() !== null) && !validRevision(revision)) {
         const error = new Error('响应中缺少有效的账号列表版本；草稿已保留，请重新加载并核对结果');
         error.ui = true;
         throw error;
       }
+      return { rows, revision };
+    }
+    function publishList({ rows, revision }) {
       const items = rows.map(credentialCopy);
       const saved = items.map(credentialCopy);
       cfg.setItems(items);
@@ -57,16 +92,13 @@
       cfg.markLoaded();
       cfg.render();
       window.consoleForms?.saved(cfg.formsGroup);
-      return items.length;
     }
 
-    async function load() {
-      try {
-        publishList(await readJSON(cfg.endpoint));
-      } catch (e) {
-        loadNotice('channel', cfg.noticeLabel + e.message + '。' + cfg.loadRetryHint);
-      }
-    }
+    const reads = orderedReads(
+      cfg.endpoint,
+      (data) => publishList(listReceipt(data)),
+      (e) => cfg.noticeLabel + e.message + '。' + cfg.loadRetryHint
+    );
 
     async function save() {
       if (!cfg.isLoaded()) {
@@ -86,16 +118,22 @@
         return;
       }
       try {
+        const before = cfg.getRevision();
         const r = await fetch(cfg.endpoint, {
           signal: AbortSignal.timeout(30000),
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ [cfg.itemsKey]: payload, revision: cfg.getRevision() })
+          body: JSON.stringify({ [cfg.itemsKey]: payload, revision: before })
         });
         const d = await r.json();
         if (r.ok) {
-          const count = publishList(d);
-          toast('已保存 ' + count + ' 个' + cfg.toastNoun + '（已热生效）');
+          const receipt = listReceipt(d);
+          // An opaque revision is comparable only for equality. If a reload
+          // already published another revision, do not rewind it (or redraw
+          // drafts when that reload already showed this very receipt).
+          if (cfg.getRevision() === before) publishList(receipt);
+          reads.confirmed();
+          toast('已保存 ' + receipt.rows.length + ' 个' + cfg.toastNoun + '（已热生效）');
         } else {
           const message = await responseError(r, '保存失败', d);
           if (r.status === 409) loadNotice('channel', message);
@@ -127,8 +165,13 @@
       if (cfg.afterRemove) cfg.afterRemove();
     }
 
-    return { load, save, add, remove };
+    function confirmRevision(revision) {
+      if (!validRevision(revision)) return;
+      cfg.setRevision(revision);
+      reads.confirmed();
+    }
+    return { load: reads.load, save, add, remove, confirmRevision };
   }
 
-  window.credentialList = { create };
+  window.credentialList = { create, orderedReads };
 })();

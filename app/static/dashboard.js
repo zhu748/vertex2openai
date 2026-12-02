@@ -65,7 +65,16 @@
       );
     return response.json();
   }
-  function loadNotice(section, message) {
+  const channelNotices = new Map();
+  function loadNotice(section, message, source) {
+    if (section === 'channel') {
+      // Each independently loaded resource owns its error. A successful Key
+      // GET must not hide the retry button for a failed mode or Cookie GET.
+      if (message) channelNotices.set(source, message);
+      else if (source) channelNotices.delete(source);
+      else channelNotices.clear(); // explicit configuration retry
+      message = [...channelNotices.values()].join('；');
+    }
     if (section === 'params') {
       const other = $('runtime-load-error');
       if (other) {
@@ -274,6 +283,7 @@
 
   /* ---------- Channel ---------- */
   let currentMode = 'api_key';
+  const validMode = (mode) => ['api_key', 'web_proxy', 'mixed'].includes(mode);
   function renderMode(mode) {
     $('keys-box').classList.toggle('hidden', mode === 'web_proxy');
     $('cookie-box').classList.toggle('hidden', mode === 'api_key');
@@ -283,12 +293,28 @@
       mixed: '通道 Key + Cookie 混合'
     }[mode];
   }
+  const runtimeReads = credentialList.orderedReads(
+    '/api/settings/runtime',
+    (data) => {
+      let mode = data?.mode;
+      if (data && !Object.hasOwn(data, 'mode') && typeof data.use_web_proxy === 'boolean')
+        mode = data.use_web_proxy ? 'web_proxy' : 'api_key';
+      if (!validMode(mode)) throw new Error('未返回有效通道模式');
+      currentMode = mode;
+      runtimeLoaded = true;
+      document.querySelector(`input[name=mode][value=${mode}]`).checked = true;
+      renderMode(mode);
+    },
+    (e) => '通道状态' + e.message + '。可重新加载配置。'
+  );
   async function updateMode(m) {
     if (!runtimeLoaded) {
       document.querySelectorAll('input[name=mode]').forEach((r) => (r.checked = false));
       toast('通道状态尚未加载，请先重新加载配置');
       return;
     }
+    const before = currentMode;
+    let reconcile = false;
     const radios = document.querySelectorAll('input[name=mode]');
     radios.forEach((r) => (r.disabled = true));
     // 先乐观切显示，请求失败则弹提示并回滚（旧版无错误处理，后端 500 时 UI 与实际状态脱节）
@@ -301,8 +327,15 @@
         body: JSON.stringify({ mode: m })
       });
       const receipt = await r.json().catch(() => null);
-      const valid = ['api_key', 'web_proxy', 'mixed'].includes(receipt?.mode);
-      if (valid && (r.ok || r.status === 409)) currentMode = receipt.mode;
+      const valid = validMode(receipt?.mode);
+      if (valid && (r.ok || r.status === 409)) {
+        // The GET that showed a third mode could have sampled either side
+        // of this unconditional write. Use the receipt now, then read once
+        // after it instead of guessing which observation came last.
+        reconcile = currentMode !== before && currentMode !== receipt.mode;
+        currentMode = receipt.mode;
+        runtimeReads.confirmed();
+      }
       if (!r.ok) throw new Error(receipt?.error || 'HTTP ' + r.status);
       if (!valid) throw new Error('服务器未返回有效通道模式');
     } catch (e) {
@@ -314,18 +347,10 @@
         r.disabled = false;
       });
     }
+    if (reconcile) await runtimeReads.load();
   }
-  async function loadRuntime() {
-    try {
-      const s = await readJSON('/api/settings/runtime');
-      const m = s.mode || (s.use_web_proxy ? 'web_proxy' : 'api_key');
-      currentMode = m;
-      runtimeLoaded = true;
-      document.querySelector(`input[name=mode][value=${m}]`).checked = true;
-      renderMode(m);
-    } catch (e) {
-      loadNotice('channel', '通道状态' + e.message + '。可重新加载配置。');
-    }
+  function loadRuntime() {
+    return runtimeReads.load();
   }
 
   /* ---------- Express Key 列表（多账号，热编辑） ---------- */
@@ -558,7 +583,7 @@
         return;
       }
       const res = (d.results || [])[0] || {};
-      mergeProbeResults([res.key ? res : { ...res, key: rec.key }], d.keys || [], d.revision);
+      mergeProbeResults([res.key ? res : { ...res, key: rec.key }], d.keys, d.revision);
       toast(res.ok ? '项目：' + (res.project_id || '—') : '❌ ' + (res.message || '探测失败'));
     } catch (e) {
       toast(
@@ -589,7 +614,7 @@
         return;
       }
       const results = d.results || [];
-      mergeProbeResults(results, d.keys || [], d.revision);
+      mergeProbeResults(results, d.keys, d.revision);
       toast('探测完成：成功 ' + results.filter((x) => x.ok).length + ' / ' + results.length);
     } catch (e) {
       toast(
@@ -601,6 +626,8 @@
   // Probe responses only update diagnostics/project metadata; preserve unsaved rows and edits.
   function mergeProbeResults(results, saved, revision = null) {
     collectKeys();
+    const hasSnapshot = Array.isArray(saved);
+    if (!hasSnapshot) saved = []; // diagnostics alone cannot confirm even an empty list
     const expected = SAVED_KEYS.map((rec) => {
       const server = saved.find((row) => row.key === rec.key);
       if (server?.project_source === 'auto' && results.some((res) => res.key === rec.key && res.ok))
@@ -626,7 +653,7 @@
         }))
       );
     const safeRebase = snapshot(expected) === snapshot(saved);
-    if (safeRebase && revision) keysRevision = revision;
+    if (safeRebase && hasSnapshot) keyList.confirmRevision(revision);
     results.forEach((res) => {
       KEYS.filter((x) => x.key === res.key).forEach((hit) => {
         const server = saved.find((x) => x.key === res.key);

@@ -6,6 +6,11 @@ from typing import List, Optional, Tuple
 from models import OpenAIMessage, message_text, normalize_content_part
 
 
+def _is_blank_text(text: str) -> bool:
+    # A predicate must not allocate a trimmed copy of a caller's continuation.
+    return not text or text.isspace()
+
+
 def _is_empty_message(msg: OpenAIMessage) -> bool:
     """判空口径：只把「无任何实质内容」的消息当空。
 
@@ -19,13 +24,13 @@ def _is_empty_message(msg: OpenAIMessage) -> bool:
     if content is None:
         return True
     if isinstance(content, str):
-        return not content.strip()
+        return _is_blank_text(content)
     if isinstance(content, list):
         for part in content:
             p = normalize_content_part(part)
             if isinstance(p, dict):
                 if p.get("type") == "text":
-                    if str(p.get("text", "")).strip():
+                    if not _is_blank_text(str(p.get("text", ""))):
                         return False
                 elif p.get("type") or any(p.values()):
                     # 任何非文本载体（图片/音频/未知类型/带内容 dict）都不是空消息
@@ -121,7 +126,7 @@ def apply_console_injection(
     return new_msgs, notes
 
 
-_TAG_OPEN_RE = re.compile(r"<([A-Za-z][A-Za-z0-9_\-~.:]*)\s*>")
+_TAG_RE = re.compile(r"<(?:(/)\s*)?([A-Za-z][A-Za-z0-9_\-~.:]*)\s*>")
 
 
 def detect_unclosed_tag(text: str) -> Optional[str]:
@@ -130,15 +135,18 @@ def detect_unclosed_tag(text: str) -> Optional[str]:
     预填充卡思维链的典型形态就是停在一个**未闭合的开标签**上（标签名随预设而定）：
     模型接着写的内容理应落在标签内部（即思维链），写完再闭合、然后写正文。
     """
-    if not text:
+    start = text.find("<") if text else -1
+    if start < 0:
         return None
-    last: Optional[str] = None
-    for m in _TAG_OPEN_RE.finditer(text):
-        name = m.group(1)
-        if re.search(rf"</\s*{re.escape(name)}\s*>", text[m.end() :]):
-            continue  # 这个标签在后面闭合了，不算
-        last = name
-    return last
+    # Not XML balancing: one closer satisfies every earlier open with its name.
+    # Reinsert an open so the last key denotes the *latest* outstanding opening.
+    pending: dict[str, None] = {}
+    for match in _TAG_RE.finditer(text, start):
+        close, name = match.groups()
+        pending.pop(name, None)
+        if not close:
+            pending[name] = None
+    return next(reversed(pending), None)
 
 
 def build_cot_guard(tag: str) -> str:
@@ -206,7 +214,7 @@ def apply_prefill_compat(
     # Whitespace can be the continuation point (e.g. a newline and code indentation).
     # Test for blank input without trimming the prefix sent to and echoed from Gemini.
     prefill = message_text(last.content)
-    if not prefill.strip():
+    if _is_blank_text(prefill):
         return messages, "", False
 
     if mode == "minimal":
