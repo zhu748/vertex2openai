@@ -1,10 +1,12 @@
 """Bounded, ordered log delivery from worker threads to console subscribers."""
 
 import asyncio
-from collections import deque
-from dataclasses import dataclass
+import os
 import threading
 import time
+from collections import deque
+from dataclasses import dataclass
+from uuid import uuid4
 
 MAX_LOG_CHARS = 8 * 1024
 
@@ -30,8 +32,19 @@ class SSELogger:
         self.queue_size = max(1, queue_size)
         self.history: deque = deque(maxlen=max_history)
         self._seq = 0
+        self._epoch_pid = os.getpid()
+        self._epoch = uuid4().hex
         self._subscribers: dict[asyncio.Queue, _Subscriber] = {}
         self._lock = threading.Lock()
+
+    @property
+    def epoch(self) -> str:
+        """Namespace for this logger's sequence, including after a preload/fork."""
+        pid = os.getpid()
+        with self._lock:
+            if self._epoch_pid != pid:
+                self._epoch_pid, self._epoch = pid, uuid4().hex
+            return self._epoch
 
     def subscribe(self, loop=None) -> asyncio.Queue:
         q = asyncio.Queue(maxsize=self.queue_size)

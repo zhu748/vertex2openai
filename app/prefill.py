@@ -203,8 +203,10 @@ def apply_prefill_compat(
     if last.role != "assistant" or getattr(last, "tool_calls", None) or last.has_assistant_refusal():
         return messages, "", False  # 已是 user 结尾 / 末尾是工具调用 → 无需处理
 
-    prefill = message_text(last.content).strip()
-    if not prefill:
+    # Whitespace can be the continuation point (e.g. a newline and code indentation).
+    # Test for blank input without trimming the prefix sent to and echoed from Gemini.
+    prefill = message_text(last.content)
+    if not prefill.strip():
         return messages, "", False
 
     if mode == "minimal":

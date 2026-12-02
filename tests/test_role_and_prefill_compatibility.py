@@ -9,13 +9,12 @@
      （非流式 + 流式 chunk），旧实现误写 hasattr(candidate, "logprobs") 恒 False
   4. 参数边界：stop="" 不下发；best_of=null 不再误判多候选
   5. resumable：轮询端点三写法鉴权 + 缓冲归属校验 + 负游标 400
-  6. 日志流：SSE id 递增 + Last-Event-ID 增量重放（重连不再全量重复）
+  6. 日志历史：有界、序号递增（HTTP 重连覆盖见 test_log_stream.py）
   7. curl 伪装超时拆分：非流式 2×read、流式保留 1800s 硬下限
   8. cookie 响应：顶层 "error": null 不再被当致命错误
   9. chat 路由请求体 32MiB 上限（middleware 413）
 """
 
-import asyncio
 import hashlib
 import json
 import sys
@@ -248,8 +247,8 @@ class ResumablePollGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["id"], "rid-x")
 
 
-class LogStreamResumeTests(unittest.TestCase):
-    """日志 SSE：seq 递增 + Last-Event-ID 增量重放。"""
+class LogHistoryTests(unittest.TestCase):
+    """日志历史：seq 递增。"""
 
     def test_history_entries_carry_monotonic_seq(self):
         lg = SSELogger(max_history=3)
@@ -264,50 +263,6 @@ class LogStreamResumeTests(unittest.TestCase):
             self.assertIn(expected, joined)
         self.assertNotIn("msg-0", joined)
         self.assertNotIn("msg-1", joined)
-
-    def test_reconnect_with_last_event_id_replays_only_new_entries(self):
-        lg = SSELogger()
-        lg.push("old-1")
-        lg.push("old-2")
-        last_seq = lg.snapshot_history()[-1][0]
-        lg.push("fresh-1")
-
-        frames = asyncio.run(self._collect_frames(lg, str(last_seq)))
-        joined = "".join(frames)
-        self.assertNotIn("old-1", joined)
-        self.assertNotIn("old-2", joined)
-        self.assertIn("fresh-1", joined)
-
-    async def _collect_frames(self, lg, last_id):
-        from routes import console as console_routes
-        received = []
-        gen = self._make_generator(console_routes, lg, asyncio.get_running_loop(), last_id)
-        try:
-            while True:
-                received.append(await asyncio.wait_for(gen.__anext__(), timeout=0.3))
-        except (TimeoutError, StopAsyncIteration):
-            pass
-        return received
-
-    def _make_generator(self, console_routes, lg, loop, last_id):
-        # 复刻 stream_logs_endpoint 的生成器主体（订阅→历史过滤→退出），
-        # 独立实例化以便对任意 SSELogger 实例断言 Last-Event-ID 语义。
-        async def log_generator():
-            q = lg.subscribe(loop)
-            try:
-                last = -1
-                raw = (last_id or "").strip()
-                if raw.isdigit():
-                    last = int(raw)
-                for seq, msg in lg.snapshot_history():
-                    if seq <= last:
-                        continue
-                    for chunk in (f"id: {seq}\n", f"data: {msg}\n", "\n"):
-                        yield chunk
-                # 立即结束：本用例只验证历史重放过滤。
-            finally:
-                lg.unsubscribe(q)
-        return log_generator()
 
 
 class ImpersonateTimeoutTests(unittest.TestCase):

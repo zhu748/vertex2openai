@@ -75,7 +75,7 @@ class LogOrderingTests(unittest.IsolatedAsyncioTestCase):
             response = await console.stream_logs_endpoint(request, True)
             try:
                 first = await asyncio.wait_for(anext(response.body_iterator), 1)
-                self.assertEqual(first, "id: 1\n")
+                self.assertEqual(first, f"id: {logger.epoch}:1\n")
             finally:
                 await response.body_iterator.aclose()
 
@@ -86,7 +86,9 @@ class LogOrderingTests(unittest.IsolatedAsyncioTestCase):
                 return super().snapshot_history()
 
         logger = OverlappingLogger()
-        request = SimpleNamespace(headers={}, is_disconnected=mock.AsyncMock(return_value=False))
+        logger.push("already read")
+        request = SimpleNamespace(headers={"last-event-id": f"{logger.epoch}:1"},
+                                  is_disconnected=mock.AsyncMock(return_value=False))
 
         async def event(iterator):
             chunks = []
@@ -98,13 +100,18 @@ class LogOrderingTests(unittest.IsolatedAsyncioTestCase):
             response = await console.stream_logs_endpoint(request, True)
             try:
                 first = await event(response.body_iterator)
-                logger.push("next live event")
-                await asyncio.sleep(0)
+                # The queued copy of the replayed record must not become an
+                # event on a quiet connection, nor may a heartbeat advance its ID.
+                heartbeat = await asyncio.wait_for(anext(response.body_iterator), 3)
+                self.assertEqual(heartbeat, ": keep-alive heartbeat\n\n")
+                logger.push("next live event\nsecond line")
                 second = await asyncio.wait_for(event(response.body_iterator), 1)
             finally:
                 await response.body_iterator.aclose()
-        self.assertTrue(first.startswith("id: 1\n"))
-        self.assertTrue(second.startswith("id: 2\n"), second)
+        self.assertTrue(first.startswith(f"id: {logger.epoch}:2\n"), first)
+        self.assertIn("published while taking history", first)
+        self.assertTrue(second.startswith(f"id: {logger.epoch}:3\n"), second)
+        self.assertTrue(second.endswith("next live event\ndata: second line\n"), second)
         self.assertFalse(logger._subscribers)
 
     def test_threaded_publishers_schedule_events_in_sequence_order(self):

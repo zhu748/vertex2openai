@@ -83,13 +83,17 @@ def messages_prompt_text(messages: Any) -> str:
     return "\n".join(_message_prompt_parts(messages))
 
 
-def messages_prompt_fragments(messages: Any) -> Iterator[str]:
-    """Yield the exact joined prompt without allocating a full history string."""
-    for index, piece in enumerate(_message_prompt_parts(messages)):
+def newline_fragments(pieces: Iterable[str]) -> Iterator[str]:
+    """Yield the exact text of a newline join, without a whole-history copy."""
+    for index, piece in enumerate(pieces):
         if index:
             yield "\n"
         # str.join reads the underlying text without calling subclass overrides.
         yield piece if type(piece) is str else str.__str__(piece)
+
+
+def messages_prompt_fragments(messages: Any) -> Iterator[str]:
+    return newline_fragments(_message_prompt_parts(messages))
 
 
 def map_usage(metadata: Any) -> dict[str, int]:

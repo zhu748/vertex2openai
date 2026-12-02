@@ -1479,7 +1479,7 @@ class ClaudeStreamState:
 # （2026-11 审查收敛：此前两处平行正则区间不同，同一文本 token 估算分叉）。
 # QUA-P2-4：估算公式同样收敛到 usage 单实现，本模块只做 count_tokens
 # 场景的下限包装。
-from usage import estimate_token_count as _estimate_token_count  # noqa: E402
+from usage import estimate_token_count as _estimate_token_count, newline_fragments  # noqa: E402
 from datetime import UTC
 
 
@@ -1496,99 +1496,73 @@ def estimate_text_tokens(text: str) -> int:
     return max(1, _estimate_token_count(text))
 
 
-def estimate_request_tokens(body: dict) -> int:
-    """按 Anthropic count_tokens 口径估算整个请求的输入 token 数。
+def _count_tool_json(value):
+    try:
+        return json.dumps(value or {}, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return None
 
-    覆盖 system、消息文本、tool_use 入参、tool_result 文本与工具声明；
-    base64 图片按数据长度 / 4 粗算（2026-11 O-10：占位串改计数器直算，
-    多图请求估算的瞬时内存从数 MB 降到常数——旧写法为每张图物化一份
-    等长 "x" 占位串再整体 join；客户端只需量级正确的值）。
-    """
-    pieces: list[str] = []
+
+def _count_block_fields(items, note_image, *, tool_result=False):
+    for block in items:
+        if not isinstance(block, dict):
+            continue
+        kind = block.get("type")
+        if kind == "text":
+            yield block.get("text")
+        elif kind == "image":
+            data = block.get("source")
+            if isinstance(data, dict):
+                data = data.get("data")
+            elif not tool_result:
+                continue  # Only historical tool-result blocks also accept a direct data string.
+            if isinstance(data, str) and data:
+                note_image(data)
+        elif not tool_result and kind == "tool_use":
+            yield _count_tool_json(block.get("input"))
+        elif not tool_result and kind == "tool_result":
+            inner = block.get("content")
+            if isinstance(inner, str):
+                yield inner
+            elif isinstance(inner, list):
+                yield from _count_block_fields(inner, note_image, tool_result=True)
+
+
+def _count_request_fields(body, note_image):
+    """Yield potential text fields in count order; tally images separately."""
+    system = body.get("system")
+    if isinstance(system, str):
+        yield system
+    elif isinstance(system, list):
+        yield from (block.get("text") for block in system if isinstance(block, dict))
+    for message in body.get("messages") or []:
+        if isinstance(message, dict):
+            content = message.get("content")
+            if isinstance(content, str):
+                yield content
+            elif isinstance(content, list):
+                yield from _count_block_fields(content, note_image)
+    for tool in body.get("tools") or []:
+        if isinstance(tool, dict):
+            yield tool.get("name")
+            yield tool.get("description")
+            yield _count_tool_json(tool.get("input_schema"))
+
+
+def estimate_request_tokens(body: dict) -> int:
+    """Count Anthropic system/messages/tools as newline-joined text, plus image data length / 4."""
     image_chars = 0
 
-    def add(value: Any):
-        if isinstance(value, str) and value:
-            pieces.append(value)
-
-    def note_image(data: str) -> None:
-        # REQ-P3-3（2026-11 修正）：占位长度即数据长度（与旧「"x"*len(data)
-        # 进 join」口径一致），/4 折算统一在收尾做——此前这里提前 //4、
-        # 收尾再 /4 实际成了 len/16，与 docstring 承诺的 len/4 不符，
-        # Claude Code 依此裁剪上下文时每张图低估 4 倍。
+    def note_image(data):
         nonlocal image_chars
         image_chars += len(data)
 
-    system = body.get("system")
-    if isinstance(system, str):
-        add(system)
-    elif isinstance(system, list):
-        for block in system:
-            if isinstance(block, dict):
-                add(block.get("text"))
-
-    for message in body.get("messages") or []:
-        if not isinstance(message, dict):
-            continue
-        content = message.get("content")
-        if isinstance(content, str):
-            add(content)
-            continue
-        if not isinstance(content, list):
-            continue
-        for block in content:
-            if not isinstance(block, dict):
-                continue
-            btype = block.get("type")
-            if btype == "text":
-                add(block.get("text"))
-            elif btype == "tool_use":
-                try:
-                    add(json.dumps(block.get("input") or {}, ensure_ascii=False))
-                except (TypeError, ValueError):
-                    pass
-            elif btype == "tool_result":
-                inner = block.get("content")
-                if isinstance(inner, str):
-                    add(inner)
-                elif isinstance(inner, list):
-                    for sub in inner:
-                        if not isinstance(sub, dict):
-                            continue
-                        stype = sub.get("type")
-                        if stype == "text":
-                            add(sub.get("text"))
-                        elif stype == "image":
-                            # 工具结果内层图片（多模态 tool_result）同样计入：
-                            # 此前完全不计数，多截图请求的估算缺口更大。
-                            sdata = sub.get("source")
-                            if isinstance(sdata, dict):
-                                sdata = sdata.get("data")
-                            if isinstance(sdata, str) and sdata:
-                                note_image(sdata)
-            elif btype == "image":
-                source = block.get("source") or {}
-                data = source.get("data") if isinstance(source, dict) else None
-                if isinstance(data, str) and data:
-                    # 计数器直算，不再物化 "x" 占位串（O-10）。
-                    note_image(data)
-
-    for tool in body.get("tools") or []:
-        if not isinstance(tool, dict):
-            continue
-        add(tool.get("name"))
-        add(tool.get("description"))
-        try:
-            add(json.dumps(tool.get("input_schema") or {}, ensure_ascii=False))
-        except (TypeError, ValueError):
-            pass
-
-    text_tokens = estimate_text_tokens("\n".join(pieces))
-    if image_chars:
-        # 图片占位与旧「"x"*n 进 join」口径等价（纯 ASCII：n/4），
-        # 合并后维持 max(1, ...) 的下限语义。
-        return max(1, text_tokens + round(image_chars / 4))
-    return text_tokens
+    # The old join skipped empty/non-text fields, inserted one LF between the
+    # rest and rounded once. Keep these boundaries without widening or copying
+    # an entire conversation because a single turn contains CJK or an emoji.
+    fields = (value for value in _count_request_fields(body, note_image) if isinstance(value, str) and value)
+    text_tokens = _estimate_token_count(newline_fragments(fields))
+    return max(1, text_tokens + round(image_chars / 4)) if image_chars else text_tokens
 
 
 # ============================================================
