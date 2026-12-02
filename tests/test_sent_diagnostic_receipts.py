@@ -6,7 +6,7 @@ from unittest.mock import patch
 from fastapi.responses import JSONResponse
 from request_tracking import RequestTrace, request_registry
 from routes import chat_api
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 
 
 class SentDiagnosticReceiptTests(unittest.IsolatedAsyncioTestCase):

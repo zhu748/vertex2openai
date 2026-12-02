@@ -14,7 +14,7 @@ from replay_event import ReplayEvent
 from request_tracking import RequestTrace, request_registry
 import resumable
 from test_native_sdk_sse_keepalive import HEAD, PADDING, PATH, PROMPT, TAIL, NativeSDKHarness, encoded, mime
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from upstreams import native_passthrough
 
 

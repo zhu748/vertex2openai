@@ -14,7 +14,7 @@ import config
 import signature_origin
 import signature_store
 from test_claude_omitted_signature_projection import new_cache
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from test_responses_api import PATH, assistant, calls_in_wire, continuation, event_list, request, signature, thin_item
 from test_schema_contract_fidelity import SchemaRouteHarness
 

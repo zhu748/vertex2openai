@@ -17,7 +17,7 @@ from request_tracking import request_registry
 from resumable import ResumableStore
 from routes import chat_api, claude_api
 from test_parallel_tool_controls import _request
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from test_req_round15_contracts import chunks
 from test_schema_contract_fidelity import SchemaRouteHarness
 from upstreams import cookie_delivery, express_pipeline, express_sdk

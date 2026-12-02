@@ -21,7 +21,7 @@ from request_tracking import current_trace
 from resumable import ResumableStore
 from routes import chat_api
 from test_native_sse_setup_peer_ownership import PhysicalBody, body, observed
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from test_schema_contract_fidelity import MODEL, SchemaRouteHarness
 from upstreams import cookie_delivery, express_sdk
 

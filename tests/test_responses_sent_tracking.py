@@ -9,7 +9,7 @@ from starlette.requests import ClientDisconnect
 
 from request_tracking import PayloadObserver, RequestTrace, request_registry
 from routes import responses_api
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from test_responses_api import PATH, assistant, completion, event_list, request
 from test_schema_contract_fidelity import SchemaRouteHarness
 

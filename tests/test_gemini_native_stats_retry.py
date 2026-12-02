@@ -22,8 +22,9 @@ from starlette.requests import ClientDisconnect
 
 import config
 import main
+from failed_request_bodies import FailedRequestBodies
 from logger import ProxyStats
-from request_tracking import request_registry
+from request_tracking import MAX_INSPECTION_BYTES, request_registry
 from routes import gemini_native
 from upstreams import native_passthrough
 from upstreams import native_catalog
@@ -109,6 +110,87 @@ class NativeStatsRetryTests(unittest.TestCase):
                     self.assertEqual(self.post(action, prefix).status_code, 200)
                     count += 1
                     self.assert_stats(total=count, success=count)
+
+    def test_whole_provider_error_in_http_200_keeps_wire_and_reports_one_failure(self):
+        original = b' { "contents": [{"parts":[{"text":"count this offline request"}]}] }\n'
+        wire = (b' { "usageMetadata": {"totalTokenCount": 9}, "error" : {"code":429, "message":"fixture detail",'
+                b' "status": "RESOURCE_EXHAUSTED"} }\r\n')
+        ctype = "application/json; charset=utf-8"
+        self.responder = lambda _: httpx.Response(200, content=wire, headers={
+            "content-type": ctype, "retry-after": "13"})
+        store = FailedRequestBodies()
+        n = 0
+        with (mock.patch.object(runtime_state.app_state, "failed_request_bodies", store),
+              mock.patch.object(native_passthrough, "_log_native_usage", wraps=native_passthrough._log_native_usage) as usage):
+            for diagnostics in (False, True):
+                for capture in (False, True):
+                    with self.subTest(diagnostics=diagnostics, capture=capture):
+                        self.settings["request_diagnostics"] = diagnostics
+                        store.set_enabled(capture)
+                        response = self.post(content=original)
+                        n += 1
+                        self.assertEqual((response.status_code, response.content, response.headers["content-type"],
+                                          response.headers["retry-after"]), (200, wire, ctype, "13"))
+                        usage.assert_called_with({"totalTokenCount": 9})
+                        self.assert_stats(total=n, success=0, error=n)
+                        self.assertEqual([r.content for r in self.requests], [original] * n)
+                        trace_id = response.headers["x-trace-id"]
+                        trace = request_registry.get(trace_id).snapshot(detail=True)
+                        self.assertEqual((trace["http_status"], trace["outcome"], trace["error_code"],
+                                          trace["connection"], trace["active"], trace["attempts"], trace["retries"]),
+                                         (200, "error", 429, "completed", False, 1, 0))
+                        self.assertEqual([e["message"] for e in trace["events"] if e["kind"] == "generation_end"],
+                                         ["上游生成结束：error。"])
+                        self.assertEqual(store.get(trace_id), original if capture else None)
+                        if not diagnostics:
+                            self.assertNotIn("fixture detail", str(trace))
+
+    def test_only_final_http_200_with_an_exact_google_json_code_changes_aggregate(self):
+        self.settings.update(request_diagnostics=False, retry_max=0)
+        store = FailedRequestBodies()
+        store.set_enabled(True)
+        body = b'{"contents":[{"parts":[{"text":"offline control"}]}]}'
+        typed = b'{"error":{"code":429}}'
+        cases = (
+            (200, b'{"candidates":[{"content":{"parts":[{"functionCall":{"name":"echo",'
+                  b'"args":{"error":{"code":429}}}}]},"finishReason":"STOP"}]}', "application/json", None),
+            (200, b'[{"error":{"code":429}}]', "application/json", None),
+            (200, typed, "text/plain", None),
+            (200, b'{"error":{"code":"429"}}', "application/json", None),
+            (200, b'{"error":{"code":false}}', "application/json", None),
+            (200, b'{"error":{"code":600}}', "application/json", None),
+            (200, typed + b'!', "application/json", None),
+            (200, b'{"error":{"code":499}}', "application/json", 499),
+            (201, typed, "application/json", None),
+            (400, b'{"error":{"code":400}}', "application/json", 400),
+        )
+        success = errors = 0
+        with mock.patch.object(runtime_state.app_state, "failed_request_bodies", store):
+            for status, wire, ctype, expected in cases:
+                with self.subTest(status=status, wire=wire, content_type=ctype):
+                    self.responder = lambda _: httpx.Response(status, content=wire, headers={"content-type": ctype})
+                    response = self.post(content=body)
+                    self.assertEqual((response.status_code, response.content), (status, wire))
+                    success += expected is None
+                    errors += expected is not None
+                    self.assert_stats(total=success + errors, success=success, error=errors)
+                    # Only a genuine 499 is excluded by the existing failed-request capture policy.
+                    if expected is not None:
+                        trace_id = response.headers["x-trace-id"]
+                        trace = request_registry.get(trace_id).snapshot()
+                        self.assertEqual((trace["outcome"], trace["error_code"], trace["connection"]),
+                                         ("error", expected, "completed"))
+                        self.assertEqual(store.get(trace_id), None if expected == 499 else body)
+
+    def test_other_whole_native_actions_keep_status_based_accounting(self):
+        self.settings["request_diagnostics"] = False
+        wire = b'{"error":{"code":429}}'
+        self.responder = lambda _: httpx.Response(200, content=wire, headers={"content-type": "application/json"})
+        for n, action in enumerate(("countTokens", "embedContent"), 1):
+            with self.subTest(action=action):
+                response = self.post(action)
+                self.assertEqual((response.status_code, response.content), (200, wire))
+                self.assert_stats(total=n, success=n)
 
     def test_mixed_sse_terminators_are_relayed_byte_exactly(self):
         first = b'data: {"candidates":[{"content":{"parts":[{"text":"hello"}]}}]}\n\r\n'
@@ -600,6 +682,22 @@ class NativeStatsRetryTests(unittest.TestCase):
         with mock.patch.object(native_catalog, "EXPRESS_BASE", "https://example.test/"):
             self.assertEqual(gemini_native._build_upstream_url("gemini-test", "countTokens"),
                              "https://example.test/v1beta1/publishers/google/models/gemini-test:countTokens")
+
+
+class BufferedErrorInspectionTests(unittest.TestCase):
+    def test_recognizes_json_encodings_without_regenerating_the_document(self):
+        document = r'{"\u0065rror":{"\u0063ode":503}}'
+        for encoding in ("utf-8-sig", "utf-16-le", "utf-32"):
+            with self.subTest(encoding=encoding):
+                self.assertEqual(native_passthrough._buffered_provider_code(
+                    "Application/JSON; charset=" + encoding, document.encode(encoding)), 503)
+
+    def test_does_not_parse_oversize_or_obviously_unrelated_native_results(self):
+        wire = b'{"error":{"code":503},"padding":"'
+        with mock.patch.object(native_passthrough.json, "loads", side_effect=AssertionError("unneeded parse")):
+            for raw in (wire + b"x" * MAX_INSPECTION_BYTES + b'"}',
+                        b'{"candidates":[{"content":{"parts":[{"text":"ordinary reply"}]}}]}'):
+                self.assertIsNone(native_passthrough._buffered_provider_code("application/json", raw))
 
 
 class RetryWaitTests(unittest.IsolatedAsyncioTestCase):

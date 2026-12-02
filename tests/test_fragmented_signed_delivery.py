@@ -13,7 +13,7 @@ from replay_event import ReplayEvent
 import resumable
 from routes import chat_api
 from sdk_stream import capture_sdk_response
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from test_schema_contract_fidelity import SchemaRouteHarness
 from upstreams import express_sdk
 

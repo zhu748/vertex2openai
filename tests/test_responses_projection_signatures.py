@@ -8,7 +8,7 @@ from starlette.requests import ClientDisconnect
 
 from routes import responses_api
 from signature_store import signature_store
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from test_responses_api import (MODEL, PATH, SIGNATURES, TOOLS, assistant, calls_in_wire, continuation,
                                 event_list, request, signature, thin_item)
 import test_responses_outcomes

@@ -13,7 +13,7 @@ from request_tracking import request_registry
 from routes import gemini_native
 import streaming
 from test_native_sdk_sse_keepalive import HEAD, PADDING, PATH, PROMPT, TAIL, NativeSDKHarness, encoded, mime
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from upstreams import native_passthrough
 
 

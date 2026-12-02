@@ -14,7 +14,7 @@ from main import app
 from proxy_failover import ProxyChain
 import resumable
 from routes import gemini_native
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from upstreams import cookie_native, native_passthrough as native
 
 

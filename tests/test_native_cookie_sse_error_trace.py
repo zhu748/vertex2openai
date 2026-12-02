@@ -8,7 +8,7 @@ from google.genai import errors
 
 from request_tracking import RequestTrace, request_registry
 from test_native_sdk_sse_keepalive import HEAD, MODEL, PADDING, PATH, PROMPT, TAIL, NativeSDKHarness, encoded, mime
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from upstreams import cookie_native
 
 

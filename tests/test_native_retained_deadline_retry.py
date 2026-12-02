@@ -12,7 +12,7 @@ from resumable import ResumableStore
 from test_native_pin_retry_memory import MISSING, MODEL, RAW, REGION
 from test_native_sdk_sse_keepalive import HEAD, TAIL, NativeSDKHarness, encoded, mime
 from test_native_sse_setup_peer_ownership import GOOD, RECORD, UNAVAILABLE, PhysicalBody, body, bound, observed
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from upstreams import native_passthrough
 
 

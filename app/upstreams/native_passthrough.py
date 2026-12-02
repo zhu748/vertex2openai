@@ -41,7 +41,8 @@ from response_validation import FINISH_CONTENT_FILTER, IncompleteResponseError, 
 from admission import (count_slow_setup_failure, GenerationCapacityError, limit_generation, ManagedStreamingResponse,
                        run_with_image_limit, SETUP_FAST_WINDOW_SECONDS)
 from logger import stats
-from request_tracking import RequestTrace, configure as track_configure, current_trace, upstream_attempt, upstream_chunk
+from request_tracking import (MAX_INSPECTION_BYTES, RequestTrace, configure as track_configure,
+                              current_trace, upstream_attempt, upstream_chunk)
 from native_sse import NativeSSEDeadlineReceipt, NativeSSEReceiptResponse
 from native_thinking import native_destination_fields
 from native_signature_fallback import (fallback_supported, missing_signature_error,
@@ -570,11 +571,7 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
 
         # 原样透传（保留上游真实状态码与 body）
         if status < 400:
-            stats.add_success()
-            # 与 OpenAI 通道的完成日志同构：模型 | 结果 | 耗时 | 体量 + 💰 用量
-            print(f"✅ [Gemini 透传] {model} | 非流式响应完成 | "
-                  f"耗时 {time.monotonic() - started_at:.1f}s | 共 {len(body)} 字节")
-            _log_native_usage(_native_body_usage(body))
+            _record_buffered_outcome(model, action, started_at, status, ctype, body)
         return Response(content=body, status_code=status, media_type=ctype,
                         headers=headers or None)
 
@@ -805,6 +802,43 @@ def _native_body_usage(body: bytes) -> Optional[dict]:
         return None
     usage = parsed.get("usageMetadata") if isinstance(parsed, dict) else None
     return usage if isinstance(usage, dict) else None
+
+
+def _buffered_provider_code(content_type: str, body: bytes) -> int | None:
+    """Recognize a bounded Google error envelope, not error text inside model output."""
+    if len(body) > MAX_INSPECTION_BYTES:
+        return None
+    mime = content_type.partition(";")[0].strip().lower()
+    if mime != "application/json" and not (mime.startswith("application/") and mime.endswith("+json")):
+        return None
+    # Avoid a tree for ordinary completions. A valid escaped ASCII key must
+    # include a \u00XX escape; a UTF-16/32 JSON object has a NUL in its prefix.
+    if b'"error"' not in body and b"\\u00" not in body and b"\x00" not in body[:4]:
+        return None
+    try:
+        document = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    error = document.get("error") if isinstance(document, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    return code if type(code) is int and 400 <= code <= 599 else None
+
+
+def _record_buffered_outcome(model: str, action: str, started_at: float, status: int,
+                             content_type: str, body: bytes) -> None:
+    # Only a completed, final HTTP 200 generateContent gets this classification.
+    # Real HTTP failures are counted by middleware; provider bytes are never changed.
+    code = _buffered_provider_code(content_type, body) if status == 200 and action == "generateContent" else None
+    if code is not None:
+        stats.add_error()
+        if trace := current_trace.get():
+            trace.note_error("上游原生非流式请求失败。", code)
+        result = f"⚠️ [Gemini 透传] {model} | 非流式上游错误 {code}"
+    else:
+        stats.add_success()
+        result = f"✅ [Gemini 透传] {model} | 非流式响应完成"
+    print(f"{result} | 耗时 {time.monotonic() - started_at:.1f}s | 共 {len(body)} 字节")
+    _log_native_usage(_native_body_usage(body))
 
 
 async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, deadline: float=None, source: Optional[AsyncIterator]=None,

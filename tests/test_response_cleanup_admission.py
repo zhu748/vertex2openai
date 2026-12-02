@@ -14,7 +14,7 @@ from models import OpenAIRequest
 from routes import chat_api
 from proxy_resolver import current_proxy_usage
 from request_tracking import RequestTrace, current_trace
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from upstreams.native_passthrough import _passthrough_once, _relay_stream
 
 

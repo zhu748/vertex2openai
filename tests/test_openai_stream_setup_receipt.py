@@ -11,7 +11,7 @@ from starlette.background import BackgroundTask
 from resumable import DONE_FRAME, ResumableStore
 import resumable
 from routes import chat_api
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 
 
 ERROR = {"error": {"message": "wait for capacity", "type": "rate_limit_error",

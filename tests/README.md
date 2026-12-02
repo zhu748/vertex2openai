@@ -42,3 +42,8 @@ Go 桥接在 `proxybridge/` 中独立运行 `go test -race -count=1 -timeout=90s
 根目录 `conftest.py` 统一初始化应用单例，并在测试模块之间清理状态。
 新增测试优先创建独立对象；修改共享单例时使用 fixture 或 cleanup 恢复。
 测试直接引用所属模块；旧私有名的兼容导出只供历史调用者迁移。
+
+多个模块共用的测试工具放在不会被收集的文件中：用 `from asgi_peer import Peer`
+驱动真实 ASGI 应用、控制断连，并区分已送达和已丢弃的发送；设置快照由
+`settings_fixture.py` 提供。只借用其他测试类的方法时，通过模块名引用该类，
+不要把它直接导入测试模块，否则 pytest 会在那里重复收集它的用例。

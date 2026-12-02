@@ -12,7 +12,7 @@ from logger import ProxyStats
 from proxy_failover import ProxyChain
 from proxy_resolver import current_proxy_usage
 from routes import claude_api
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 
 
 MODEL = "gemini-2.5-flash"

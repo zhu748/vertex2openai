@@ -15,14 +15,15 @@ from starlette.requests import ClientDisconnect
 
 import channel_dispatch
 import resumable
+import test_bounded_signature_origins as origins
 from routes import chat_api
 from runtime_state import app_state
 from signature_store import SKIP_VALIDATOR_SENTINEL
 from streaming import DONE_FRAME
-from test_bounded_signature_origins import BoundedOriginRoutes, original, provider_call, results, wire_calls
+from test_bounded_signature_origins import original, provider_call, results, wire_calls
 from test_claude_omitted_signature_projection import new_cache
 from test_parallel_tool_controls import _request
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from test_schema_contract_fidelity import SchemaRouteHarness
 from upstreams import express_sdk
 
@@ -35,7 +36,7 @@ ERROR_FRAME = 'data: {"error":{"code":503,"message":"fixture"}}\n\n'
 
 
 class ChatSignatureDeliveryRoutes(SchemaRouteHarness):
-    echo = BoundedOriginRoutes.assistant_echo
+    echo = origins.BoundedOriginRoutes.assistant_echo
 
     async def asyncSetUp(self):
         await super().asyncSetUp()

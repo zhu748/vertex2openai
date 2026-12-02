@@ -10,7 +10,7 @@ import channel_dispatch as dispatch
 from resumable import DONE_FRAME, ResumableStore
 from routes import chat_api
 from test_parallel_tool_controls import _request
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from test_schema_contract_fidelity import SchemaRouteHarness
 
 

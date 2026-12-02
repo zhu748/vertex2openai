@@ -9,7 +9,7 @@ import httpx
 from admission import generation_limiter
 from request_tracking import request_registry
 from response_validation import IncompleteResponseError
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from test_schema_contract_fidelity import MODEL, SchemaRouteHarness
 from upstreams import native_passthrough as native
 

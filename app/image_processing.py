@@ -2,7 +2,6 @@
 
 import base64
 import io
-import re
 import time
 from typing import Optional, Tuple
 
@@ -170,8 +169,15 @@ def decode_data_url_image(b64_data: str) -> bytes:
             f"内联图片 base64 超过 {MAX_REMOTE_IMAGE_BYTES // (1024 * 1024)}MiB 上限（收到 "
             f"{len(b64_data) // (1024 * 1024)}MiB 级字符）"
         )
-    # RFC 2045 折行仍可接受；其它非 Base64 字符不能被解码器静默丢弃。
-    raw = base64.b64decode(re.sub(r"[ \t\r\n]+", "", b64_data), validate=True)
+    # Normal data URLs have no folds. Avoid a regex scan on every character,
+    # and only allocate a filtered buffer when RFC 2045 whitespace is present.
+    try:
+        encoded = str.encode(b64_data, "ascii")
+    except UnicodeEncodeError:
+        raise ValueError("string argument should contain only ASCII characters") from None
+    if b" " in encoded or b"\t" in encoded or b"\r" in encoded or b"\n" in encoded:
+        encoded = encoded.translate(None, b" \t\r\n")
+    raw = base64.b64decode(encoded, validate=True)
     if not raw:
         raise ValueError("内联图片内容为空。")
     if len(raw) > MAX_REMOTE_IMAGE_BYTES:

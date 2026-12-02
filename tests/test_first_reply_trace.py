@@ -10,7 +10,7 @@ from google.genai import types
 
 import middleware
 from request_tracking import RequestRegistry
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from test_schema_contract_fidelity import SchemaRouteHarness
 from upstreams import cookie_delivery, express_sdk
 

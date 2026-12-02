@@ -16,7 +16,7 @@ from resumable import ResumableStore
 from routes import gemini_native
 from test_native_sdk_sse_keepalive import PADDING, NativeSDKHarness
 from test_native_sse_setup_peer_ownership import PhysicalBody, body, observed
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from upstreams import native_passthrough
 
 

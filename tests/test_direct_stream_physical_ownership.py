@@ -24,7 +24,7 @@ from resumable import ResumableStore
 from routes import chat_api
 from streaming import reads_before_deadline
 from test_parallel_tool_controls import _request
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from test_schema_contract_fidelity import SchemaRouteHarness
 from upstreams import cookie_delivery, express_sdk
 

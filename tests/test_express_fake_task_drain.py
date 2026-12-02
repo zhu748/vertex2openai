@@ -13,7 +13,7 @@ from request_tracking import current_trace
 from streaming import HEARTBEAT_FRAME
 from test_native_sdk_sse_keepalive import MODEL, NativeSDKHarness
 from test_native_sse_setup_peer_ownership import PhysicalBody, body, observed
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from upstreams import express_sdk
 
 

@@ -10,7 +10,7 @@ from google import genai
 from admission import generation_limiter
 from http_options import get_http_options
 from proxy_failover import ProxyChain
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from test_schema_contract_fidelity import MODEL, SchemaRouteHarness
 from upstreams import express_sdk
 

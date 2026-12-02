@@ -8,7 +8,7 @@ import httpx
 
 from admission import generation_limiter, image_limiter
 from request_ingress import ingress_budget
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from test_schema_contract_fidelity import SchemaRouteHarness
 from upstreams import cookie_native
 

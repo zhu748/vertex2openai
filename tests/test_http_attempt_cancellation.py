@@ -10,7 +10,7 @@ from http_io import BoundedAsyncClient
 import impersonate
 from proxy_failover import ProxyChain
 from test_parallel_tool_controls import _request
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from test_schema_contract_fidelity import MODEL, SchemaRouteHarness
 from upstreams import cookie_delivery, cookie_native, cookie_proxy, native_passthrough
 

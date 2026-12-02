@@ -8,7 +8,7 @@ import channel_dispatch
 from request_ingress import ingress_budget
 from resumable import DONE_FRAME
 from routes import claude_api
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 
 
 class DirectStreamSendTests(unittest.IsolatedAsyncioTestCase):

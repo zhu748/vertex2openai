@@ -19,7 +19,7 @@ from test_native_sdk_sse_keepalive import (
     GatedBody, NativeSDKHarness, encoded, mime,
 )
 from test_native_setup_replay_receipt import ERROR as RECEIPT_ERROR
-from test_replay_http_delivery import Peer
+from asgi_peer import Peer
 from upstreams import native_passthrough
 
 
