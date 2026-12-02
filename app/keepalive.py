@@ -14,6 +14,9 @@
 保活请求**直连**出站、不走出站代理：目标通常是公网监控端点或本服务
 自身，跟随 Google 上游代理反而会在代理不可用时让保活一并失效。
 单请求超时 30 秒；失败只记日志，绝不影响服务本身。
+429/503 携带有效 Retry-After 时，配置地址及重定向最终地址共用同一退避期限。
+热改配置（含暂时留空）保留最近 32 条未到期提示；超出时淘汰最早的一条，
+显式停止服务时清空。未命中这些地址的目标仍可立即保活。
 """
 
 import asyncio
@@ -32,6 +35,9 @@ _REQUEST_TIMEOUT_SECONDS = 30.0
 # 间隔下限（秒）：防止误配成秒级高频请求打爆保活目标。
 _MIN_INTERVAL_SECONDS = 5
 _MAX_REDIRECTS = 5
+# Remember the last 32 still-live advisories (at most 64 wire targets). If a
+# deployment cycles through more, evict the oldest entry/final pair together.
+_MAX_RETRY_ADVISORIES = 32
 
 
 # 已知的云元数据域名（静态可判）：域名型元数据端点无法用地址段判段。
@@ -111,10 +117,30 @@ class KeepAliveService:
     def __init__(self):
         self._task: Optional[asyncio.Task] = None
         self._lifecycle_lock = asyncio.Lock()
-        # The worker is disposable on settings reload; its server advisory is not.
-        # Keep only the configured entry and final endpoint of the latest hint.
-        self._retry_targets: tuple[httpx.URL, ...] = ()
-        self._not_before = 0.0
+        # A settings restart discards the worker, not the deadlines of other
+        # targets. Both ends of an observed redirect share one eviction unit.
+        self._retry_advisories: dict[tuple[httpx.URL, httpx.URL], float] = {}
+
+    def _prune_retry_advisories(self, now: float) -> None:
+        for pair in [pair for pair, deadline in self._retry_advisories.items() if deadline <= now]:
+            del self._retry_advisories[pair]
+
+    def _remaining_retry_delay(self, target: httpx.URL) -> float:
+        if not self._retry_advisories:
+            return 0.0
+        now = monotonic()
+        self._prune_retry_advisories(now)
+        return max((deadline - now for pair, deadline in self._retry_advisories.items()
+                    if target in pair), default=0.0)
+
+    def _remember_retry_delay(self, entry: httpx.URL, final: httpx.URL, delay: float) -> None:
+        now = monotonic()
+        self._prune_retry_advisories(now)
+        pair = (entry, final)
+        previous = self._retry_advisories.pop(pair, now)
+        self._retry_advisories[pair] = max(previous, now + delay)
+        if len(self._retry_advisories) > _MAX_RETRY_ADVISORIES:
+            del self._retry_advisories[next(iter(self._retry_advisories))]
 
     def _current_config(self) -> tuple[str, int, bool]:
         """A single committed revision supplies the target, cadence and target policy."""
@@ -140,12 +166,11 @@ class KeepAliveService:
                         async with asyncio.timeout(_REQUEST_TIMEOUT_SECONDS):
                             current = entry
                             for redirect in range(_MAX_REDIRECTS + 1):
-                                if current in self._retry_targets:
-                                    remaining = self._not_before - monotonic()
-                                    if remaining > 0:
-                                        # Sleep outside the request timeout and before opening a GET.
-                                        next_delay = remaining
-                                        break
+                                remaining = self._remaining_retry_delay(current)
+                                if remaining > 0:
+                                    # Sleep outside the request timeout and before opening a GET.
+                                    next_delay = remaining
+                                    break
                                 async with client.stream("GET", current) as response:
                                     if response.has_redirect_location:
                                         if redirect == _MAX_REDIRECTS:
@@ -158,8 +183,7 @@ class KeepAliveService:
                                     if response.status_code in (429, 503):
                                         advised = retry_after_seconds(response.headers.get("retry-after"))
                                         if advised:
-                                            self._retry_targets = (entry, current)
-                                            self._not_before = monotonic() + advised
+                                            self._remember_retry_delay(entry, current, advised)
                                             next_delay = max(interval, advised)
                                     print(f"💓 [保活] GET {url} -> {response.status_code}")
                                     break
@@ -206,8 +230,7 @@ class KeepAliveService:
         """停止保活任务（幂等；未运行时为空操作）。"""
         async with self._lifecycle_lock:
             await self._stop()
-            self._retry_targets = ()
-            self._not_before = 0.0
+            self._retry_advisories.clear()
 
     async def _stop(self):
         task, self._task = self._task, None

@@ -10,9 +10,11 @@ from google.genai import errors
 from starlette.requests import ClientDisconnect
 
 from admission import generation_limiter
+from failed_request_bodies import FailedRequestBodies
 from replay_event import ReplayEvent
 from request_tracking import RequestTrace, request_registry
 import resumable
+from runtime_state import app_state
 from test_native_sdk_sse_keepalive import HEAD, PADDING, PATH, PROMPT, TAIL, NativeSDKHarness, encoded, mime
 from asgi_peer import Peer
 from upstreams import native_passthrough
@@ -320,10 +322,21 @@ class NativeExpressSSEErrorTraceTests(NativeSDKHarness):
             with self.subTest(spec=spec):
                 await self.check_retained_validation_deadline(spec)
 
-    async def check_retained_validation_deadline(self, spec):
+    async def test_retained_499_has_one_winner_for_the_creator_and_cursor_reader(self):
+        self.settings.update(request_diagnostics=False, resumable_enabled=True, first_reply_timeout_seconds=2,
+                             request_timeout_seconds=5)
+        for spec in ("2.3", "2.4"):
+            for expire in (False, True):
+                for capture in (False, True):
+                    with self.subTest(spec=spec, expire=expire, capture=capture):
+                        await self.check_retained_validation_deadline(spec, CANCELLED, expire=expire, capture=capture)
+
+    async def check_retained_validation_deadline(self, spec, terminal=QUOTA, *, expire=True, capture=False):
         store = resumable.ResumableStore()
         self.addAsyncCleanup(store.aclose)
-        stream = GatedQuota(slow=False)
+        bodies = FailedRequestBodies()
+        bodies.set_enabled(capture)
+        stream = GatedQuota(slow=False, terminal=event(terminal))
         peer = Peer(PATH, query=b"alt=sse", payload={"contents": PROMPT}, spec=spec,
                     headers=[(b"x-resumable", b"true")])
         text_sent = asyncio.Event()
@@ -336,9 +349,10 @@ class NativeExpressSSEErrorTraceTests(NativeSDKHarness):
         def parse_error(item):
             nonlocal expire_at
             error = original_error(item)
-            if error == QUOTA["error"]:
+            if error == terminal["error"]:
                 validated.append(stream.closed.is_set())
-                expire_at = buf.deadline_monotonic
+                if expire:
+                    expire_at = buf.deadline_monotonic
             return error
 
         async def send(message):
@@ -351,9 +365,12 @@ class NativeExpressSSEErrorTraceTests(NativeSDKHarness):
                                 time=time.time)
         base = generation_limiter.active
         with (patch.object(native_passthrough, "resumable_store", store),
+              patch.object(app_state, "failed_request_bodies", bodies),
               patch.object(resumable, "time", clock),
-              patch.object(ReplayEvent, "error", parse_error)):
-            async with self.provider(lambda *_: httpx.Response(200, headers=mime(False), stream=stream)) as requests:
+              patch.object(ReplayEvent, "error", parse_error),
+              patch.object(native_passthrough.stats, "add_error", wraps=native_passthrough.stats.add_error) as count):
+            async with self.provider(lambda *_: httpx.Response(200, headers=mime(False), stream=stream),
+                                     retries=(1, 0, 0)) as requests:
                 task = asyncio.create_task(peer.run(send))
                 try:
                     await asyncio.wait_for(text_sent.wait(), 2)
@@ -367,18 +384,32 @@ class NativeExpressSSEErrorTraceTests(NativeSDKHarness):
                     if buf._response_cleanup is not None:
                         await asyncio.wait_for(asyncio.shield(buf._response_cleanup), 2)
                     self.assertEqual(validated, [True])
-                    self.assertEqual((buf.status_code, buf.next_seq, buf.fully_delivered), (504, 2, True))
-                    self.assertEqual(self.peer_trace(peer).get("error_code"), 504)
-                    raw = peer.delivered_body
-                    self.assertNotIn(TERMINAL, raw)
-                    self.assertEqual(raw.count(b'"code": 504'), 1)
-                    replay = await self.client.post(PATH + "?alt=sse", content=peer.body, headers={
-                        "Content-Type": "application/json", "X-Resumable": "true",
-                        "X-Resume-Id": buf.id, "Last-Event-ID": f"{buf.id}:0"})
-                    self.assertEqual((replay.status_code, replay.headers.get("x-resume-id")), (200, buf.id))
-                    self.assertNotIn(TERMINAL, replay.content)
-                    self.assertIn(buf.events[-1].encode(), replay.content)
-                    self.assertEqual((len(requests), stream.close_calls, generation_limiter.active), (1, 1, base))
+                    code = 504 if expire else terminal["error"]["code"]
+                    self.assertEqual((buf.status, buf.status_code, buf.next_seq, buf.fully_delivered),
+                                     ("error", code, 2, True))
+                    owner = self.peer_trace(peer)
+                    observed = expire or capture
+                    self.assertEqual((owner["outcome"], owner.get("error_code")),
+                                     ("error", code) if observed else ("cancelled", None))
+                    self.assertEqual((owner["attempts"], owner["retries"]), (1, 0))
+                    replay = Peer(PATH, query=b"alt=sse", payload={"contents": PROMPT}, spec=spec, headers=[
+                        (b"x-resumable", b"true"), (b"x-resume-id", buf.id.encode()),
+                        (b"last-event-id", f"{buf.id}:0".encode())])
+                    await asyncio.wait_for(replay.run(), 2)
+                    self.assertEqual((replay.messages[0]["status"], replay.receipt), (200, buf.id))
+                    prefix, final = (item.encode() for item in buf.events)
+                    self.assertIn(TEXT, prefix)  # includes the original thought signature
+                    self.assertIn(prefix, peer.delivered_body)
+                    self.assertNotIn(prefix, replay.delivered_body)
+                    for wire in (peer.delivered_body, replay.delivered_body):
+                        self.assertEqual(wire.count(final), 1)
+                        self.assertEqual(wire.count(event(terminal)), int(not expire))
+                        self.assertEqual(wire.count(b'"code": 504'), int(expire))
+                    for trace in (owner, self.peer_trace(replay)):
+                        # Capture-only observers may report a delivered 499; it is never an exportable failure.
+                        self.assertEqual(bodies.get(trace["id"]) is not None, expire and capture)
+                    self.assertEqual((len(requests), stream.close_calls, count.call_count, generation_limiter.active),
+                                     (1, 1, 1, base))
                 finally:
                     stream.tail.set()
                     stream.release.set()

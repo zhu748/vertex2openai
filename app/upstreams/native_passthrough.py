@@ -1137,7 +1137,8 @@ async def _resumable_native(request: Request, api_key: str, model: str, action: 
                     if not event.has_data:
                         continue
                     expected = provider_error.code
-                    atomic_provider = expected is not None and expected != 499
+                    # A genuine 499 can settle the wire without being an error for the owner trace.
+                    atomic_provider = expected is not None
                     if atomic_provider and buf.done:
                         return
                     error = event.error() if atomic_provider else None

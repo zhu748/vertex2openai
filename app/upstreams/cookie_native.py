@@ -1066,12 +1066,12 @@ async def _handle_native_request_impl(fastapi_request: Request, model: str, acti
             except NativeBridgeError as exc:
                 stats.add_error()
                 for chunk in encode(_google_error_body(exc.code, exc.message, retry_after=exc.retry_after)):
-                    # A provider 499 is a real terminal even for an array reader.
-                    if ((use_sse or exc.code == 499) and type(exc.code) is int and 400 <= exc.code <= 599
+                    # A connected stream has a known status even when the
+                    # observer skips the SSE event or the entire JSON array.
+                    if (type(exc.code) is int and 400 <= exc.code <= 599
                             and (connection := ClientConnection.for_request(fastapi_request)) is not None
                             and not connection.closed and connection.delivery_possible
                             and (trace := current_trace.get()) is not None):
-                        # This typed terminal doesn't depend on payload inspection.
                         trace.note_error("上游原生流式请求失败。", exc.code)
                     yield chunk
             except IncompleteResponseError as exc:
