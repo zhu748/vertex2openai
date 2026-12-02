@@ -100,7 +100,7 @@ class AnthropicCatalogTests(unittest.IsolatedAsyncioTestCase):
                                mock.AsyncMock(return_value=list(models))), \
              mock.patch.object(claude_api.app_state, "get_settings",
                                side_effect=lambda: dict(settings or {})), \
-             mock.patch.object(claude_api.app_state, "get_effective_settings",
+             mock.patch.object(claude_api.app_state, "get_model_settings",
                                side_effect=lambda model, base=None: dict(settings or {})):
             return await claude_api.anthropic_models_data(SimpleNamespace(get_total_keys=lambda: 1))
 

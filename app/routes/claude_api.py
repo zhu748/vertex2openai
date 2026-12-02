@@ -649,7 +649,7 @@ async def _count_exact_input_tokens(request_obj, fastapi_request: Request,
         return None
 
     try:
-        settings = app_state.get_effective_settings(base_model)
+        settings = app_state.get_model_settings(base_model)
         model_path = resolve_express_model_path(
             base_model, settings, key_project_id=str(record.get("project_id") or ""))
         client_wrapper = await FailoverSDKClient(
@@ -790,7 +790,7 @@ async def anthropic_models_data(express_key_manager) -> dict:
     for model_id in available:
         if policy.supports_translated(model_id):
             plain_id, _ = split_model_alias(model_id)
-            effective = app_state.get_effective_settings(plain_id, base=settings_base)
+            effective = app_state.get_model_settings(plain_id, base=settings_base)
             variants.extend(catalog_variant_ids(model_id, effective))
     return anthropic_models_payload(available, variants, alias_targets=targets)
 

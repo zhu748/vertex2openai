@@ -241,17 +241,14 @@ def apply_prefill_compat(
     # smart：丢弃末尾预填充 assistant（及其后的空消息），转成续写指令
     new_msgs = list(messages[:idx])
     intro = (instruction_template or "").strip() or DEFAULT_PREFILL_INSTRUCTION
-    instruction = intro + "\n\n" + prefill
-    if cot_guard:
-        tag = detect_unclosed_tag(prefill)
-        if tag:
-            # 守卫放在预填充之后 = 模型最后读到的就是这条硬性要求
-            instruction += build_cot_guard(tag)
+    # Join the final text once: a Unicode intro or guard can widen the entire prefix.
+    parts = []
     if new_msgs and new_msgs[-1].role == "user" and isinstance(new_msgs[-1].content, str):
-        merged = new_msgs[-1].content + "\n\n" + instruction
-        new_msgs[-1] = OpenAIMessage(role="user", content=merged)
-    else:
-        new_msgs.append(OpenAIMessage(role="user", content=instruction))
+        parts.extend((new_msgs.pop().content, "\n\n"))
+    parts.extend((intro, "\n\n", prefill))
+    if cot_guard and (tag := detect_unclosed_tag(prefill)):
+        parts.append(build_cot_guard(tag))
+    new_msgs.append(OpenAIMessage(role="user", content="".join(parts)))
     return new_msgs, prefill, True
 
 

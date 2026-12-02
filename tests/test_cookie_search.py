@@ -31,7 +31,7 @@ class CookieSearchTests(unittest.IsolatedAsyncioTestCase):
                              retry_max=0, fake_streaming=False,
                              fake_streaming_interval=0, proxy_url="")
         for patcher in (
-            mock.patch.object(app_state, "get_effective_settings",
+            mock.patch.object(app_state, "get_model_settings",
                               side_effect=lambda *args, **kwargs: dict(self.settings)),
             saved_settings(app_state, self.settings),
             mock.patch.object(cookie_proxy.credential_manager, "record_cookie_success"),

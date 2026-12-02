@@ -14,7 +14,7 @@ RESOURCE = f"projects/{PROJECT}/locations/global/publishers/google/models/{MODEL
 
 @pytest.mark.parametrize("model", [MODEL, f"models/{MODEL}", f"publishers/google/models/{MODEL}", RESOURCE])
 def test_equivalent_models_use_one_resource_and_one_model_profile(model):
-    with patch.object(bridge.app_state, "get_effective_settings", return_value={}) as settings:
+    with patch.object(bridge.app_state, "get_model_settings", return_value={}) as settings:
         variables = bridge.native_request_to_variables({}, model, PROJECT)
     settings.assert_called_once_with(MODEL)
     assert variables["model"] == RESOURCE

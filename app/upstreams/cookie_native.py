@@ -541,7 +541,7 @@ def native_request_to_variables(parsed: dict, model_name: str, project_id: str,
     if parsed.get("cachedContent") is not None:
         raise SchemaValidationError("Cookie 通道无法保留 cachedContent 上下文，请改用 Express 通道。")
     profile = mc.apply_sampling_policy(
-        mc.get_profile(model_name), app_state.get_effective_settings(model_name)
+        mc.get_profile(model_name), app_state.get_model_settings(model_name)
     )
 
     gen = parsed.get("generationConfig")

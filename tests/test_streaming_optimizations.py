@@ -255,7 +255,7 @@ class SettingsTests(unittest.TestCase):
             {"role": "system", "content": "draw in ink"}, {"role": "user", "content": "draw a cat"}])
         for enabled in (True, False):
             settings = dict(config.DEFAULT_SETTINGS, image_system_instruction=enabled)
-            with mock.patch.object(app_state, "get_effective_settings", return_value=settings), \
+            with mock.patch.object(app_state, "get_model_settings", return_value=settings), \
                  mock.patch.object(app_state, "get_setting", side_effect=lambda k, d=None: not enabled if k == "image_system_instruction" else d):
                 sdk = generation_config.create_generation_config(obj)
                 cookie = cookie_request.build_request_body("project", obj.model, obj)
@@ -290,7 +290,7 @@ class CookieStreamTests(unittest.IsolatedAsyncioTestCase):
         self.stats = ProxyStats()
         for patch in (
             saved_settings(app_state, self.settings),
-            mock.patch.object(app_state, "get_effective_settings", side_effect=lambda m, base=None: (self.settings.copy() if base is None else dict(base))),
+            mock.patch.object(app_state, "get_model_settings", side_effect=lambda m, base=None: (self.settings.copy() if base is None else dict(base))),
             mock.patch.object(cookie_proxy, "_get_cookie_string", return_value="SAPISID=test"),
             mock.patch.object(cookie_proxy, "_get_project_id", return_value="project"),
             mock.patch.object(cookie_proxy, "build_headers"),
@@ -513,7 +513,7 @@ class SignatureTopologyTests(unittest.IsolatedAsyncioTestCase):
         self.stats = ProxyStats()
         for patch in (
             saved_settings(app_state, self.settings),
-            mock.patch.object(app_state, "get_effective_settings", side_effect=lambda m, base=None: (self.settings.copy() if base is None else dict(base))),
+            mock.patch.object(app_state, "get_model_settings", side_effect=lambda m, base=None: (self.settings.copy() if base is None else dict(base))),
             mock.patch.object(cookie_proxy, "_get_cookie_string", return_value="SAPISID=test"),
             mock.patch.object(cookie_proxy, "_get_project_id", return_value="project"),
             mock.patch.object(cookie_proxy, "build_headers"),

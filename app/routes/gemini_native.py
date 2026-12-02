@@ -245,7 +245,7 @@ def _prepare_native_thinking(request: Request, requested_model: str, model_id: s
                              action: str, explicit: bool, raw_body: bytes, parsed: dict) -> bytes:
     if explicit or action not in ("generateContent", "streamGenerateContent"):
         return raw_body
-    result = forced_native_generation(model_id, app_state.get_effective_settings(requested_model), parsed)
+    result = forced_native_generation(model_id, app_state.get_model_settings(requested_model), parsed)
     if result is not None:
         key, cfg = result
         raw_body = rewrite_native_generation(raw_body, key, cfg, has_members=bool(parsed), parsed_root=parsed)

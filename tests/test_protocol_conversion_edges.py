@@ -301,7 +301,7 @@ class CookieImageSignatureTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(cookie_delivery, "open_upstream_client", opened), \
              mock.patch.object(cookie_delivery, "stats", ProxyStats()), \
              mock.patch.object(cookie_proxy.credential_manager, "record_cookie_success"), \
-             mock.patch.object(app_state, "get_effective_settings", return_value=settings), \
+             mock.patch.object(app_state, "get_model_settings", return_value=settings), \
              saved_settings(app_state, settings):
             result = await cookie_proxy.CookieProxyUpstream().chat_completions(request,
                 SimpleNamespace(is_disconnected=mock.AsyncMock(return_value=False)),
@@ -363,7 +363,7 @@ class CookieImageSignatureTests(unittest.IsolatedAsyncioTestCase):
                  mock.patch.object(cookie_delivery, "stats", ProxyStats()), \
                  mock.patch.object(cookie_delivery, "stream_events", events), \
                  mock.patch.object(cookie_proxy.credential_manager, "record_cookie_success"), \
-                 mock.patch.object(app_state, "get_effective_settings", return_value=settings), \
+                 mock.patch.object(app_state, "get_model_settings", return_value=settings), \
                  saved_settings(app_state, settings):
                 result = await cookie_proxy.CookieProxyUpstream().chat_completions(req,
                     SimpleNamespace(is_disconnected=mock.AsyncMock(return_value=False)),
@@ -400,7 +400,7 @@ class CookieImageSignatureTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(cookie_delivery, "open_upstream_client", opened), \
              mock.patch.object(cookie_delivery, "stats", ProxyStats()), \
              mock.patch.object(cookie_proxy.credential_manager, "record_cookie_success"), \
-             mock.patch.object(app_state, "get_effective_settings", return_value=settings), \
+             mock.patch.object(app_state, "get_model_settings", return_value=settings), \
              saved_settings(app_state, settings):
             result = await cookie_proxy.CookieProxyUpstream().chat_completions(request,
                 SimpleNamespace(is_disconnected=mock.AsyncMock(return_value=False)),

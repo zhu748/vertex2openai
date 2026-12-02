@@ -128,7 +128,7 @@ def _build_thinking_config(
     prefill_active=True 时按控制台开关压制思考（见 mc.resolve_thinking）。
     """
     if settings is None:
-        settings = app_state.get_effective_settings(model_name)
+        settings = app_state.get_model_settings(model_name)
     t = mc.resolve_thinking(model_name, request, settings, prefill_active=prefill_active)
     if t.get("mode") == "level":
         return {"thinkingLevel": t["level"].upper(), "includeThoughts": t.get("include_thoughts", True)}
@@ -591,7 +591,7 @@ def build_request_body(
         destination=publisher_destination(model_path), literal_text=request._completion_target == "responses",
     )
 
-    settings = app_state.get_effective_settings(cookie_settings_model(request.model, project_id, model_name))
+    settings = app_state.get_model_settings(cookie_settings_model(request.model, project_id, model_name))
     profile = mc.apply_sampling_policy(mc.get_profile(model_name), settings)
     allowed = profile["allowed_sampling"]
 

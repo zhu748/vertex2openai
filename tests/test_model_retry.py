@@ -407,7 +407,7 @@ class CookieRetryTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(cookie_delivery, "CompleteTextObjectCursor", FakeTextCursor),
             mock.patch.object(cookie_delivery, "extract_events", return_value=[("error", {"code": 429, "message": "quota exhausted"})]),
             saved_settings(cookie_proxy.app_state, self.settings),
-            mock.patch.object(cookie_proxy.app_state, "get_effective_settings",
+            mock.patch.object(cookie_proxy.app_state, "get_model_settings",
                               side_effect=lambda model: self.settings.copy()),
         ):
             patch.start()
@@ -556,7 +556,7 @@ class KeyRotationTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(api_helpers, "stats", self.stats),
             mock.patch.object(api_helpers.app_state, "get_express_keys", side_effect=lambda: list(self.records)),
             saved_settings(api_helpers.app_state, self.settings),
-            mock.patch.object(api_helpers.app_state, "get_effective_settings",
+            mock.patch.object(api_helpers.app_state, "get_model_settings",
                               side_effect=lambda model: self.settings.copy()),
             mock.patch.object(express_sdk, "_log_resolved_endpoint"),
         ):

@@ -60,7 +60,7 @@ class RetrySettingsTests(unittest.TestCase):
     def test_sdk_thinking_configuration_is_valid_for_the_pinned_dependency(self):
         obj = OpenAIRequest(model="gemini-3.6-flash", messages=[], reasoning_effort="high")
         with mock.patch.object(
-            app_state, "get_effective_settings", return_value=dict(config.DEFAULT_SETTINGS)
+            app_state, "get_model_settings", return_value=dict(config.DEFAULT_SETTINGS)
         ):
             result = _build_thinking_config(obj.model, obj)
         # Express 线格式为大写枚举名；合法值 SDK 归一后 wire 输出不变
@@ -70,7 +70,7 @@ class RetrySettingsTests(unittest.TestCase):
         # 大写裸透传到 wire（小写会有服务端枚举校验 400 风险）
         obj_x = OpenAIRequest(model="gemini-4-neon", messages=[], reasoning_effort="xhigh")
         with mock.patch.object(
-            app_state, "get_effective_settings", return_value=dict(config.DEFAULT_SETTINGS)
+            app_state, "get_model_settings", return_value=dict(config.DEFAULT_SETTINGS)
         ):
             result_x = _build_thinking_config(obj_x.model, obj_x)
         self.assertEqual(result_x["thinking_level"], "XHIGH")

@@ -62,7 +62,7 @@ class GenerationConfigTests(unittest.TestCase):
         settings = dict(
             config.DEFAULT_SETTINGS, default_temperature=0.8, default_top_p=0.9, default_max_tokens=100
         )
-        with mock.patch.object(app_state, "get_effective_settings", return_value=settings):
+        with mock.patch.object(app_state, "get_model_settings", return_value=settings):
             explicit = generation_config.create_generation_config(
                 request(temperature=0, top_p=0, max_tokens=12, max_completion_tokens=20)
             )

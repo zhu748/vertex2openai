@@ -82,7 +82,7 @@ class Round15Harness(unittest.IsolatedAsyncioTestCase):
                              safety_score=False, inject_prefill="")
         for patch in (
             mock.patch.object(app_state, "get_settings", side_effect=lambda: dict(self.settings)),
-            mock.patch.object(app_state, "get_effective_settings",
+            mock.patch.object(app_state, "get_model_settings",
                               side_effect=lambda model, base=None: (dict(self.settings) if base is None else dict(base))),
             saved_settings(app_state, self.settings),
         ):

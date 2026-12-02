@@ -147,7 +147,7 @@ def _reset_shared_singletons() -> None:
         # PRF-P1-3：每模型生效设置缓存随内存态一并回出厂——直写 _state
         # 的复位不经过 mutator，不会触发修订号失效；不清会把上一模块的
         # 生效设置泄漏给下一模块（跨模块隔离静默退化）。
-        _APP_STATE._effective_cache.clear()
+        _APP_STATE._invalidate_effective_cache_locked()
         _APP_STATE._settings_rev = 0
         _APP_STATE.refresh_failed_body_capture()
     _clean_state_files()

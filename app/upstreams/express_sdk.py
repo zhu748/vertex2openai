@@ -98,7 +98,7 @@ def _build_thinking_config(
     """按模型能力档案 + 控制台设置 + 单次请求构建思考配置（SDK 线格式）。
     生图模型同样下发 thinking_level（三模型默认 HIGH，用户决策 2026-10-13）。"""
     if settings is None:
-        settings = app_state.get_effective_settings(base_model_name)
+        settings = app_state.get_model_settings(base_model_name)
     t = mc.resolve_thinking(base_model_name, request, settings, prefill_active=prefill_active)
     if t.get("mode") is None:
         return None
@@ -211,7 +211,7 @@ class ExpressSDKUpstream(BaseUpstream):
             return pin_identities[express_api_key]
 
         track_configure(project_id=key_record.get("project_id", ""))
-        _inj_settings = app_state.get_effective_settings(base_model_name)
+        _inj_settings = app_state.get_model_settings(base_model_name)
         # 多账号：location 钉定用**这个 Key 自己的**项目，而不是 Cookie 通道的全局项目
         model_to_call = resolve_express_model_path(
             base_model_name, _inj_settings, key_project_id=key_record.get("project_id", "")
@@ -246,10 +246,12 @@ class ExpressSDKUpstream(BaseUpstream):
         # Use its existing defaults snapshot for injection and thinking too,
         # but leave location, retries, and synthetic-alias admission on base.
         search_alias = _qualified_search_alias(request_obj.model, base_model_name)
-        search_settings = app_state.get_effective_settings(search_alias) if search_alias else None
-        overrides = search_settings.get("model_overrides") if search_settings is not None else None
-        generation_policy = (search_settings if isinstance(overrides, dict)
-                             and isinstance(overrides.get(search_alias), dict) else _inj_settings)
+        search_settings = None
+        generation_policy = _inj_settings
+        if search_alias:
+            search_settings, exact_row = app_state.get_model_settings_with_owner(search_alias)
+            if exact_row:
+                generation_policy = search_settings
         request_obj, prefill_text, prefill_active = prepare_messages(
             request_obj, profile, generation_policy
         )

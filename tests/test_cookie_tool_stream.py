@@ -134,7 +134,7 @@ class CookieStreamTests(unittest.IsolatedAsyncioTestCase):
         self.captured = []
         self.closed = []
         for patch in (
-            mock.patch.object(app_state, "get_effective_settings", side_effect=lambda *a, **k: dict(self.settings)),
+            mock.patch.object(app_state, "get_model_settings", side_effect=lambda *a, **k: dict(self.settings)),
             saved_settings(app_state, self.settings),
             mock.patch.object(cookie_transport, "timeout_seconds", return_value=.04),
             mock.patch.object(cookie_delivery, "stats", self.stats),

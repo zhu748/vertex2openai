@@ -106,7 +106,7 @@ async def openai_model_entries(express_key_manager_instance) -> List[Dict[str, A
     def add_model(base_id: str):
         # OpenAI 与 Anthropic 共用相同的翻译协议变体规则。
         plain_id, _ = split_model_alias(base_id)
-        effective = app_state.get_effective_settings(plain_id, base=settings_base)
+        effective = app_state.get_model_settings(plain_id, base=settings_base)
         for final_id in catalog_variant_ids(base_id, effective):
             if final_id in processed_ids:
                 continue

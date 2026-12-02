@@ -257,7 +257,7 @@ def _prepare_cookie_generation(
     force_builtin_search = force_builtin_search or is_grounded_search or _forced_search
 
     _profile = mc.get_profile(base_model_name)
-    _inj_settings = app_state.get_effective_settings(cookie_settings_model(model_display, project_id, base_model_name))
+    _inj_settings = app_state.get_model_settings(cookie_settings_model(model_display, project_id, base_model_name))
     request_obj, prefill_text, prefill_active = prepare_messages(
         request_obj,
         _profile,

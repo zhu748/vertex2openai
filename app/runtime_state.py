@@ -9,7 +9,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import lru_cache
-from typing import Optional
+from typing import NamedTuple
 
 import config as app_config
 from config import state_dir as _state_dir_env  # QUA-P2-7：STATE_DIR 单点定义
@@ -61,6 +61,79 @@ def model_override_lookup_keys(key: str) -> Iterator[str]:
             yield stripped_leaf
 
 
+_SCALAR_TYPES = frozenset((type(None), bool, int, float, str))
+
+
+def _nested_keys(values: dict) -> tuple:
+    # Legacy disk imports and in-process callers can supply structured values
+    # even for normally scalar settings. Never lend one of them to a request.
+    return tuple(k for k, v in values.items() if type(v) not in _SCALAR_TYPES)
+
+
+class _ModelOverlay(NamedTuple):
+    fields: dict
+    nested: tuple
+    exact: bool
+
+
+_INHERITED = _ModelOverlay({}, (), False)
+
+
+class _ModelSettingsBase:
+    """One private settings tree. Publish only owned dicts, never these references."""
+
+    def __init__(self, settings: dict):
+        # A legacy global anti-truncation value must not publish aliases for
+        # every model. Only a matching model row (including built-ins) may do so.
+        self.full = dict(settings, anti_truncation_mode="off")
+        self.globals = self.full.copy()
+        self.overrides = self.globals.pop("model_overrides", None) or {}
+        self.nested = _nested_keys(self.globals)
+
+    def select(self, key: str) -> _ModelOverlay:
+        for candidate in model_override_lookup_keys(key):
+            row = self.overrides.get(candidate)
+            if isinstance(row, dict):  # An empty or unknown-fields-only row still owns this key.
+                fields = {k: row[k] for k in app_config.PER_MODEL_KEYS if k in row}
+                return _ModelOverlay(fields, _nested_keys(fields), candidate == key)
+        return _INHERITED
+
+    def project(self, overlay: _ModelOverlay) -> dict:
+        # Copy only the globals and this model's fields. Neither work nor the
+        # size of the result should depend on the number of unrelated rows.
+        result = self.globals.copy()
+        for k in self.nested:
+            result[k] = copy.deepcopy(result[k])
+        result.update(overlay.fields)
+        for k in overlay.nested:
+            result[k] = copy.deepcopy(result[k])
+        return result
+
+
+class _ModelSettingsRevision:
+    """A lazy base and bounded per-key deltas, not a retained AppState/credential snapshot."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.base: _ModelSettingsBase | None = None
+        self.cache: dict[str, _ModelOverlay] = {}
+
+    def lookup(self, key: str, committed: dict, merge) -> tuple[_ModelSettingsBase, _ModelOverlay]:
+        # Only readers of this revision share this lock. A writer/reload can
+        # publish a new revision while the old merge runs; the old reader
+        # finishes with its old view, without ever filling the new cache.
+        with self.lock:
+            if self.base is None:
+                self.base = _ModelSettingsBase(merge(committed))
+            overlay = self.cache.get(key)
+            if overlay is None:
+                overlay = self.base.select(key)
+                if len(self.cache) >= 512:
+                    self.cache.pop(next(iter(self.cache)))
+                self.cache[key] = overlay
+            return self.base, overlay
+
+
 def model_override_receipt(model_name: str, saved: dict) -> dict:
     """A single model's effective defaults and the fields actually owned by its editor."""
     own = saved if isinstance(saved, dict) else {}
@@ -75,6 +148,29 @@ def _check_expected_settings(current, expected):
         present = key in current
         if present != snapshot["present"] or (present and current[key] != snapshot.get("value")):
             raise SettingsConflictError(key)
+
+
+_MISSING_SETTING = object()
+
+
+def _same_settings_tree(before, after) -> bool:
+    """Cache equality for durable JSON, not Python's True == 1 == 1.0 or editor CAS."""
+    if before is after:
+        return True
+    if type(before) is not type(after):
+        return False
+    if isinstance(before, dict):
+        # JSON object keys are strings; changing their order is not a settings edit.
+        return len(before) == len(after) and all(
+            _same_settings_tree(v, after.get(k, _MISSING_SETTING)) for k, v in before.items())
+    if isinstance(before, (list, tuple)):
+        return len(before) == len(after) and all(_same_settings_tree(a, b) for a, b in zip(before, after, strict=False))
+    if isinstance(before, float):
+        if before == after == 0.0:
+            return math.copysign(1.0, before) == math.copysign(1.0, after)
+        if math.isnan(before):
+            return math.isnan(after)  # unchanged values in legacy files
+    return before == after
 
 
 class CredentialsRepository:
@@ -483,15 +579,10 @@ class AppState:
         self._committed = copy.deepcopy(self._state)
         self.failed_request_bodies = FailedRequestBodies()
         self._apply_failed_body_setting()
-        # PRF-P1-3：get_effective_settings 的修订号 + 每模型缓存。旧实现
-        # 在每个请求上被调 2-4 次，base 为空时每次都全量 deepcopy 含
-        # model_overrides 的整棵设置树（约 90µs，全部发生在 RLock 内，
-        # Cookie 路径还在媒体线程再次竞争同一把锁）。设置只在控制台保存
-        # 时变化：命中缓存直接返回浅拷贝，未命中才全量合成。
-        # Publish/invalidate this model cache only when the durable settings
-        # change, so a pending write or its failure has no effect on readers.
+        # Only a durable settings change (or explicit reload) starts a new
+        # model cache. Credential-only saves and failed writes keep it warm.
         self._settings_rev = 0
-        self._effective_cache: dict[str, dict] = {}
+        self._model_settings_revision = _ModelSettingsRevision()
         # QUA-P2-6：凭证 CRUD 委托给仓库（存储/持久化仍归本类）。
         self._credentials = CredentialsRepository(self)
 
@@ -506,7 +597,11 @@ class AppState:
     def _invalidate_effective_cache_locked(self) -> None:
         """设置变更时作废每模型生效设置缓存（调用方需已持 self._lock）。"""
         self._settings_rev += 1
-        self._effective_cache.clear()
+        self._model_settings_revision = _ModelSettingsRevision()
+
+    @property
+    def _effective_cache(self) -> dict:
+        return self._model_settings_revision.cache
 
     # ---------- 持久化 ----------
 
@@ -675,9 +770,14 @@ class AppState:
                 if seq <= self._persisted_seq:
                     # A newer reload supersedes this pending snapshot.
                     return self._committed
+                # Only holders of the I/O lock replace _committed. Compare
+                # before writing, outside the reader lock: a comparison
+                # failure must not leave a durable but unpublished snapshot.
+                settings_changed = not _same_settings_tree(
+                    self._committed.get("settings"), snapshot.get("settings"))
                 self._write_snapshot(snapshot)
                 with self._lock:
-                    if snapshot.get("settings") != self._committed.get("settings"):
+                    if settings_changed:
                         self._invalidate_effective_cache_locked()
                     self._persisted_seq = seq
                     self._committed = snapshot
@@ -1062,57 +1162,31 @@ class AppState:
         print(f"🔧 [状态管理器] 已清除模型 {model_name} 的专属参数。")
         return True
 
-    def get_effective_settings(self, model_name: str, base: Optional[dict] = None) -> dict:
-        """该模型生效的设置：全局默认叠加该模型专属覆盖（仅 PER_MODEL_KEYS）。
-
-        base 参数（可选）：传入 get_settings() 的结果可免掉每次全量深拷贝——
-        /v1/models、/api/capabilities 这类逐模型循环调用的场景里，旧实现
-        每个模型都 deepcopy 一次完整设置树（含全部 model_overrides）。
-        本方法只做**顶层标量**赋值，浅拷贝入参即安全，不会改到调用方的基础。
-
-        若不传 base，使用已提交的每模型设置。命中直接返回浅拷贝，未命中
-        才复制已提交的设置树（PRF-P1-3），且不会等写盘结束。
-
-        覆盖键查找做后缀归一：控制台按基础名（如 gemini-3.6-flash）保存的
-        专属参数，在 -search 等别名后缀的请求下也要生效——旧实现拿原始
-        请求名做精确查表，gemini-3.6-flash-search 匹配不到按基础名存的
-        覆盖，专属采样默认 / 生图尺寸 / 比例全部静默落空（Express 通道
-        经 generation_config.create_generation_config 触发；Cookie 通道自己剥了
-        后缀所以没踩到）。先精确匹配（照顾手动存过后缀键的极端场景），
-        再退回剥掉已知别名后缀（-search / -1k/-2k/-4k/-512 / -think-*）
-        的基础名。
-        """
+    def _model_view(self, model_name: str, base: dict | None) -> tuple[_ModelSettingsBase, _ModelOverlay]:
         key = (model_name or "").strip()
-        revision = None
-        if base is None:
-            with self._lock:
-                cached = self._effective_cache.get(key)
-                if cached is not None:
-                    return dict(cached)
-                revision, committed = self._settings_rev, self._committed
-            # Committing swaps the snapshot; it never mutates a published one.
-            base = self._merged_settings(committed)
-        else:
-            base = dict(base)
-        # Legacy global transport defaults must not publish every model's
-        # aliases. Only an explicit per-model choice (including built-ins) does.
-        base["anti_truncation_mode"] = "off"
-        overrides = base.get("model_overrides") or {}
-        for candidate in model_override_lookup_keys(key):
-            ov = overrides.get(candidate)
-            if isinstance(ov, dict):
-                for k in app_config.PER_MODEL_KEYS:
-                    if k in ov:
-                        base[k] = ov[k]
-                break
-        if revision is not None:
-            with self._lock:
-                if revision == self._settings_rev and key not in self._effective_cache:
-                    if len(self._effective_cache) >= 512:
-                        self._effective_cache.pop(next(iter(self._effective_cache)))
-                    # As on cache hits, callers own the top-level dict.
-                    self._effective_cache[key] = dict(base)
-        return base
+        if base is not None:
+            # Catalog loops own one coherent settings snapshot; don't consult
+            # (or seed) the live cache with values from that caller's snapshot.
+            supplied = _ModelSettingsBase(base)
+            return supplied, supplied.select(key)
+        with self._lock:
+            revision, committed = self._model_settings_revision, self._committed
+        return revision.lookup(key, committed, self._merged_settings)
+
+    def get_model_settings(self, model_name: str, base: dict | None = None) -> dict:
+        """Detached runtime policy: global settings + the first matching row, without the override catalog."""
+        settings, overlay = self._model_view(model_name, base)
+        return settings.project(overlay)
+
+    def get_model_settings_with_owner(self, model_name: str, base: dict | None = None) -> tuple[dict, bool]:
+        """A policy and its exact-row ownership from the same snapshot (qualified Search)."""
+        settings, overlay = self._model_view(model_name, base)
+        return settings.project(overlay), overlay.exact
+
+    def get_effective_settings(self, model_name: str, base: dict | None = None) -> dict:
+        """Complete caller-owned settings, including all override rows. Runtime callers need only get_model_settings."""
+        settings, overlay = self._model_view(model_name, base)
+        return copy.deepcopy(settings.full | overlay.fields)
 
 
 # 单例模式导出

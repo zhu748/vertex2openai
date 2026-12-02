@@ -112,7 +112,7 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
                      mock.patch("proxy_failover.resolve_proxy_uri_async", new=mock.AsyncMock()) as resolve, \
                      mock.patch.object(express_sdk, "_log_resolved_endpoint"), \
                      mock.patch.object(express_sdk, "create_gemini_prompt", return_value=[]), \
-                     mock.patch.object(runtime_state.app_state, "get_effective_settings", return_value=settings), \
+                     mock.patch.object(runtime_state.app_state, "get_model_settings", return_value=settings), \
                      saved_settings(runtime_state.app_state, settings):
                     obj = OpenAIRequest(model="gemini-3.6-flash", messages=[], stream=mode != "json")
                     response = await express_sdk.ExpressSDKUpstream().chat_completions(obj, request)

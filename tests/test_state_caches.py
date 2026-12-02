@@ -73,7 +73,7 @@ class ConfigurationSnapshotTests(unittest.TestCase):
         first = dict(config.DEFAULT_SETTINGS, thinking_g3_level="high")
         later = dict(config.DEFAULT_SETTINGS, thinking_g3_level="low")
         request = OpenAIRequest(model="gemini-3.6-flash", messages=[])
-        with mock.patch.object(app_state, "get_effective_settings", side_effect=[first, later]):
+        with mock.patch.object(app_state, "get_model_settings", side_effect=[first, later]):
             body = cookie_request.build_request_body("project", request.model, request)
         self.assertEqual(body["variables"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH")
 

@@ -607,7 +607,7 @@ class ConnectionAndSettingsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(validate_settings_patch({key: value}))
             for value in (-1, float('nan'), True, 7201):
                 self.assertIsNotNone(validate_settings_patch({key: value}))
-        with mock.patch.object(first_reply.app_state, 'get_effective_settings', return_value={'first_reply_timeout_seconds': 0}):
+        with mock.patch.object(first_reply.app_state, 'get_model_settings', return_value={'first_reply_timeout_seconds': 0}):
             self.assertEqual(first_reply.timeout_seconds('model-override'), 0)
 
 
