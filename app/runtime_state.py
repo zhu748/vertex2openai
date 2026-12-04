@@ -842,15 +842,13 @@ def get_effective_proxy_uris_for_account(record=None) -> list[str]:
     An account with no proxies inherits globals. A sole direct sentinel retains
     the old force-direct meaning, regardless of the fallback checkbox.
     """
-    global_proxies = get_effective_proxy_urls()
-    if not isinstance(record, dict):
-        return global_proxies or [""]
-    own = parse_proxy_list(record.get("proxies") if "proxies" in record else record.get("proxy", ""))
-    if not own:
-        return global_proxies or [""]
-    if own == ["direct"] or not record.get("proxy_fallback", True):
-        return own
-    return list(dict.fromkeys(own + global_proxies))
+    if isinstance(record, dict):
+        own = parse_proxy_list(record.get("proxies") if "proxies" in record else record.get("proxy", ""))
+        if own:
+            if own == ["direct"] or not record.get("proxy_fallback", True):
+                return own
+            return list(dict.fromkeys(own + get_effective_proxy_urls()))
+    return get_effective_proxy_urls() or [""]
 
 
 def get_effective_proxy_uri_for_key(key_record=None) -> str:

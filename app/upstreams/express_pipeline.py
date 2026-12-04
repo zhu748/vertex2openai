@@ -84,6 +84,7 @@ from upstream_errors import (
     create_openai_error_response,
     error_status,
     extract_upstream_error,
+    sdk_error_message,
 )
 # express_response 的转换件在此合并导入：convert_chunk_to_openai /
 # ToolCallIndexer / _chunk_openai_response_dict_for_sse 同时是既有测试经
@@ -270,10 +271,10 @@ def _sdk_retry_delay(error: Exception, backoff: float, attempt: int, jitter: flo
 
 def _sdk_stream_error_payload(e: Exception) -> str:
     """外层异常 → SSE 错误帧 JSON（拆分自 gemini_fake_stream_generator）。"""
-    msg = str(e)
+    msg = sdk_error_message(e) or str(e)
     if len(msg) > MAX_ERROR_MESSAGE_CHARS:
         msg = msg[:MAX_ERROR_MESSAGE_CHARS] + "..."
-    code, _ = extract_upstream_error(e)
+    code = error_status(e) or extract_upstream_error(e)[0]
     payload = (create_openai_error_response(400, msg, "invalid_request_error") if isinstance(e, SchemaValidationError)
                else create_openai_error_response(code, msg, "server_error"))
     if hint := advisory_headers(e).get("retry-after"):

@@ -116,6 +116,22 @@ class HistoryArgumentTests(unittest.TestCase):
                     convert()
                 self.assertNotIn("secret", str(caught.exception))
 
+    def test_ascii_arguments_do_not_allocate_a_second_validation_copy(self):
+        dumps = json.dumps
+
+        class ObservedJSON(str):
+            def encode(self, encoding="utf-8", errors="strict"):
+                assert not self.isascii(), "ASCII JSON is already valid UTF-8"
+                return super().encode(encoding, errors)
+
+        with mock.patch("tool_arguments.json.dumps", side_effect=lambda *a, **kw: ObservedJSON(dumps(*a, **kw))):
+            for text in ('catalog/v2 "new"\n', "库存🍃"):
+                value = {"label": text}
+                self.assertIs(parse_tool_arguments(value), value)
+                self.assertEqual(parse_tool_arguments(dumps(value)), value)
+            with self.assertRaisesRegex(SchemaValidationError, "saved call must contain a valid, finite JSON object"):
+                parse_tool_arguments({"nested": ["\ud800"]}, label="saved call")
+
     def test_omitted_or_empty_arguments_are_empty_objects(self):
         for value in (None, "", "  ", {}, "{}"):
             self.assertEqual(parse_tool_arguments(value), {})

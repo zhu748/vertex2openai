@@ -14,11 +14,13 @@ import runtime_state
 from admission import generation_limiter
 from express_key_manager import ExpressKeyManager
 from google import genai
+from google.genai.errors import APIError
 from http_options import get_http_options
 from main import app
 from request_tracking import current_trace, request_registry
 from runtime_state import app_state
 from test_native_sdk_sse_keepalive import MODEL, NativeSDKHarness, encoded
+from upstream_errors import extract_upstream_error, sdk_error_message
 from upstreams import express_pipeline, express_sdk
 
 REGION = "us-central1"
@@ -161,6 +163,47 @@ class TranslatedPinRetryMemoryTests(NativeSDKHarness):
         self.assertEqual([(key, pinned) for key, pinned, _ in calls], expected)
         self.assertEqual(len({request.content for _, _, request in calls}), 1)
         self.assertEqual(json.loads(calls[-1][2].content)["generationConfig"]["maxOutputTokens"], 24)
+
+    def test_structured_message_only_selects_a_google_error_status(self):
+        status = {"code": 429, "details": [{"message": "Supplemental."}], "message": "Primary."}
+        for payload in (status, {"error": status}, [{"error": status}], {"message": "Sibling.", "error": status}):
+            self.assertEqual(extract_upstream_error(APIError(429, payload)), (429, "Primary."))
+        # The SDK also constructs a flat {status, message} for raw non-JSON
+        # bodies. Neither those nor malformed/lookalike errors gain new authority.
+        for exc in (APIError(429, {"message": "raw", "status": "Too Many Requests"}),
+                    APIError(429, {**status, "code": 400}), APIError(429, {**status, "code": 429.0}),
+                    APIError(200, {"error": status}), APIError(307, {"error": status}),
+                    APIError(429, {"error": {**status, "message": None}}),
+                    APIError(429, {"error": {**status, "message": ""}})):
+            self.assertIsNone(sdk_error_message(exc))
+        adapter = RuntimeError("adapter wrapper: {'message': 'Existing summary.'}")
+        adapter.code, adapter.details = 429, {"error": status}
+        self.assertIsNone(sdk_error_message(adapter))
+        self.assertEqual(extract_upstream_error(adapter), (429, "Existing summary."))
+
+    async def test_public_sdk_error_uses_primary_message_across_deliveries(self):
+        self.settings["retry_max"] = 0
+        primary = """The city's "north" route is busy. Bearer fixture-marker"""
+        expected = """The city's "north" route is busy. Bearer ***"""
+        detail = {"message": "Supplemental routing note."}
+        for protocol in PATHS:
+            for mode in (("json", "buffered") if protocol == "responses" else MODES):
+                with self.subTest(protocol=protocol, mode=mode):
+                    err = {"error": {"code": 429, "details": [detail], "message": primary}}
+                    async with self.local_express(records(A), lambda *_: (429, err, {"Retry-After": "600"})) as calls:
+                        reply, trace = await self.generate(protocol, mode)
+                    if reply.headers["content-type"].startswith("application/json"):
+                        public = reply.json()["error"]
+                        self.assertEqual((reply.status_code, reply.headers.get("retry-after")), (429, "600"))
+                    else:
+                        public, = [event["error"] for event in frames(reply) if "error" in event]
+                        self.assertEqual(reply.status_code, 200)
+                    self.assertEqual(public["message"], expected)
+                    self.assertNotIn(detail["message"], reply.text)
+                    self.assertNotIn("fixture-marker", reply.text)
+                    self.assertEqual((trace["outcome"], trace["error_code"], trace["attempts"], trace["retries"]),
+                                     ("error", 429, 1, 0))
+                    self.assert_requests(calls, [(A, True)])
 
     async def test_capacity_diagnostics_never_exclude_the_only_healthy_key(self):
         for protocol in PATHS:

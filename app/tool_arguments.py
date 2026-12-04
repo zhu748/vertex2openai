@@ -16,7 +16,9 @@ def parse_tool_arguments(value, *, label="tool arguments") -> dict:
             raise SchemaValidationError(f"{label} must be a JSON object")
         # Also rejects non-finite numbers accepted by Python's JSON decoder,
         # cycles and non-JSON values in callers' already-decoded objects.
-        json.dumps(parsed, allow_nan=False, ensure_ascii=False).encode("utf-8")
+        serialized = json.dumps(parsed, allow_nan=False, ensure_ascii=False)
+        if not serialized.isascii():  # ASCII is already valid UTF-8.
+            serialized.encode("utf-8")
     except SchemaValidationError:
         raise
     except (TypeError, ValueError, UnicodeError, RecursionError, OverflowError):

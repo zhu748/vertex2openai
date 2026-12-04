@@ -148,6 +148,18 @@ class TranslatedScopedModelRoutes(Round15Harness):
                                           json={"contents": [{"parts": [{"text": "Read the temperature."}]}]})
         return await self.client.post(path, json={**body, "model": model})
 
+    async def test_search_alias_requires_a_model_before_dispatch(self):
+        self.settings["cross_channel_fallback"] = True
+        for self.channel in ("api_key", "web_proxy"):
+            for protocol in ("chat", "messages"):
+                for tools in (False, True):
+                    with self.subTest(channel=self.channel, protocol=protocol, tools=tools):
+                        invalid = await self.send(protocol, "-search", tools=tools)
+                        self.assertEqual(invalid.status_code, 400, invalid.text)
+                        self.assertEqual(invalid.json()["error"]["type"], "invalid_request_error")
+                        self.assertIn("模型名称不能为空", invalid.json()["error"]["message"])
+                        self.assertEqual(self.wire, [])
+
     def catalog_fixture(self, catalog):
         for module, name in ((models_api, "get_express_models"), (gemini_native, "get_express_models"),
                              (translated_catalog, "available_models"),):

@@ -5,6 +5,7 @@ from typing import Any
 
 import httpx
 from curl_cffi.requests.exceptions import ConnectionError as CurlConnectionError, Timeout as CurlTimeout
+from google.genai.errors import APIError
 from protocol_errors import google_status_detail as google_status_detail
 from request_tracking import redact
 
@@ -26,6 +27,22 @@ def create_openai_error_response(status_code: int, message: str, error_type: str
     return {"error": {"message": safe_message, "type": error_type, "code": status_code, "param": None}}
 
 
+def sdk_error_message(e: Exception) -> str | None:
+    """Redact the primary Google status message, never a supplemental entry or raw HTTP body."""
+    if not isinstance(e, APIError) or type(e.code) is not int or not 400 <= e.code <= 599:
+        return None
+    body = e.details
+    if not isinstance(body, dict):
+        return None
+    # The SDK also wraps non-JSON HTTP bodies as {message, status}. Do not
+    # promote such a body (or a lookalike with a different code) as a status.
+    status = body.get("error", body)
+    if status is body and (type(body.get("code")) is not int or body["code"] != e.code):
+        return None
+    message = status.get("message") if isinstance(status, dict) else None
+    return redact(message) if isinstance(message, str) and message else None
+
+
 def extract_upstream_error(e: Exception) -> tuple[int, str]:
     """从上游异常里尽力提取 (HTTP 状态码, 简明消息)。
 
@@ -34,6 +51,8 @@ def extract_upstream_error(e: Exception) -> tuple[int, str]:
     避免笼统的 500 Internal Server Error。
     """
     code = error_status(e)
+    if code is not None and (primary := sdk_error_message(e)) is not None:
+        return code, primary
     if code is None and isinstance(e, (TimeoutError, httpx.TimeoutException, CurlTimeout)):
         code = 504
     elif code is None and isinstance(e, (httpx.NetworkError, httpx.RemoteProtocolError, CurlConnectionError)):

@@ -235,10 +235,12 @@ def _prepare_cookie_generation(
     base_model_name, _ = split_model_alias(model_display)
     try:
         base_model_name = cookie_model_id(base_model_name, project_id)
+        base_model_name, is_grounded_search = mc.translated_model_and_search(base_model_name)
+        if not base_model_name:
+            raise SchemaValidationError("模型名称不能为空。")
     except SchemaValidationError as exc:
         return JSONResponse(status_code=400, content=create_openai_error_response(
             400, str(exc), "invalid_request_error"))
-    base_model_name, is_grounded_search = mc.translated_model_and_search(base_model_name)
     # Persist the parsed selection for every delivery/retry path. Inspecting the
     # raw request model later misses whitespace and combined transport aliases.
     force_builtin_search = force_builtin_search or is_grounded_search or _forced_search

@@ -6,6 +6,8 @@ from fastapi.testclient import TestClient
 import pytest
 
 import image_processing
+from proxy_config import ProxyFormatError
+from proxy_failover import ProxyChain
 from routes import system_api
 import runtime_state
 
@@ -69,3 +71,23 @@ def test_unbound_image_keeps_explicit_direct_across_hot_edit(tmp_path, monkeypat
     for _ in range(2):
         assert image_processing.fetch_remote_image("https://images.invalid/item") == (b"fixture", "image/png")
     assert seen == ["", A]
+
+
+@pytest.mark.parametrize("settings", [{"proxy_urls": "["}, {"proxy_url": "["},
+                                      {"proxy_urls": None, "proxy_url": "["}, {}])
+@pytest.mark.parametrize(("record", "expected"), [
+    ({"proxies": [A, B], "proxy_fallback": False}, (A, B)),
+    ({"proxy": "直连"}, ("direct",)), ({"proxies": ["direct"], "proxy": A}, ("direct",)),
+    (None, None), ({"proxies": [], "proxy": A, "proxy_fallback": False}, None),
+    ({"proxies": [A]}, None), ({"proxies": [A, "direct"]}, None),
+])
+def test_chain_validates_only_its_selected_sources(tmp_path, monkeypatch, settings, record, expected):
+    # Both saved shapes and the environment can supply a global list. Invalid
+    # selected globals must still fail before resolution; no inferred direct.
+    state_with(tmp_path, monkeypatch, settings)
+    monkeypatch.setattr(runtime_state.app_config, "PROXY_URLS", "[")
+    if expected is None:
+        with pytest.raises(ProxyFormatError):
+            ProxyChain(record)
+    else:
+        assert ProxyChain(record).candidates == expected
