@@ -151,48 +151,32 @@ def logprobs_payload_from_candidate(candidate: Any) -> Optional[Dict[str, Any]]:
 _DATA_URL_RE = re.compile(r"data:([^;]+);base64,(.+)", re.DOTALL)
 
 
+_MARKDOWN_INLINE_IMAGE = re.compile(r"!\[[^\]]*\]\(data:(image/[a-zA-Z0-9+.-]+);base64,([^)]*)\)")
+
+
+def _markdown_image_part(match: re.Match[str]) -> types.Part:
+    # The encoded substring should expire before Pillow runs, and the previous
+    # decoded image must not stay live while the next match is decoded.
+    image, mime = optimize_image_bytes(decode_data_url_image(match[2]), match[1])
+    return types.Part.from_bytes(data=image, mime_type=mime)
+
+
 def _extract_markdown_images_to_parts(text: str) -> Tuple[List[types.Part], str]:
-    parts = []
-    remaining_text = text
-    # 先按 Markdown 边界取出 data URL，再由有界解码器校验编码；只匹配
-    # Base64 字符会漏掉折行和坏编码，令整段图片数据残留成提示词。
-    pattern = r"!\[[^\]]*\]\(data:(image/[a-zA-Z0-9+.-]+);base64,([^)]*)\)"
-    matches = list(re.finditer(pattern, text))
-
-    if matches:
-        # 一次重组替代逐图「前缀+后缀」重建：多图场景下旧写法每张图都
-        # 复制一遍全量剩余文本（O(n²)），数 MB 的 base64 历史会被放大成
-        # 数十 MB 的 memcpy。
-        kept = []
-        cursor = 0
-        for match in matches:
-            try:
-                mime_type = match.group(1)
-                b64_data = match.group(2)
-                raw_bytes = decode_data_url_image(b64_data)
-                opt_bytes, opt_mime = optimize_image_bytes(raw_bytes, mime_type)
-                parts.append(types.Part.from_bytes(data=opt_bytes, mime_type=opt_mime))
-                kept.append(text[cursor : match.start()])
-                cursor = match.end()
-            except Exception as e:
-                print(f"⚠️ [图片处理] 提取 Markdown 图片失败，已跳过该图片：{e}")
-                # 失败也必须推进游标：旧实现只打日志不推进，整段 data URL
-                # （数 MB base64）会残留在文本里原样发给上游——日志说"已
-                # 跳过"但实际没跳过，25MB 图变成 ~33MB 提示词（2026-10 修复）。
-                kept.append(text[cursor : match.start()])
-                kept.append("[图片无法处理，已省略]")
-                cursor = match.end()
-        # 注：不可 reverse。旧实现（逐图倒序拼接防下标失效）需要 reverse
-        # 恢复文档顺序；2026-10 改为正序游标重组后 parts 本就按文档序追加，
-        # 残留的 reverse 会把多图消息整体倒序发给 Gemini（多图编辑时第一张
-        # 图是编辑目标，顺序错乱直接改错图）。
-        # 无论提取成功还是失败，都应用已重组的文本，避免全部失败时把
-        # 原始 Base64 当成提示词发送。保留周围空白，代码缩进和预设排版
-        # 不应因为同一消息带了图片而改变。
-        kept.append(text[cursor:])
-        remaining_text = "".join(kept)
-
-    return parts, remaining_text
+    parts, kept = [], []
+    cursor = 0
+    for match in _MARKDOWN_INLINE_IMAGE.finditer(text):
+        kept.append(text[cursor:match.start()])
+        try:
+            parts.append(_markdown_image_part(match))
+        except Exception as e:
+            print(f"⚠️ [图片处理] 提取 Markdown 图片失败，已跳过该图片：{e}")
+            # Never forward rejected Base64 as text, even if every image failed.
+            kept.append("[图片无法处理，已省略]")
+        cursor = match.end()
+    if not cursor:
+        return parts, text
+    kept.append(text[cursor:])
+    return parts, "".join(kept)
 
 
 def _finite_result_number(token: str) -> float:

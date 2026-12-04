@@ -6,7 +6,7 @@ import re
 from urllib.parse import urlsplit, urlunsplit
 
 from proxy_config import ProxyFormatError, _unique_json_object, parse_proxy_list, proxy_fields
-from proxy_resolver import classify_proxy_uri, mask_proxy_uri, parse_share_uri_to_outbound, validate_proxy_uri
+from proxies.protocols import classify_proxy_uri, mask_proxy_uri, parse_share_uri_to_outbound, validate_proxy_uri
 
 MAX_IMPORT_ITEMS = 200
 MAX_IMPORT_BYTES = 256 * 1024

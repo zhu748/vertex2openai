@@ -16,10 +16,12 @@ from model_resource import model_id_for_policy
 
 def listed_suffixes(model: str, settings: dict) -> tuple[str, ...]:
     """Only per-model settings publish aliases; a plain ID never opts in."""
+    selected = settings.get("anti_truncation_mode", "off")
+    if selected == "off":
+        return ()
     name, _ = split_model_alias(model)
     if name.lower().endswith("-search") or not supports_transport(name):
         return ()
-    selected = settings.get("anti_truncation_mode", "off")
     return tuple(suffix for suffix, mode in SUFFIX_MODES.items()
                  if suffix != "-antitruncation" and selected in (mode, "both"))
 

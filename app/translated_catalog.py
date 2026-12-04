@@ -20,7 +20,10 @@ def translated_variants(models: Iterable[str], availability: CatalogAvailability
     for model in models:
         if availability.supports_translated(model):
             plain_id, _ = split_model_alias(model)
-            for variant in catalog_variant_ids(model, settings.settings_for(plain_id)):
+            # Catalog aliases read per-model fields only. Unmatched rows must
+            # not inherit the global anti-truncation mode or copy unrelated settings.
+            policy = settings.select(plain_id.strip()).fields
+            for variant in catalog_variant_ids(model, policy):
                 yield model, variant
 
 

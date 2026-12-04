@@ -116,12 +116,14 @@ def decoded_http_response(response, data: bytes | None) -> httpx.Response:
     """Copy headers for decoded bytes, or drop invalid representation metadata."""
     # aiter_bytes already decompresses. Retaining Content-Encoding would make
     # the new response decompress again; its Content-Length must describe data.
-    headers = [(key, value) for key, value in response.headers.multi_items()
-               if key.lower() not in ("content-encoding", "content-length", "transfer-encoding")]
+    # HTTPX and curl both expose raw pairs. Text round-tripping would ASCII-
+    # encode unrelated opaque field values and can fail on a valid response.
+    headers = [(key, value) for key, value in response.headers.raw
+               if key.lower() not in (b"content-encoding", b"content-length", b"transfer-encoding")]
     if data is None:
         data = UNAVAILABLE_DIAGNOSTIC[:MAX_UPSTREAM_ERROR_BYTES]
-        headers = [(key, value) for key, value in headers if key.lower() != "content-type"]
-        headers.append(("content-type", "text/plain; charset=utf-8"))
+        headers = [(key, value) for key, value in headers if key.lower() != b"content-type"]
+        headers.append((b"content-type", b"text/plain; charset=utf-8"))
     try:
         request = response.request
     except (AttributeError, RuntimeError):
