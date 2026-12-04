@@ -59,6 +59,43 @@ class ImageOrientationMemoryTests(unittest.TestCase):
                 self.assertEqual(mime, "image/jpeg")
                 self.assertEqual(actual, expected.getvalue())
 
+    def test_jpeg_retry_materializes_only_the_selected_output(self):
+        with Image.frombytes("RGB", (96, 64), random.Random(9).randbytes(96 * 64 * 3)) as image, io.BytesIO() as buf:
+            image.save(buf, format="PNG")
+            source = buf.getvalue()
+        with Image.open(io.BytesIO(source)) as image:
+            image.thumbnail((64, 64), Image.Resampling.LANCZOS)
+            expected = {}
+            for quality in (85, 70):
+                with io.BytesIO() as buf:
+                    image.save(buf, format="JPEG", quality=quality, optimize=True)
+                    expected[quality] = buf.getvalue()
+        first, second = len(expected[85]), len(expected[70])
+        self.assertGreater(len(source), first)
+        self.assertGreater(first, second)
+
+        class MonitoredOutput(io.BytesIO):
+            def getvalue(self):
+                data = super().getvalue()
+                materialized.append(len(data))
+                return data
+
+        save = Image.Image.save
+        def rewound_save(image, stream, **options):
+            attempts.append(options["quality"])
+            save(image, stream, **options)
+            stream.seek(0)  # The encoded extent is not the encoder's final cursor.
+
+        buffers = SimpleNamespace(BytesIO=MonitoredOutput, SEEK_END=io.SEEK_END)
+        for limit, wanted in ((first + 1, [85]), (first, [85]), (first - 1, [85, 70]), (second - 1, [85, 70])):
+            with self.subTest(limit=limit), self.settings(), mock.patch.object(image_processing, "io", buffers), \
+                    mock.patch.object(Image.Image, "save", rewound_save):
+                materialized, attempts = [], []
+                result = image_processing.optimize_image_bytes(source, "image/png", limit)
+                self.assertEqual(result, (expected[wanted[-1]], "image/jpeg"))
+                self.assertEqual(attempts, wanted)
+                self.assertEqual(materialized, [len(result[0])])
+
 
 class JSONEncodingTests(unittest.TestCase):
     def test_wire_bytes_match_the_standard_encoder(self):

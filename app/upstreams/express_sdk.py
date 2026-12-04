@@ -255,7 +255,10 @@ class ExpressSDKUpstream(BaseUpstream):
             prefill=prefill_active or bool(prefill_text),
             preserve_exact_empty_thought=getattr(matched_route, "path", None) == "/v1/chat/completions",
         )
-        gen_config_dict = create_generation_config(request_obj, settings=search_settings)
+        # Only identical lookup keys share the prepared sampling defaults. Aliases
+        # may own a distinct raw row; global wire controls still resolve at build time.
+        sampling = _inj_settings if not profile["is_image"] and request_obj.model.strip() == base_model_name else None
+        gen_config_dict = create_generation_config(request_obj, settings=search_settings, sampling=sampling)
         # The translated endpoint owns this terminal and output budget. Do not
         # let the SDK consume CONTINUATION by issuing a second generation.
         gen_config_dict["automatic_continuation"] = False

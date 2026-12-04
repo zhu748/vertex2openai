@@ -7,9 +7,12 @@ from unittest.mock import patch
 import httpx
 
 import runtime_state
+from models import OpenAIRequest
 from request_tracking import request_registry
 from runtime_state import AppState, app_state
 from test_native_sdk_sse_keepalive import MODEL, PROMPT, NativeSDKHarness, encoded, mime
+from test_parallel_tool_controls import MODES
+from upstreams import express_sdk
 
 
 SCOPED = f"projects/fixture/locations/global/publishers/google/models/{MODEL}"
@@ -108,6 +111,73 @@ class ModelSettingsWireProjection(NativeSDKHarness):
             ) as lookup:
                 self.assertEqual(await self.send_search(SEARCH), expected)
                 lookup.assert_called_once_with(SEARCH)
+
+    async def test_ordinary_text_generation_keeps_its_selected_row_across_a_save(self) -> None:
+        before = {**policy(128, "before", "high"), "sampling_policy": "allowed",
+                  "default_temperature": 0.2, "default_top_p": 0.3}
+        after = {**policy(1024, "after", "low"), "sampling_policy": "allowed",
+                 "default_temperature": 0.8, "default_top_p": 0.9}
+        prepare = express_sdk.prepare_messages
+
+        def receipt(wire: dict) -> tuple:
+            config = wire["generationConfig"]
+            thinking = config["thinkingConfig"]
+            return (wire["systemInstruction"]["parts"][0]["text"],
+                    thinking.get("thinkingLevel", thinking.get("thinking_level")),
+                    *(config.get(k) for k in ("temperature", "topP", "topK", "maxOutputTokens")))
+
+        for name in (MODEL, SCOPED):
+            for claude in (False, True):
+                for stream, fake in MODES:
+                    for case in ("defaults", "explicit", "policy"):
+                        with self.subTest(model=name, claude=claude, stream=stream, fake=fake, case=case):
+                            self.settings["fake_streaming"] = fake
+                            self.state.set_model_override(name, before)
+                            newest = {**after, "sampling_policy": "deprecated"} if case == "policy" else after
+                            path = "/v1/messages" if claude else "/v1/chat/completions"
+                            body = {"model": name, "messages": MESSAGES, "stream": stream, "top_k": 7}
+                            if claude:
+                                body["max_tokens"] = 48
+                            if case == "explicit":
+                                body.update(temperature=0, top_p=0.5, max_tokens=256)
+
+                            def save(request: OpenAIRequest, profile: dict, settings: dict) -> tuple:
+                                self.state.set_model_override(name, newest)
+                                return prepare(request, profile, settings)
+
+                            self.sent.clear()
+                            with patch.object(express_sdk, "prepare_messages", save):
+                                current = await self.client.post(path, json=body)
+                            fresh = await self.client.post(path, json=body)
+                            for response in (current, fresh):
+                                self.assertEqual(response.status_code, 200, response.text)
+                                self.assertIn("ok", response.text)
+                            admitted = (0.2, 0.3, 7, 48 if claude else 128)
+                            updated = (0.8, 0.9, 7, 48 if claude else 1024)
+                            if case == "explicit":
+                                admitted = updated = (0, 0.5, 7, 256)
+                            elif case == "policy":
+                                updated = (None, None, None, updated[-1])
+                            self.assertEqual([receipt(wire) for wire in self.sent],
+                                             [("before", "HIGH", *admitted), ("after", "LOW", *updated)])
+
+    async def test_global_wire_score_setting_remains_live_at_config_build(self) -> None:
+        prepare = express_sdk.prepare_messages
+        for before, after in ((False, True), (True, False)):
+            self.state.update_settings({"safety_score": before})
+
+            def save(request: OpenAIRequest, profile: dict, settings: dict) -> tuple:
+                self.state.update_settings({"safety_score": after})
+                return prepare(request, profile, settings)
+
+            with self.subTest(before=before, after=after):
+                self.sent.clear()
+                with patch.object(express_sdk, "prepare_messages", save):
+                    resp = await self.client.post("/v1/chat/completions", json={"model": MODEL, "messages": MESSAGES})
+                self.assertEqual(resp.status_code, 200, resp.text)
+                wire, = self.sent
+                self.assertEqual({group["threshold"] for group in wire["safetySettings"]},
+                                 {"BLOCK_NONE" if after else "OFF"})
 
     async def test_native_scoped_thinking_and_leaf_first_reply_reach_both_channels(self):
         self.load_rows({MODEL: {**LEAF, "first_reply_timeout_seconds": 7},

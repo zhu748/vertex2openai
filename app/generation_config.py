@@ -156,11 +156,14 @@ def _configure_images(config: dict, request: OpenAIRequest, settings: dict, prof
     )
 
 
-def create_generation_config(request: OpenAIRequest, *, settings: dict | None = None) -> dict[str, Any]:
+def create_generation_config(request: OpenAIRequest, *, settings: dict | None = None,
+                             sampling: dict | None = None) -> dict[str, Any]:
     """请求值优先于控制台默认值，最后按模型能力剥离不支持的参数。"""
     if settings is None:
         settings = app_state.get_model_settings(request.model)
-    profile = mc.apply_sampling_policy(mc.get_profile(request.model), settings)
+    if sampling is None:
+        sampling = settings
+    profile = mc.apply_sampling_policy(mc.get_profile(request.model), sampling)
     config = _request_parameters(request)
     config.update(_response_format(request))
     # 与 Cookie 通道同口径（OFF=关分类器不回评分；BLOCK_NONE=照常评分不拦截）：
@@ -207,8 +210,8 @@ def create_generation_config(request: OpenAIRequest, *, settings: dict | None = 
             ("top_p", "default_top_p"),
             ("max_output_tokens", "default_max_tokens"),
         ):
-            if config.get(key) is None and settings.get(default_key) is not None:
-                config[key] = settings[default_key]
+            if config.get(key) is None and sampling.get(default_key) is not None:
+                config[key] = sampling[default_key]
         tool_config = _tool_choice(request.tool_choice)
         if tool_config and not disabled and not forced_search and declared_names:
             config["tool_config"] = tool_config

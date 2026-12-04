@@ -133,15 +133,13 @@ def optimize_image_bytes(
 
             output = io.BytesIO()
             img.save(output, format="JPEG", quality=quality, optimize=True)
-            opt_data = output.getvalue()
 
-            # 再降低一次质量，尽量缩小；不能保证低于目标体积。
-            if len(opt_data) > max_size_bytes:
+            # Check the extent without holding the rejected JPEG during the second encode.
+            if output.seek(0, io.SEEK_END) > max_size_bytes:
                 output = io.BytesIO()
                 img.save(output, format="JPEG", quality=max(40, quality - 15), optimize=True)
-                opt_data = output.getvalue()
 
-            return opt_data, "image/jpeg"
+            return output.getvalue(), "image/jpeg"
     except ValueError:
         # 明确的安全拒绝（像素超限）：不落入"原图回传"兜底。
         raise
