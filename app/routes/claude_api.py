@@ -116,12 +116,6 @@ async def _parse_json_body(fastapi_request: Request, *, cache_decoded: bool = Tr
     return body
 
 
-def _track_channel() -> str:
-    if app_state.get_channel_mode() == "mixed":
-        return "mixed"
-    return "cookie" if app_state.is_web_proxy_enabled() else "express"
-
-
 async def _resolve_request_model(model: str, request: Request) -> tuple[str, str]:
     if not model.strip().lower().startswith("claude"):
         return resolve_claude_model(model)
@@ -430,7 +424,7 @@ async def claude_messages(fastapi_request: Request, api_key: str = Depends(get_c
     connection = ClientConnection.for_request(fastapi_request)
 
     track_configure(model=display_model, protocol="claude",
-                    stream=bool(request_obj.stream), channel=_track_channel())
+                    stream=bool(request_obj.stream), channel=app_state.configured_channel_label())
     print(f"🔵 [Claude] 模型 {display_model} → {internal_model} | "
           f"{'流式' if request_obj.stream else '非流式'} | max_tokens={request_obj.max_tokens}")
 

@@ -225,6 +225,21 @@ def _prepare_native_thinking(request: Request, requested_model: str, model_id: s
     return raw_body
 
 
+def _usage_tail_request(body: dict) -> bool:
+    """Only an omitted count or literal parsed integer 1 proves this exception.
+
+    Do not reuse the more permissive protojson/refusal rule: a nonintegral
+    decimal on the wire may have rounded to the float 1.0 during json.loads.
+    """
+    configs = [body[k] for k in ("generationConfig", "generation_config") if k in body]
+    if not configs:
+        return True
+    if len(configs) != 1 or not isinstance(configs[0], dict):
+        return False
+    counts = [configs[0][k] for k in ("candidateCount", "candidate_count") if k in configs[0]]
+    return not counts or (len(counts) == 1 and type(counts[0]) is int and counts[0] == 1)
+
+
 def _passthrough_endpoint():
     """为 /v1beta 与 /v1 两个前缀注册同一个透传处理。
 
@@ -388,7 +403,9 @@ def _passthrough_endpoint():
                 # Cookie 桥接不支持该操作但有 Key，仍可用 Express 透传。
 
         if is_stream and not explicit and hasattr(request, "scope"):
-            request.scope.setdefault("state", {})["native_single_candidate"] = native_expects_one_candidate(parsed)
+            state = request.scope.setdefault("state", {})
+            state["native_single_candidate"] = native_expects_one_candidate(parsed)
+            state["native_usage_tail"] = _usage_tail_request(parsed)
         # Express dispatch and its retries use the final wire bytes.
         # The original-input replay fingerprint is already computed.
         parsed = None

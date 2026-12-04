@@ -306,8 +306,7 @@ async def responses(fastapi_request: Request, api_key: str = Depends(get_api_key
     bind_signature_origins(parsed.chat, scope)
     prefix, parsed.chat._signature_output_prefix = parsed.chat._signature_output_prefix, None
     track_configure(model=parsed.chat.model, protocol="responses", stream=parsed.stream,
-                    channel="mixed" if app_state.get_channel_mode() == "mixed" else
-                    "cookie" if app_state.is_web_proxy_enabled() else "express")
+                    channel=app_state.configured_channel_label())
     if parsed.stream:
         return await _stream(parsed, fastapi_request, prefix, connection)
     result = await _generate(parsed, fastapi_request)

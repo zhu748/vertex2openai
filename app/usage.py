@@ -12,19 +12,30 @@ from models import normalize_content_part
 # 兼容表意 + 全角标点），消除两处口径分叉（2026-11 审查收敛：此前
 # claude_protocol 的平行正则不含部首、本表不含谚文，同一文本估算不同）。
 CJK_CHAR_RE = re.compile(r"[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]")
-_CJK_RE = CJK_CHAR_RE
+_CJK_RUN_TAILS = re.compile(f"{CJK_CHAR_RE.pattern}({CJK_CHAR_RE.pattern}*+)")
 _CJK_WINDOW = 4096
+
+
+def _cjk_window_count(text: str, start: int) -> int:
+    # One match per maximal CJK run. A singleton contributes only the shared
+    # empty string; other matches capture the run minus its first character.
+    tails = _CJK_RUN_TAILS.findall(text, start, start + _CJK_WINDOW)
+    return len(tails) + len("".join(tails))
 
 
 def _cjk_count(text: str) -> int:
     if text.isascii():
         return 0
     size = len(text)
+    # The original one-window findall read the actual Unicode buffer, even
+    # when a str subclass reported a shorter length. Keep that extent bounded.
+    if type(text) is not str and size <= _CJK_WINDOW:
+        size = str.__len__(text)
+    if size <= 128:
+        return len(CJK_CHAR_RE.findall(text))
     if size <= _CJK_WINDOW:
-        return len(_CJK_RE.findall(text))
-    # Bound the match list without copying input slices.
-    return sum(len(_CJK_RE.findall(text, pos, pos + _CJK_WINDOW))
-               for pos in range(0, size, _CJK_WINDOW))
+        return _cjk_window_count(text, 0)
+    return sum(_cjk_window_count(text, pos) for pos in range(0, size, _CJK_WINDOW))
 
 
 def estimate_token_count(text: str | Iterable[str]) -> int:

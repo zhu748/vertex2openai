@@ -411,6 +411,11 @@ class AppState:
         with self._lock:
             return self._stored_channel_mode(self._committed if committed else self._state)
 
+    def configured_channel_label(self) -> str:
+        """Display the configured mode, not the provider selected for an attempt."""
+        mode = self.get_channel_mode()
+        return "mixed" if mode == "mixed" else "cookie" if mode == "web_proxy" else "express"
+
     def initialize_channel_mode_once(self):
         self._set_channel_mode(app_config.UPSTREAM_MODE, initialize=True)
 

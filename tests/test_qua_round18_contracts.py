@@ -126,15 +126,33 @@ class EstimateTextTokensContracts(unittest.TestCase):
             self.assertEqual(estimate_token_count(text), cjk + (len(text) - cjk + 3) // 4)
         self.assertEqual(estimate_token_count("x" * 20001), 5001)
 
-    def test_dense_cjk_fallback_does_not_allocate_a_match_per_character_at_once(self):
-        text = "中文" * 100_000
-        tracemalloc.start()
-        try:
-            self.assertEqual(estimate_text_tokens(text), len(text))
-            _, peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
-        self.assertLess(peak, 1024 * 1024)
+    def test_runs_and_global_rounding_across_fragment_cutoffs(self):
+        sequence = ("中文かな 한글，ｶ🙂a" * 1000) + "字" * 8193
+        cjk = len(CJK_CHAR_RE.findall(sequence))
+        expected = cjk + (len(sequence) - cjk + 3) // 4
+        for width in (1, 127, 128, 129, 4095, 4096, 4097, len(sequence)):
+            fragments = (sequence[i:i+width] for i in range(0, len(sequence), width))
+            self.assertEqual(estimate_token_count(fragments), expected)
+
+    def test_short_reported_subclass_length_keeps_prior_unicode_extent(self):
+        class ShortReportedText(str):
+            def __len__(self):
+                return 256
+
+        text = ShortReportedText("字" * 5000)
+        cjk = len(CJK_CHAR_RE.findall(text))  # The original single-window scan.
+        self.assertEqual(estimate_token_count(text), cjk + (len(text) - cjk + 3) // 4)
+
+    def test_dense_and_isolated_cjk_do_not_allocate_one_glyph_per_match(self):
+        for unit, expected in (("中文", 200_000), ("字🙂", 125_000)):
+            text = unit * 100_000
+            tracemalloc.start()
+            try:
+                self.assertEqual(estimate_text_tokens(text), expected)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak, 96 * 1024)
 
 
 class EnvLayerContracts(unittest.TestCase):

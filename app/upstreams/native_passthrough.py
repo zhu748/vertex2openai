@@ -36,7 +36,7 @@ from retry_policy import advisory_fits, get_retry_settings, is_retryable_excepti
 from retry_policy import response_requests_delay, response_retry_after, retry_delay as _retry_delay, wait_for_retry as _wait_for_retry
 from protocol_errors import NativeAPIError as NativeAPIError, google_status_detail, native_error as _native_error
 from upstream_errors import extract_upstream_error
-from usage import merge_usage_metadata
+from usage import NATIVE_USAGE_COUNTERS, merge_usage_metadata
 from protojson import int32_value
 from response_validation import FINISH_CONTENT_FILTER, IncompleteResponseError, has_finish_reason
 from admission import (GenerationCapacityError, limit_generation, ManagedStreamingResponse,
@@ -175,6 +175,16 @@ async def _prefetch_stream_reply(upstream: httpx.Response, first_reply: FirstRep
     return None
 
 
+def _asgi_media_type(upstream: httpx.Response, default: str) -> str:
+    """Starlette writes header text as Latin-1. Preserve this field's original octets."""
+    media_type = upstream.headers.get("content-type", default)
+    if media_type.isascii():
+        return media_type
+    # HTTPX may have decoded a quoted parameter as UTF-8 (or fallen back to
+    # Latin-1 based on an unrelated header). Only reverse its chosen codec.
+    return media_type.encode(upstream.headers.encoding).decode("latin-1")
+
+
 async def _buffered_upstream_result(upstream: httpx.Response) -> tuple:
     """缓冲整取响应（错误或非流式）并关闭上游（拆分自 _passthrough_request_impl）。
 
@@ -184,7 +194,7 @@ async def _buffered_upstream_result(upstream: httpx.Response) -> tuple:
     """
     cancellation = AttemptCancellation()
     status = upstream.status_code
-    ctype = upstream.headers.get("content-type", "application/json")
+    ctype = _asgi_media_type(upstream, "application/json")
     headers = {k: v for k, v in upstream.headers.items() if k.lower() == "retry-after"}
     try:
         body = await read_upstream_bytes(upstream)
@@ -261,7 +271,8 @@ class _NativeAttempt:
 
     async def open(self, request: Request, model_path: str, record: dict,
                    operation: Callable[[], Awaitable[httpx.Response]], first_reply: FirstReplyGuard, *,
-                   is_stream: bool, is_sse_request: bool, single_candidate: bool) -> httpx.Response:
+                   is_stream: bool, is_sse_request: bool, single_candidate: bool,
+                   allow_usage_tail: bool) -> httpx.Response:
         self.upstream = upstream = await first_reply.wait(_run_admitted_native_attempt(
             request, model_path, record, operation,
         ))
@@ -270,7 +281,8 @@ class _NativeAttempt:
             if upstream.status_code < 400:
                 first_reply.accept(generated=False)
         elif upstream.status_code < 400:
-            self.state = _NativeStreamState(reply_guard=first_reply, single_candidate=single_candidate)
+            self.state = _NativeStreamState(reply_guard=first_reply, single_candidate=single_candidate,
+                                            allow_usage_tail=allow_usage_tail)
             self.prefetched = await _prefetch_stream_reply(upstream, first_reply, self.state, is_sse_request)
         return upstream
 
@@ -358,6 +370,7 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
     # 真实默认 0（关闭；回归会直接暴露）。
     model_id = model.rpartition("/")[2]
     fr_seconds = first_reply_module.timeout_seconds(model_id)
+    allow_usage_tail = is_stream and getattr(fastapi_request, "scope", {}).get("state", {}).get("native_usage_tail") is True
     single_candidate = False
     if fr_seconds and is_stream:
         # The route has already parsed the (possibly image-sized) request.
@@ -451,7 +464,7 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
                 operation_factory = partial(proxy_chain.run, send)
             upstream = await attempt.open(fastapi_request, model_path, record, operation_factory, first_reply,
                                           is_stream=is_stream, is_sse_request=is_sse_request,
-                                          single_candidate=single_candidate)
+                                          single_candidate=single_candidate, allow_usage_tail=allow_usage_tail)
         except asyncio.CancelledError:
             with anyio.CancelScope(shield=True):
                 await attempt.close()
@@ -607,9 +620,76 @@ def _note_native_sse_provider_error(trace: RequestTrace | None, code: int) -> No
                 trace.note_error("上游原生流式请求失败。", code)
 
 
+# A rare accounting exception, independent of first-token/refusal evidence.
+# Bounded one-group proof, never retain Parts or scan a long stream token by token.
+_WAIT_GROUP, _WAIT_STOP, _WAIT_USAGE, _HAD_USAGE = range(1, 5)
+_USAGE_COUNTER_FIELDS = frozenset(NATIVE_USAGE_COUNTERS.values())
+_REPORT_FIELDS = frozenset(("candidates", "usageMetadata"))
+_CANDIDATE_FIELDS = frozenset(("index", "content", "finishReason"))
+_TEXT_FIELDS = frozenset(("text", "thought", "thoughtSignature"))
+_CALL_FIELDS = frozenset(("functionCall", "thoughtSignature"))
+_CALL_MEMBERS = frozenset(("id", "name", "args"))
+_AFTER_USAGE_DATA = "上游用量尾帧后又返回了数据。"
+
+
+def _bare_counters(usage: object) -> bool:
+    return (isinstance(usage, dict) and bool(usage) and usage.keys() <= _USAGE_COUNTER_FIELDS
+            and all(type(n) is int and 0 <= n <= 0x7fffffff for n in usage.values()))
+
+
+def _model_group(content: object) -> bool:
+    if not isinstance(content, dict) or content.keys() != {"role", "parts"} or content["role"] != "model":
+        return False
+    parts = content["parts"]
+    if not isinstance(parts, list) or not 1 <= len(parts) <= 16:
+        return False
+    generated = False
+    for part in parts:
+        if not isinstance(part, dict) or ("thoughtSignature" in part and not isinstance(part["thoughtSignature"], str)):
+            return False
+        if "text" in part and part.keys() <= _TEXT_FIELDS:
+            text, thought = part["text"], part.get("thought", False)
+            if not isinstance(text, str) or type(thought) is not bool:
+                return False
+            generated |= not thought and bool(text) and not text[:64].isspace()
+        else:
+            call = part.get("functionCall")
+            if (not part.keys() <= _CALL_FIELDS or not isinstance(call, dict) or not call.keys() <= _CALL_MEMBERS
+                    or not isinstance(call.get("args"), dict) or not isinstance(name := call.get("name"), str)
+                    or not name or name[:64].isspace() or ("id" in call and
+                        (not isinstance(call["id"], str) or not call["id"] or call["id"][:64].isspace()))):
+                return False
+            generated = True
+    return generated
+
+
+def _next_usage_phase(phase: int, obj: dict, candidates: object, usage: object) -> int:
+    if phase == _HAD_USAGE:
+        # A trailing accounting report for one completed output cannot authorize
+        # a later sibling, partial event or second report. Typed provider errors
+        # already take precedence in the caller, including on the next read.
+        raise IncompleteResponseError(_AFTER_USAGE_DATA)
+    if phase == _WAIT_USAGE:
+        return (_HAD_USAGE if candidates is None and obj.keys() == _REPORT_FIELDS and _bare_counters(usage) else 0)
+    if (not isinstance(candidates, list) or len(candidates) != 1 or not obj.keys() <= _REPORT_FIELDS
+            or "usageMetadata" in obj and not _bare_counters(usage)):
+        return 0
+    candidate = candidates[0]
+    if (not isinstance(candidate, dict) or not candidate.keys() <= _CANDIDATE_FIELDS
+            or type(index := candidate.get("index", 0)) is not int or index != 0):
+        return 0
+    if phase == _WAIT_STOP:
+        return _WAIT_USAGE if candidate.get("finishReason") == "STOP" and "content" not in candidate else 0
+    if not _model_group(candidate.get("content")):
+        return 0
+    return _WAIT_STOP if "finishReason" not in candidate else (_WAIT_USAGE if candidate["finishReason"] == "STOP" else 0)
+
+
 class _NativeStreamState:
     """One completion/error contract for native SSE and JSON array streams."""
-    def __init__(self, reply_guard: Optional[FirstReplyGuard]=None, *, single_candidate: bool=True):
+    def __init__(self, reply_guard: Optional[FirstReplyGuard]=None, *, single_candidate: bool=True,
+                 allow_usage_tail: bool=False):
+        self._usage_phase = _WAIT_GROUP if allow_usage_tail else 0
         self.reply_guard = reply_guard
         self.single_candidate = single_candidate
         self.seen: set[int] = set()
@@ -619,10 +699,23 @@ class _NativeStreamState:
         # 累积快照按已出现的字段更新；尾帧仅含输出用量时保留先前输入用量。
         self.usage: Optional[dict] = None
 
-    def inspect(self, payload: dict):
-        self.inspect_batch(payload if isinstance(payload, list) else (payload,))
+    def exclude_usage_dispatch(self) -> None:
+        if self._usage_phase == _HAD_USAGE:
+            raise IncompleteResponseError(_AFTER_USAGE_DATA)
+        self._usage_phase = 0
 
-    def inspect_batch(self, objects: Iterable[dict]) -> None:
+    def inspect(self, payload: object) -> None:
+        if isinstance(payload, list):
+            # This is a real SSE data dispatch, not an incremental document read.
+            # A wrapped group/report cannot establish the one-response exception;
+            # after it, a nonempty list still checks its first real provider error.
+            if self._usage_phase and (self._usage_phase != _HAD_USAGE or not payload):
+                self.exclude_usage_dispatch()
+            self.inspect_batch(payload)
+        else:
+            self.inspect_batch((payload,))
+
+    def inspect_batch(self, objects: Iterable[object]) -> None:
         # A single outbound frame/chunk can contain several upstream objects.
         # Do not release the shared gate for a batch later rejected before delivery.
         generated = None
@@ -640,9 +733,13 @@ class _NativeStreamState:
             reason = feedback.get("blockReason") if isinstance(feedback, dict) else None
             if has_finish_reason(reason):
                 self.blocked = True
-            if not isinstance(obj.get("candidates", []), list):
+            candidates = obj.get("candidates", [])
+            if self._usage_phase:
+                self._usage_phase = _next_usage_phase(self._usage_phase, obj, candidates, usage)
+                if self._usage_phase == _HAD_USAGE:
+                    continue  # not a completion signal, and do not rewrite the provider frame
+            if not isinstance(candidates, list):
                 raise IncompleteResponseError("上游 candidates 格式错误。")
-            candidates = obj.get("candidates") or []
             if len(candidates) > 1:
                 self.single_candidate = False
             for index, candidate in enumerate(candidates):
@@ -747,6 +844,8 @@ def _inspect_sse_frame(frame: bytes, state: _NativeStreamState) -> None:
         except (ValueError, UnicodeError):
             raise IncompleteResponseError("上游 SSE 包含无效 JSON 事件。") from None
         state.inspect(payload)
+    elif data == b"[DONE]" and state._usage_phase:
+        state.exclude_usage_dispatch()  # never extend this exception to non-Gemini markers
 
 
 async def _native_sse_frames(upstream: httpx.Response, reply_guard: Optional[FirstReplyGuard]=None, state: Optional[_NativeStreamState]=None):
@@ -978,7 +1077,7 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
         finally:
             await _close_upstream(upstream)
 
-    media_type = upstream.headers.get("content-type", "text/event-stream")
+    media_type = _asgi_media_type(upstream, "text/event-stream")
     passthrough = {k: v for k, v in upstream.headers.items()
                    if k.lower() == "retry-after"}
     if keepalive:

@@ -76,11 +76,10 @@ def _healthz_payload() -> dict:
     # 其内部又做一遍 get_cookie_accounts() 全量归一化——秒级轮询下每次
     # healthz 白做 2 次归一化 + 1 次 Key 归一化的锁竞争（2026-10 优化）。
     accounts = app_state.get_cookie_accounts()
-    mode = app_state.get_channel_mode()
     return {
         "status": "ok",
         "service": "agentplatform2api",
-        "mode": "mixed" if mode == "mixed" else "cookie" if mode == "web_proxy" else "express",
+        "mode": app_state.configured_channel_label(),
         "express_keys": {
             "total": len(express_keys),
             "enabled": sum(1 for r in express_keys if r.get("enabled", True)),

@@ -392,8 +392,7 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
     try:
         bind_signature_origins(request, api_key)
         track_configure(model=request.model, protocol="openai", stream=bool(request.stream),
-                        channel="mixed" if app_state.get_channel_mode() == "mixed" else
-                        "cookie" if app_state.is_web_proxy_enabled() else "express")
+                        channel=app_state.configured_channel_label())
         # 普通聊天客户端通常把“取消后重发”理解为重新生成；允许单次请求
         # 直通，避免相同请求体反复接回一个仍在等待的后台任务。
         requested, explicit = resume_intent(fastapi_request, default_on=True)
