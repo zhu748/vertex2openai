@@ -12,6 +12,9 @@ DEFAULT_API_KEY = "123456"
 # 均引用本常量（2026-11 审查收敛：此前三处平行写 7200）。
 MAX_TIMEOUT_SECONDS = 7200.0
 
+# Valid settings values; checking a label must not initialize the SDK or runtime state.
+EXPRESS_UA_PROFILES = ("sdk", "node", "gcloud", "custom")
+
 
 class AppSettings(BaseSettings):
     # 默认口令仅限本机体验；生产/公网部署必须用环境变量覆盖（启动时若

@@ -111,6 +111,22 @@ class TestFailedBodyRoute(NativeSDKHarness):
             self.assertEqual([call.content for call in calls], [raw_body])
         await self.check_export(reply, True, body=raw_body)
 
+    async def test_capture_only_whole_json_skips_irrelevant_decode_but_exports_escaped_error(self):
+        self.assertEqual((await self.set_capture(True)).status_code, 200)
+        self.channel = "api_key"
+        raw_body = b' { "contents" : [{"role":"user","parts":[{"text":"Read the note."}]}] }\n'
+        tail = b'"padding":"' + b'.' * 8192 + b'"'
+        ok = b'{"candidates":[{"content":{"parts":[{"text":"ok","thoughtSignature":"Zml4dHVyZQ=="}]}}],' + tail + b'}'
+        busy = b'{' + tail + br',"e\u0072ror":{"code":429,"message":"offline busy"}}'
+        for wire, failed in ((ok, False), (busy, True)):
+            with self.subTest(failed=failed), patch("request_tracking.json", wraps=json) as decoder:
+                async with self.provider(lambda *_: httpx.Response(
+                        200, content=wire, headers={"content-type": "application/json"})) as calls:
+                    reply = await self.request("/v1beta/models/gemini-2.5-flash:generateContent", body=raw_body)
+                self.assertEqual((reply.status_code, reply.content, [call.content for call in calls]), (200, wire, [raw_body]))
+                self.assertEqual(any(call.args[0] == wire for call in decoder.loads.call_args_list), failed)
+                await self.check_export(reply, failed, body=raw_body)
+
     async def test_detached_native_error_without_reader_still_exports(self):
         self.settings.update(resumable_enabled=True, resumable_disconnect_grace_seconds=5)
         store = ResumableStore()
@@ -268,6 +284,29 @@ def test_capture_only_sse_error_does_not_echo_private_diagnostic_text():
     assert snapshot["outcome"] == "error"
     assert snapshot["error_code"] == 400
     assert "non-live-fixture-should-not-enter-trace" not in json.dumps(snapshot)
+
+
+def test_capture_only_json_key_spelling_and_encoding_bounds():
+    pad = b'x' * 6000
+    error = b'{"pad":"' + pad + b'","error":{"code":429}}'
+    nested = b'[{"pad":"' + pad + b'"},{"type":"response.failed","response":{"error":{"code":400}}}]'
+    for raw, decodes, code in (
+            (b'{"ok":"' + pad + b'"}', False, None), (b'[{"ok":"' + pad + b'"}]', False, None),
+            (b'{"ok":true}', True, None), (b' {"ok":"' + pad + b'"}', True, None),
+            (error, True, 429), (error.replace(b'"error"', br'"\u0065rror"'), True, 429),
+            (nested, True, 400), (nested.replace(b'"error"', br'"erro\u0072"'), True, 400),
+            (error.decode().encode("utf-16-le"), True, 429), (error.decode().encode("utf-32-be"), True, 429),
+            (error.replace(b'{"code":429}', b'null'), True, None)):
+        for sent in (False, True):
+            trace = RequestTrace("/v1/responses")
+            observer = PayloadObserver(trace, sse=False, sent=sent, inspect=False, inspect_errors=True)
+            with patch("request_tracking.json", wraps=json) as decoder:
+                observer.feed(raw[:7])
+                observer.feed(raw[7:], final=True)
+            assert decoder.loads.call_count == int(decodes)
+            assert trace.data.get("error_code") == code
+            assert trace.data["sent_bytes" if sent else "generated_bytes"] == len(raw)
+            assert trace.data["inspection_skipped_bytes"] == 0
 
 
 def test_detached_generation_final_outcome_controls_export():

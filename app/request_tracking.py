@@ -507,10 +507,15 @@ class PayloadObserver:
             self._scan = max(0, len(self.buffer) - 3)
 
     def _payload(self, raw):
-        if not (self._inspect or self._inspect_errors):
-            # 诊断降级：只保留字节数/帧数计数（feed 与 _ingest_sse 已计），
-            # 跳过 json.loads 与逐字段检查。
-            return
+        if not self._inspect:
+            if not self._inspect_errors:
+                return
+            # Capture only reacts to an "error" member. These two-byte JSON
+            # prefixes exclude UTF-16/32; an escaped spelling needs a Unicode
+            # escape. Ambiguous payloads still go through the regular parser.
+            if (not self.sse and type(raw) is bytes and len(raw) >= 4096
+                    and raw.startswith((b'{"', b'[{')) and b'"error"' not in raw and b"\\u" not in raw):
+                return
         try:
             payload = json.loads(raw)
         except (ValueError, TypeError, RecursionError, OverflowError):

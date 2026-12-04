@@ -80,6 +80,38 @@ class KeepaliveTargetAdvisories(unittest.IsolatedAsyncioTestCase):
         await self.save(a, 5)
         self.assertEqual(self.calls, [a, b, other, b, a])
 
+    async def test_empty_path_query_and_fragment_share_their_wire_target_and_advisory(self):
+        entry = "https://monitor.invalid"
+        query = "?channel=ops@example.test"
+        wire = entry + "/" + query
+        self.hints = {wire: (429, "30")}
+
+        await self.save(entry + query, 30)
+        self.now += 5
+        await self.save(wire + "#dev@team", 25)
+        await self.save(entry + "#dev@team", 5)
+        self.assertEqual(self.calls, [wire, entry + "/"])
+
+    async def test_redirect_to_an_empty_path_query_keeps_the_literal_at_sign(self):
+        entry = "https://start.invalid/ping"
+        final = "https://monitor.invalid?channel=ops@example.test"
+        wire = final.replace(".invalid?", ".invalid/?")
+        self.redirects[entry] = final
+        self.hints[wire] = (503, "30")
+        await self.save(entry, 30)
+        self.now += 5
+        await self.save(final, 25)
+        self.assertEqual(self.calls, [entry, wire])
+
+    async def test_userinfo_before_query_is_rejected_without_starting_worker(self):
+        for entry in ("https://user@monitor.invalid", "https://@monitor.invalid"):
+            with self.subTest(entry=entry):
+                reply = await self.console.post("/api/settings", json={
+                    "keepalive_url": entry + "?channel=ops@example.test"})
+                self.assertEqual(reply.status_code, 400)
+                self.assertFalse(self.service.is_running)
+                self.assertFalse(self.calls)
+
     async def test_redirect_remembers_entry_and_final_and_revalidates_private_policy(self):
         a, b, alias = ("https://" + x + ".invalid/start" for x in ("a", "b", "alias"))
         final = "http://127.0.0.1/target"

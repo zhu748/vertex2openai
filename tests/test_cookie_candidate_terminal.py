@@ -67,6 +67,18 @@ class CookieCandidateFinish(SchemaRouteHarness):
                                 if not joined and mode in ("array", "sse", "true"):
                                     self.assertIn("first-part", text)
 
+    async def test_boolean_candidate_never_releases_its_signed_call(self):
+        # Private scalar defaults or numeric zero are not a JSON boolean.
+        for index, valid in ((False, False), (True, False), (0, True), (0.0, True), (None, True)):
+            data = candidate("MAX_TOKENS", "first-part" if valid else "late-part")
+            row = data["data"]["candidates"][0]
+            row["index"] = index
+            if not valid:
+                row["content"]["parts"].append({"functionCall": {"name": "lookup", "args": {}},
+                                                "thoughtSignature": "AQI="})
+            with self.subTest(index=index):
+                await self.assert_presentations({"results": [data]}, valid, True)
+
     async def test_late_and_valid_tail_records(self):
         first = candidate("MAX_TOKENS", "first-part")
         for tail, valid in ((candidate("STOP", "late-part"), False), (candidate("STOP"), False),

@@ -3,9 +3,20 @@
 import math
 
 import config
-from proxy_resolver import validate_proxy_uri
+from config import EXPRESS_UA_PROFILES
+from proxies.protocols import validate_proxy_uri
 from proxy_config import ProxyFormatError, parse_proxy_list
-from keepalive import keepalive_private_targets_allowed, validate_keepalive_url
+
+
+def keepalive_private_targets_allowed(override=None) -> bool:
+    # Scalar validation must not initialize runtime state or live services.
+    from keepalive import keepalive_private_targets_allowed as allowed
+    return allowed(override=override)
+
+
+def validate_keepalive_url(url: str, allow_private: bool = False) -> bool:
+    from keepalive import validate_keepalive_url as validate
+    return validate(url, allow_private=allow_private)
 
 
 _SETTING_ENUMS = {
@@ -136,8 +147,6 @@ def validate_global_settings_patch(patch: dict) -> dict | None:
             if err:
                 return {"error": f"第 {index + 1} 条代理地址格式不合法：{err}", "field": field}
     if "express_ua_profile" in patch:
-        from express_fingerprint import EXPRESS_UA_PROFILES
-
         v = patch["express_ua_profile"]
         if not isinstance(v, str) or v not in EXPRESS_UA_PROFILES:
             return {

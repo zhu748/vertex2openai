@@ -11,10 +11,8 @@ from typing import Any, Dict
 
 import google.genai as _genai_pkg
 
+from config import EXPRESS_UA_PROFILES
 from runtime_state import app_state
-
-# 档案白名单（/api/settings 与本模块共用）
-EXPRESS_UA_PROFILES = ("sdk", "node", "gcloud", "custom")
 
 # Legacy optional compatibility label (does not change the actual runtime).
 _NODE_LABEL = "gl-node/22.14.0"

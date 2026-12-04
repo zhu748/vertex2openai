@@ -516,9 +516,11 @@ def extract_events(obj: dict, *, preserve_parts: bool = False, strip_thoughts: b
         if len(candidates) > 1:
             raise IncompleteResponseError("Cookie 上游返回多个候选，当前桥接无法无损转换。")
         for candidate in candidates:
-            if isinstance(candidate, dict) and candidate.get("index", 0) not in (None, 0):
-                raise IncompleteResponseError("Cookie 上游返回非零候选索引，当前桥接无法无损转换。")
             candidate = _wire_object(candidate, "candidate", allow_null=False)
+            index = candidate.get("index")
+            # In Python False == 0; a JSON boolean cannot identify candidate zero.
+            if index is False or index not in (None, 0):
+                raise IncompleteResponseError("Cookie 上游返回非零候选索引，当前桥接无法无损转换。")
             content_obj = _wire_object(candidate.get("content"), "content")
             parts = _wire_list(content_obj.get("parts"), "parts")
             boundary.observe(candidate.get("finishReason"), parts)

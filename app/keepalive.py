@@ -21,6 +21,7 @@
 
 import asyncio
 import ipaddress
+import re
 from time import monotonic
 from typing import Optional
 
@@ -96,7 +97,9 @@ def validate_keepalive_url(url: str, allow_private: bool = False) -> bool:
     # 2026-11 S-3 加固：
     # 1) 拒绝内嵌凭据（userinfo）的 URL：保活没有鉴权语义，凭据只会在
     #    启动/运行日志里原样泄露（GET {url}）。
-    authority = url.split("://", 1)[-1].split("/", 1)[0]
+    # The authority can end at a query or fragment without a slash. Inspect
+    # the original field: URL normalization can discard an empty userinfo.
+    authority = re.split(r"[/?#]", url.split("://", 1)[-1], maxsplit=1)[0]
     if "@" in authority:
         return False
     # 2) 链路本地 / 云元数据地址段拒绝（见 _keepalive_host_allowed）。
