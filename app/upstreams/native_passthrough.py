@@ -47,6 +47,7 @@ from request_tracking import (MAX_INSPECTION_BYTES, RequestTrace, configure as t
                               current_trace, upstream_attempt, upstream_chunk)
 from native_sse import NativeSSEDeadlineReceipt, NativeSSEReceiptResponse
 from native_thinking import _members as _json_members
+from native_thinking import wire_has_one_candidate
 from native_thinking import native_destination_fields
 from native_signature_fallback import (fallback_supported, missing_signature_error,
                                        with_missing_native_signatures)
@@ -63,7 +64,7 @@ from proxy_resolver import ProxyResolveError, resolve_proxy_uri
 from proxy_failover import ProxyChain
 from proxy_tls import build_httpx_proxy
 from stream_cleanup import AttemptCancellation
-from streaming import (SSE_NO_BUFFER_HEADERS, sse_frames, with_heartbeats, HEARTBEAT, GEMINI_HEARTBEAT_FRAME,
+from streaming import (SSE_NO_BUFFER_HEADERS, sse_frames, with_heartbeats, is_event_stream, HEARTBEAT, GEMINI_HEARTBEAT_FRAME,
                        StreamDeadlineExceeded, reads_before_deadline, sse_separator)
 from resumable import (resumable_store, resolve_buffer, ResumableBuffer, ResumeRequestError, BufferCapacityError,
                        DetachedRequest, ReplayStreamResponse, initial_setup_response,
@@ -156,7 +157,7 @@ async def _prefetch_stream_reply(upstream: httpx.Response, first_reply: FirstRep
     对象可能承载整张生成图，其部分原始字节是响应数据而非 SSE 元数据，
     预取上限放宽到单对象上限。
     """
-    if "text/event-stream" in upstream.headers.get("content-type", "").lower():
+    if is_event_stream(upstream.headers.get("content-type", "")):
         source = _native_sse_frames(upstream, reply_guard=first_reply, state=stream_state)
         return await first_reply.prefetch(source, lambda _frame: first_reply.ready)
     if not is_sse_request:
@@ -280,7 +281,8 @@ class _NativeAttempt:
                 first_reply.accept(generated=False)
         elif upstream.status_code < 400:
             self.state = _NativeStreamState(reply_guard=first_reply, single_candidate=single_candidate,
-                                            allow_usage_tail=allow_usage_tail)
+                                            allow_usage_tail=allow_usage_tail,
+                                            index_source=upstream if allow_usage_tail else None)
             self.prefetched = await _prefetch_stream_reply(upstream, first_reply, self.state, is_sse_request)
         return upstream
 
@@ -504,7 +506,7 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
                  if app_state.get_setting("debug_outbound", False) else ""))
         if (is_stream and upstream.status_code < 400
                 and is_sse_request
-                and "text/event-stream" not in _ct.lower()):
+                and not is_event_stream(_ct)):
             # 仅 alt=sse 的请求才要求 SSE 形态：不带 alt=sse 的 streamGenerateContent
             # 返回分块 JSON 数组是合法形态（上方 _native_json_chunks 专门支持），
             # 旧实现对每个此类正常请求都打「等不到 data: 行」的误导性严重告警。
@@ -686,7 +688,11 @@ def _next_usage_phase(phase: int, obj: dict, candidates: object, usage: object) 
 class _NativeStreamState:
     """One completion/error contract for native SSE and JSON array streams."""
     def __init__(self, reply_guard: Optional[FirstReplyGuard]=None, *, single_candidate: bool=True,
-                 allow_usage_tail: bool=False):
+                 allow_usage_tail: bool=False, index_source: httpx.Response | None=None):
+        # A physical response already owns its outbound request. Consult it at
+        # most once, only for an explicit null; never pin another request body.
+        self._index_source = index_source
+        self._used_null_index = False
         self._usage_phase = _WAIT_GROUP if allow_usage_tail else 0
         self.reply_guard = reply_guard
         self.single_candidate = single_candidate
@@ -702,6 +708,21 @@ class _NativeStreamState:
             raise IncompleteResponseError(_AFTER_USAGE_DATA)
         self._usage_phase = 0
 
+    def _exclude_null_index(self) -> None:
+        self._index_source = None
+        if self._used_null_index:
+            raise IncompleteResponseError("上游空候选 index 与后续候选不一致。")
+
+    def _null_candidate_index(self) -> int | None:
+        if (source := self._index_source) is not None:
+            self._index_source = None
+            try:
+                raw = source.request.content
+            except RuntimeError:  # no attached request or HTTPX RequestNotRead
+                return None
+            self._used_null_index = wire_has_one_candidate(raw)
+        return 0 if self._used_null_index else None  # bookkeeping, never a wire edit
+
     def inspect(self, payload: object) -> None:
         if isinstance(payload, list):
             # This is a real SSE data dispatch, not an incremental document read.
@@ -709,11 +730,14 @@ class _NativeStreamState:
             # after it, a nonempty list still checks its first real provider error.
             if self._usage_phase and (self._usage_phase != _HAD_USAGE or not payload):
                 self.exclude_usage_dispatch()
-            self.inspect_batch(payload)
+            if not payload:
+                self._exclude_null_index()
+            self._index_source = None  # not a single native response envelope
+            self.inspect_batch(payload, wrapped=True)
         else:
             self.inspect_batch((payload,))
 
-    def inspect_batch(self, objects: Iterable[object]) -> None:
+    def inspect_batch(self, objects: Iterable[object], *, wrapped: bool=False) -> None:
         # A single outbound frame/chunk can contain several upstream objects.
         # Do not release the shared gate for a batch later rejected before delivery.
         generated = None
@@ -738,7 +762,10 @@ class _NativeStreamState:
                     continue  # not a completion signal, and do not rewrite the provider frame
             if not isinstance(candidates, list):
                 raise IncompleteResponseError("上游 candidates 格式错误。")
+            if wrapped and self._used_null_index:
+                self._exclude_null_index()
             if len(candidates) > 1:
+                self._exclude_null_index()
                 self.single_candidate = False
             for index, candidate in enumerate(candidates):
                 if not isinstance(candidate, dict):
@@ -750,9 +777,12 @@ class _NativeStreamState:
                 if not isinstance(parts, list) or any(not isinstance(part, dict) for part in parts):
                     raise IncompleteResponseError("上游候选 parts 格式错误。")
                 index = candidate.get("index", index)
-                if type(index) is not int or index < 0:  # JSON booleans are not candidate indices
+                if index is None:
+                    index = self._null_candidate_index()
+                if type(index) is not int or index < 0:
                     raise IncompleteResponseError("上游候选 index 格式错误。")
                 if index != 0:
+                    self._exclude_null_index()
                     self.single_candidate = False
                 finish_reason = candidate.get("finishReason")
                 if finish_reason in FINISH_CONTENT_FILTER:
@@ -984,7 +1014,7 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
             end = deadline if deadline is not None else time.monotonic() + request_timeout_seconds()
             if source is not None:
                 events = source
-            elif keepalive or "text/event-stream" in upstream.headers.get("content-type", "").lower():
+            elif keepalive or is_event_stream(upstream.headers.get("content-type", "")):
                 events = _native_sse_frames(upstream)
             else:
                 events = _native_json_chunks(upstream)

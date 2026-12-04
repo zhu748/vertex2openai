@@ -44,12 +44,21 @@ def _saved_model_map(state: dict) -> dict:
     return overrides if isinstance(overrides, dict) else {}
 
 
+def _same_editor_value(left: object, right: object) -> bool:
+    """JSON editor baselines distinguish booleans, not int/float or signed zero."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_same_editor_value(v, right[k]) for k, v in left.items())
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_same_editor_value(a, b) for a, b in zip(left, right, strict=False))
+    return isinstance(left, bool) == isinstance(right, bool) and left == right
+
+
 def _check_expected_settings(current, expected):
     if expected is None:
         return
     for key, snapshot in expected.items():
         present = key in current
-        if present != snapshot["present"] or (present and current[key] != snapshot.get("value")):
+        if present != snapshot["present"] or (present and not _same_editor_value(current[key], snapshot.get("value"))):
             raise SettingsConflictError(key)
 
 
@@ -695,7 +704,7 @@ class AppState:
             # A whole-model reset must also notice fields *added* after the
             # editor loaded. Compare user-owned values, not merged defaults.
             saved = overrides.get(model_name, {}) if isinstance(overrides, dict) else {}
-            if expected is not None and saved != expected:
+            if expected is not None and not _same_editor_value(saved, expected):
                 raise SettingsConflictError(model_name)
             if not isinstance(overrides, dict) or model_name not in overrides:
                 return False

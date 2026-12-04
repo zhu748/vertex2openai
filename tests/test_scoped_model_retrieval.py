@@ -94,3 +94,42 @@ class ScopedModelRetrievalTests(SchemaRouteHarness):
             response = await self.client.get("/v1/models/absent")
         self.assertEqual(response.status_code, 404)
         self.assertEqual(self.sent, [])
+
+    async def test_anthropic_exact_alias_only_resolves_its_reachable_target(self):
+        alias = "claude-opus-4-1"
+        foreign = SCOPED.replace("/fixture/", "/elsewhere/").replace(MODEL, "gemini-6-pro")
+        self.channel = "web_proxy"
+        for models, target in (([alias, foreign, SCOPED], SCOPED), ([alias, foreign], None)):
+            self.anthropic_catalog.return_value = models
+            with (self.subTest(models=models),
+                  patch.object(translated_catalog, "resolve_claude_model",
+                               wraps=translated_catalog.resolve_claude_model) as resolve,
+                  patch.object(models_api.app_state, "get_settings", wraps=models_api.app_state.get_settings) as settings):
+                response = await self.client.get("/v1/models/" + alias, headers=ANTHROPIC)
+                if target:
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(response.json()["id"], alias)
+                    self.assertEqual(response.json()["display_name"], f"Claude 别名 （映射 {target}）")
+                    resolve.assert_called_once_with(alias, [SCOPED])
+                else:
+                    self.assertEqual(response.status_code, 404)
+                    self.assertEqual(response.json()["error"]["type"], "not_found_error")
+                    resolve.assert_not_called()
+                settings.assert_not_called()
+
+    async def test_anthropic_exact_variant_does_not_resolve_aliases_or_expand_unrelated_models(self):
+        alias = MODEL + "-search"
+        self.anthropic_catalog.return_value = [*(f"other-{i}" for i in range(32)), MODEL, alias]
+        for wanted, status, roots in ((alias, 200, [MODEL]), (MODEL + "-unknown", 404, [MODEL]),
+                                      ("claude-sonnet-4-20250514", 404, [])):
+            with (self.subTest(wanted=wanted),
+                  patch.object(translated_catalog, "reachable_alias_candidates",
+                               wraps=translated_catalog.reachable_alias_candidates) as candidates,
+                  patch.object(translated_catalog, "catalog_variant_ids", wraps=catalog_variant_ids) as expand):
+                response = await self.client.get("/v1/models/" + wanted, headers=ANTHROPIC)
+                self.assertEqual(response.status_code, status, response.text)
+                if status == 200:
+                    self.assertEqual(response.json()["display_name"], wanted)
+                candidates.assert_not_called()
+                self.assertEqual([call.args[0] for call in expand.call_args_list], roots)
+        self.assertEqual(self.sent, [])

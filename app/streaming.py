@@ -219,6 +219,13 @@ MAX_ERROR_MESSAGE_CHARS = 1024
 FRAME_SEP_RE = re.compile(rb"(?:\r\n|\r(?!\n)|\n)(?:\r\n?|\n)")
 
 
+def is_event_stream(content_type: str | bytes) -> bool:
+    """Match the media type, not a similarly named subtype or a quoted parameter."""
+    if isinstance(content_type, bytes):
+        return content_type.partition(b";")[0].strip(b" \t").lower() == b"text/event-stream"
+    return content_type.partition(";")[0].strip(" \t").lower() == "text/event-stream"
+
+
 def sse_separator(buffer: bytes | bytearray, start: int, *, final: bool = False) -> Optional[re.Match[bytes]]:
     match = FRAME_SEP_RE.search(buffer, start)
     if match and not final and match.end() == len(buffer) and buffer[-1] == 13:

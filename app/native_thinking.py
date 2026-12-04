@@ -198,6 +198,29 @@ def _utf8_for_rewrite(raw: bytes) -> bytes:
         raise SchemaValidationError("原生请求必须是有效的 JSON 文本。") from exc
 
 
+def wire_has_one_candidate(raw: bytes) -> bool:
+    """Prove the restricted default/one count on an already-validated physical request.
+
+    Called lazily for a nullable response index, not during ordinary ingress.
+    Scanning only the two relevant object levels rejects duplicate spellings
+    (including escaped keys) without decoding opaque payloads or rounding a float.
+    """
+    if len(raw) > 64 * 1024:
+        return False  # no second scan, transcoding or allocation for a large request
+    try:
+        raw = _utf8_for_rewrite(raw)
+        opening = raw.index(b"{")
+        cfg = _find_member(raw, opening, len(raw), _GENERATION)
+        if cfg is None:
+            return True
+        if raw[cfg.start] != ord("{"):
+            return False
+        count = _find_member(raw, cfg.start, cfg.end, ("candidateCount", "candidate_count"))
+        return count is None or (count.end == count.start + 1 and raw[count.start] == ord("1"))
+    except ValueError:
+        return False
+
+
 def rewrite_native_alias(
     raw: bytes | None, parsed: dict, path: tuple[str, ...], *, append_to_array: bool = False,
 ) -> bytes:

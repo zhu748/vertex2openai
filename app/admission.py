@@ -10,6 +10,7 @@ from runtime_state import app_state
 from proxy_resolver import ProxyUsage, current_proxy_usage
 from request_tracking import PayloadObserver, current_trace
 from stream_cleanup import await_owned_close
+from streaming import is_event_stream
 
 # setup 任务的「快窗口」：窗口内完成的异常/错误响应保留真实 HTTP 状态码
 # （middleware 能看到），窗口后才建立 SSE 连接（chat_api._resumable_stream
@@ -312,7 +313,7 @@ class ManagedStreamingResponse(StreamingResponse):
 def _lease_body(response, lease, *, observe=True):
     owner = response.admission_owner() if isinstance(response, ManagedStreamingResponse) else None
     return LeasedIterator(response.body_iterator, lease, owner=owner, observe=observe,
-                          sse="text/event-stream" in response.headers.get("content-type", ""))
+                          sse=is_event_stream(response.headers.get("content-type", "")))
 
 
 async def run_with_image_limit(model, operation):

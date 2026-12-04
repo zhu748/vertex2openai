@@ -9,7 +9,7 @@ from catalog_pagination import CatalogPageError, anthropic_model_page
 from model_loader import get_express_models
 from protocol_errors import ClaudeAPIError, claude_error
 from runtime_state import app_state
-from translated_catalog import anthropic_models_data, translated_variants
+from translated_catalog import anthropic_models_data, exact_translated_root, translated_variants
 
 router = APIRouter()
 
@@ -78,10 +78,9 @@ async def retrieve_model(model_id: str, fastapi_request: Request,
     express_key_manager_instance = fastapi_request.app.state.express_key_manager
 
     if is_anthropic_client(fastapi_request):
-        data = await anthropic_models_data(express_key_manager_instance)
-        for entry in data.get("data") or []:
-            if isinstance(entry, dict) and entry.get("id") == model_id:
-                return entry
+        data = await anthropic_models_data(express_key_manager_instance, model_id=model_id)
+        if entries := data["data"]:
+            return entries[0]
         raise ClaudeAPIError(claude_error(
             404, "not_found_error", f"model: {model_id} not found"))
 
@@ -97,23 +96,16 @@ async def openai_model_entries(express_key_manager_instance, *, model_id: str | 
     availability = CatalogAvailability.read(app_state, express_key_manager_instance)
     if not availability.has_translated_route:
         return []
-    raw_models = await get_express_models()
-
-    if model_id is not None:
-        # Published variants retain the exact configured root and only append
-        # suffixes. Keep potential owners in catalog order; a prefix alone
-        # neither establishes eligibility nor makes an ID a published alias.
-        raw_models = [root for root in raw_models if model_id.startswith(root)]
-        if not raw_models:
-            return []
+    # Exhausting the provider's copied list releases it before exact lookup
+    # materializes a settings snapshot; only prospective owners stay live.
+    raw_models = iter(await get_express_models())
 
     roots: dict[str, str] = {}
-    for root, variant in translated_variants(raw_models, availability, app_state.get_settings()):
-        if model_id is None:
+    if model_id is None:
+        for root, variant in translated_variants(raw_models, availability, app_state.get_settings()):
             roots.setdefault(variant, root)
-        elif variant == model_id:
-            roots[variant] = root
-            break  # same first owner as the full list's setdefault
+    elif (root := exact_translated_root(raw_models, availability, model_id, app_state.get_settings)) is not None:
+        roots[model_id] = root  # same first owner as the full list's setdefault
     created = int(time.time())
     return [{"id": variant, "object": "model", "created": created, "owned_by": "google",
              "permission": [], "root": roots[variant], "parent": None} for variant in sorted(roots)]

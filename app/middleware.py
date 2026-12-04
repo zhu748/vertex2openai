@@ -13,6 +13,7 @@ from request_ingress import IngressError, IngressReceive, current_ingress, early
 from request_tracking import PayloadObserver, current_trace, request_registry
 from runtime_state import app_state
 from schema_validation import request_schema_scope
+from streaming import is_event_stream
 from starlette.requests import ClientDisconnect
 
 # 请求体体积上限：与原生透传通道（gemini_native.MAX_NATIVE_BODY_BYTES）的
@@ -290,9 +291,9 @@ class StatsMiddleware:
                 headers = list(message.get("headers", []))
                 headers.append((b"x-trace-id", trace.id.encode()))
                 message = dict(message, headers=headers)
-                content_type = dict(headers).get(b"content-type", b"").lower()
+                content_type = dict(headers).get(b"content-type", b"")
                 observer = PayloadObserver(
-                    trace, sent=True, sse=b"text/event-stream" in content_type,
+                    trace, sent=True, sse=is_event_stream(content_type),
                     inspect_errors=trace.has_failed_body_capture)
                 trace.milestone("response_start", f"开始响应前端：HTTP {message['status']}。")
                 if message["status"] >= 400:
