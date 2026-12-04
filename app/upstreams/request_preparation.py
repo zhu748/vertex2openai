@@ -84,11 +84,7 @@ def prepare_messages(
             f"🩹 [预填充兼容] 该模型支持 model 结尾，预填充原生透传（{len(prefill_text)} 字），模型将直接续写。"
         )
     else:
-        print(
-            "ℹ️ [预填充兼容] 未检测到预填充（请求最后一条不是 assistant 消息）。"
-            "预设里的思维链指令属于 system/user 条目，不是预填充；"
-            "若要用预设思维链顶掉原生思考，需在预设末尾放一条 assistant 条目（通常是思考块的开标签）。"
-        )
-    if active and app_state.get_setting("prefill_suppress_thinking", True):
-        print("🧠 [预填充兼容] 已按模型压制原生思考（可在控制台关闭），让预设思维链接管。")
+        print("ℹ️ [预填充兼容] 未检测到可续写的 assistant 文本预填充。")
+    if active and profile["thinking_kind"] == "level" and settings.get("prefill_suppress_thinking", True):
+        print("🧠 [预填充兼容] 按预填充策略请求模型的最低合法思考档，并设置 includeThoughts=false。")
     return request, prefill_text, active
