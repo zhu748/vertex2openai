@@ -17,6 +17,7 @@ _active_responses = ContextVar("sdk_responses", default=None)
 class _Responses:
     def __init__(self, *, sdk_sse: bool = False) -> None:
         self.sdk_sse = sdk_sse
+        self.sse_target = None
         self.live: dict[httpx.Response, asyncio.Event] = {}
 
     def add(self, response: httpx.Response) -> None:
@@ -27,7 +28,7 @@ class _Responses:
         if stream is not None and not stream.finished.is_set():
             self.live[response] = stream.finished
         if self.sdk_sse:
-            install_sse_line_reader(response)
+            self.sse_target = install_sse_line_reader(response)
 
     async def aclose(self) -> None:
         live, self.live = self.live, {}
@@ -115,6 +116,9 @@ class _SDKStream:
 async def open_sdk_stream(generate: Callable[..., Awaitable[AsyncIterable[Any]]], **kwargs: Any) -> _SDKStream:
     from google.genai.models import AsyncModels
     responses = _Responses(sdk_sse=getattr(generate, "__func__", None) is AsyncModels.generate_content_stream)
+    if responses.sdk_sse:
+        from sdk_provider_envelope import stream_with_provider_errors
+        generate = stream_with_provider_errors(generate, responses)
     token = _active_responses.set(responses)
     try:
         return _SDKStream(await generate(**kwargs), responses)

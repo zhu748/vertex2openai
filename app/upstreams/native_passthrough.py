@@ -912,21 +912,22 @@ def _log_native_usage(usage: Optional[dict]) -> None:
         print("💰 [算力消耗统计] " + " | ".join(parts) + " Tokens")
 
 
-def _native_body_usage(body: bytes) -> Optional[dict]:
+def _native_body_usage(body: bytes, parsed: dict | None = None) -> Optional[dict]:
     """从非流式响应 body 中提取 usageMetadata（仅当子串存在才解析，
     避免为巨型生图响应白白做一次全量 JSON 解析）。"""
     if b"usageMetadata" not in body:
         return None
-    try:
-        parsed = json.loads(body)
-    except (ValueError, UnicodeError):
-        return None
+    if parsed is None:
+        try:
+            parsed = json.loads(body)
+        except (ValueError, UnicodeError):
+            return None
     usage = parsed.get("usageMetadata") if isinstance(parsed, dict) else None
     return usage if isinstance(usage, dict) else None
 
 
-def _buffered_provider_code(content_type: str, body: bytes) -> int | None:
-    """Recognize a bounded Google error envelope, not error text inside model output."""
+def _buffered_error_metadata(content_type: str, body: bytes) -> tuple[int | None, dict | None] | None:
+    """Only a bounded error inspection can also supply the usage logger's result."""
     if len(body) > MAX_INSPECTION_BYTES:
         return None
     mime = content_type.partition(";")[0].strip().lower()
@@ -940,16 +941,21 @@ def _buffered_provider_code(content_type: str, body: bytes) -> int | None:
         document = json.loads(body)
     except (ValueError, RecursionError):
         return None
-    error = document.get("error") if isinstance(document, dict) else None
+    if not isinstance(document, dict):
+        return None, None
+    error = document.get("error")
     code = error.get("code") if isinstance(error, dict) else None
-    return code if type(code) is int and 400 <= code <= 599 else None
+    # Retain only metadata, not candidates/media across trace and log callbacks.
+    usage = _native_body_usage(body, document) if "usageMetadata" in document else None
+    return (code if type(code) is int and 400 <= code <= 599 else None), usage
 
 
 def _record_buffered_outcome(model: str, action: str, started_at: float, status: int,
                              content_type: str, body: bytes) -> None:
     # Only a completed, final HTTP 200 generateContent gets this classification.
     # Real HTTP failures are counted by middleware; provider bytes are never changed.
-    code = _buffered_provider_code(content_type, body) if status == 200 and action == "generateContent" else None
+    metadata = _buffered_error_metadata(content_type, body) if status == 200 and action == "generateContent" else None
+    code = metadata[0] if metadata is not None else None
     if code is not None:
         stats.add_error()
         if trace := current_trace.get():
@@ -959,7 +965,7 @@ def _record_buffered_outcome(model: str, action: str, started_at: float, status:
         stats.add_success()
         result = f"✅ [Gemini 透传] {model} | 非流式响应完成"
     print(f"{result} | 耗时 {time.monotonic() - started_at:.1f}s | 共 {len(body)} 字节")
-    _log_native_usage(_native_body_usage(body))
+    _log_native_usage(metadata[1] if metadata is not None else _native_body_usage(body))
 
 
 def _sdk_native_provider_error_frame(raw: bytes, start: int, end: int) -> bytes:

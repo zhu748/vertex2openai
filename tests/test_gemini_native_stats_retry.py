@@ -5,6 +5,7 @@
 from settings_fixture import saved_settings
 import asyncio
 import codecs
+import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -686,19 +687,58 @@ class NativeStatsRetryTests(unittest.TestCase):
 
 
 class BufferedErrorInspectionTests(unittest.TestCase):
+    def _record(self, body, *, action="generateContent", status=200, mime="application/json"):
+        with (mock.patch.object(native_passthrough.json, "loads", wraps=json.loads) as loads,
+              mock.patch.object(native_passthrough, "stats") as stats, mock.patch.object(native_passthrough, "_log_native_usage") as log):
+            native_passthrough._record_buffered_outcome("fixture", action, 0, status, mime, body)
+        log.assert_called_once()
+        return loads.call_count, log.call_args.args[0], stats.method_calls
+
+    def test_one_decode_for_signed_call_with_nested_error_or_real_root_error(self):
+        usage = {"promptTokenCount": 4, "totalTokenCount": 7}
+        for fields, disposition in (
+            ({"candidates": [{"content": {"role": "model", "parts": [{
+                "functionCall": {"id": "c1", "name": "summarize", "args": {"error": {"code": 429}}},
+                "thoughtSignature": "c2lnbmVk"}]}, "finishReason": "STOP"}]}, mock.call.add_success()),
+            ({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}}, mock.call.add_error()),
+            ({"candidates": [{"content": {"parts": [{"text": "café"}]}}]}, mock.call.add_success()),
+        ):
+            with self.subTest(disposition=disposition, fields=tuple(fields)):
+                wire = json.dumps({**fields, "usageMetadata": usage}).encode()
+                self.assertEqual(self._record(wire), (1, usage, [disposition]))
+
+    def test_usage_log_and_status_keep_their_independent_gates(self):
+        usage = {"totalTokenCount": 3}
+        typed = b'{"error":{"code":503},"usageMetadata":{"totalTokenCount":3}}'
+        escaped = typed.replace(b"usageMetadata", br"usage\u004detadata")
+        for wire, options, count, expected_usage, error in (
+            (escaped, {}, 1, None, True),
+            (escaped[:-1] + b',"note":"usageMetadata"}', {}, 1, usage, True),
+            (typed.decode().encode("utf-16"), {}, 1, None, True),
+            (typed, {"mime": "text/plain"}, 1, usage, False),
+            (typed, {"status": 201}, 1, usage, False),
+            (typed, {"action": "countTokens"}, 1, usage, False),
+            (typed + b" " * native_passthrough.MAX_INSPECTION_BYTES, {}, 1, usage, False),
+            (b'[{"error":{"code":503},"usageMetadata":{}}]', {}, 1, None, False),
+            (b'{"candidates":[]}', {}, 0, None, False),
+        ):
+            with self.subTest(size=len(wire), options=options, expected_usage=expected_usage):
+                expected = mock.call.add_error() if error else mock.call.add_success()
+                self.assertEqual(self._record(wire, **options), (count, expected_usage, [expected]))
+
     def test_recognizes_json_encodings_without_regenerating_the_document(self):
         document = r'{"\u0065rror":{"\u0063ode":503}}'
         for encoding in ("utf-8-sig", "utf-16-le", "utf-32"):
             with self.subTest(encoding=encoding):
-                self.assertEqual(native_passthrough._buffered_provider_code(
-                    "Application/JSON; charset=" + encoding, document.encode(encoding)), 503)
+                self.assertEqual(native_passthrough._buffered_error_metadata(
+                    "Application/JSON; charset=" + encoding, document.encode(encoding)), (503, None))
 
     def test_does_not_parse_oversize_or_obviously_unrelated_native_results(self):
         wire = b'{"error":{"code":503},"padding":"'
         with mock.patch.object(native_passthrough.json, "loads", side_effect=AssertionError("unneeded parse")):
             for raw in (wire + b"x" * MAX_INSPECTION_BYTES + b'"}',
                         b'{"candidates":[{"content":{"parts":[{"text":"ordinary reply"}]}}]}'):
-                self.assertIsNone(native_passthrough._buffered_provider_code("application/json", raw))
+                self.assertIsNone(native_passthrough._buffered_error_metadata("application/json", raw))
 
 
 class RetryWaitTests(unittest.IsolatedAsyncioTestCase):

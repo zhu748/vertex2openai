@@ -7,7 +7,6 @@ from prefill import (
     apply_console_injection,
     apply_prefill_compat,
 )
-from runtime_state import app_state
 from tool_history import has_tool_history
 
 
@@ -65,7 +64,7 @@ def prepare_messages(
     if messages is not request.messages:
         request = request.model_copy(update={"messages": messages})
 
-    mode = app_state.get_setting("prefill_mode", config.DEFAULT_SETTINGS["prefill_mode"])
+    mode = settings.get("prefill_mode", config.DEFAULT_SETTINGS["prefill_mode"])
     if mode == "off":
         return request, "", False
 

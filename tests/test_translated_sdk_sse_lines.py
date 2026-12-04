@@ -49,7 +49,8 @@ class TranslatedSDKLines(SchemaRouteHarness):
                 with self.subTest(protocol=protocol, ending=ending):
                     ident = f"weather-{protocol}-{ending.hex()}"
                     text = "Report " + MARKS + r" no change\u2028."
-                    args = {"city": "城" + MARKS, "unit": r"\u0085"}
+                    args = {"city": "城" + MARKS, "unit": r"\u0085",
+                            "error": {"code": 429, "message": "ordinary tool input"}}
                     call = {"id": ident, "name": "weather", "args": args}
                     head = {"candidates": [{"content": {"role": "model", "parts": [
                         {"text": text, "thoughtSignature": "AQI="}, {"functionCall": call,

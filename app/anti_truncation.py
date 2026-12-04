@@ -5,6 +5,7 @@ Xeltra233/Antigravity-gateway (see README for attribution). No tool is executed.
 Decode native argument objects directly rather than reparsing OpenAI JSON/SSE.
 """
 from dataclasses import dataclass
+from hashlib import blake2s
 import json
 import re
 import secrets
@@ -149,6 +150,16 @@ def _exact_signed_empty_thought(part: types.Part) -> bool:
             and type(part.thought_signature) is bytes)
 
 
+def _sdk_call_id_key(ident: str) -> str | bytes:
+    if len(ident) <= 256:
+        return ident
+    # Keep one digest, and never encode a provider-sized temporary buffer.
+    digest = blake2s()
+    for pos in range(0, len(ident), 4096):
+        digest.update(ident[pos:pos + 4096].encode("utf-8", "surrogatepass"))
+    return digest.digest()
+
+
 class TextDecoder:
     """One attempt, one synthetic call; bounded state for native partialArgs.
 
@@ -264,6 +275,28 @@ class TextDecoder:
                 self.response_owner and (self.finish_reason in FINISH_TRUNCATING or reasoning_stop)):
             raise AntiTruncationError("抗截断：上游没有返回正文或真实工具调用。")
 
+    # Used only while checking ordinary Express SDK Parts. Cookie has its own
+    # event parser; buffered Responses validates the unmodified source first.
+    _sdk_private_id: str | bytes | None = None
+
+    def _check_sdk_fragment(self, call: types.FunctionCall) -> None:
+        active = self.seen  # Called only before the private call is closed.
+        owned = call.name == self.tool_name or (active and not call.name)
+        key = self._sdk_private_id
+        if call.id and key is not None:
+            # A public sibling cannot claim the private ID; an unrelated
+            # (possibly very large) public ID never becomes our private ID.
+            matches = call.id == key if isinstance(key, str) else _sdk_call_id_key(call.id) == key
+            if matches != owned:
+                raise AntiTruncationError("抗截断：正文传输调用的标识发生冲突。")
+        elif call.id and owned and (active or call.will_continue):
+            self._sdk_private_id = _sdk_call_id_key(call.id)
+        if owned and any(arg.bool_value is not None or arg.number_value is not None
+                         or "null_value" in arg.model_fields_set for arg in call.partial_args or ()):
+            # An explicit ProtoJSON nullValue is active, even when its value
+            # is null. Ordinary null number/bool fields are unset.
+            raise AntiTruncationError("抗截断：正文增量参数必须具有唯一的字符串值。")
+
     def restore_sdk(self, response):
         candidates = []
         for candidate in response.candidates or []:
@@ -289,8 +322,12 @@ class TextDecoder:
                     out.append(part.model_copy(update={"text": None, "function_call": None, "inline_data": None,
                                                        "file_data": None, "thought_signature": None}))
                 if call is not None:
-                    text = self.call(call.name, call.args, getattr(call, "partial_args", None),
-                                     getattr(call, "will_continue", None))
+                    partial = getattr(call, "partial_args", None)
+                    continuing = getattr(call, "will_continue", None)
+                    if (self.response_owner is None and not self.closed and (self.seen or partial or continuing)
+                            and isinstance(call, types.FunctionCall)):
+                        self._check_sdk_fragment(call)
+                    text = self.call(call.name, call.args, partial, continuing)
                     if text is None:
                         out.append(part)
                     elif text:

@@ -38,7 +38,7 @@ async def _sse_lines(source: AsyncIterable[str]) -> AsyncIterator[str]:
         yield "".join(pending)
 
 
-def install_sse_line_reader(response: httpx.Response) -> None:
+def install_sse_line_reader(response: httpx.Response) -> ref[httpx.Response] | None:
     if (response.status_code == 200
             and response.headers.get("content-type", "").partition(";")[0].strip().lower() == "text/event-stream"
             and response.request.method == "POST" and response.request.url.path.endswith(":streamGenerateContent")):
@@ -47,3 +47,5 @@ def install_sse_line_reader(response: httpx.Response) -> None:
         # Holding a bound response method here would create a reference cycle.
         target = ref(response)
         response.aiter_lines = lambda: _sse_lines(target().aiter_text())
+        return target
+    return None

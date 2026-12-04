@@ -1,4 +1,6 @@
 fastapi==0.143.3
+# FastAPI 0.143.3 以位置参数调用 get_logger；OpenTelemetry 1.46.0 改为仅限关键字。
+opentelemetry-api==1.45.3
 uvicorn==0.54.0
 pydantic==2.14.1
 pydantic-settings==2.16.0

@@ -27,6 +27,7 @@ ENG-P3-11（2026-11 收尾轮）：此前只有 Go 侧（proxybridge/NOTICE.txt�
 │ fastapi          │ 0.143.3      │ MIT                                │
 │ google-genai     │ 2.31.0       │ Apache-2.0                         │
 │ httpx[socks]     │ 0.28.1       │ BSD-3-Clause                       │
+│ opentelemetry-api│ 1.45.3       │ Apache-2.0                         │
 │ Pillow           │ 13.0.0       │ MIT-CMU (HPND descendants)         │
 │ pydantic         │ 2.14.1       │ MIT                                │
 │ pydantic-settings│ 2.16.0       │ MIT                                │
