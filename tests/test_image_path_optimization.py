@@ -532,6 +532,13 @@ class CombinedSuffixOrderTests(unittest.TestCase):
             mc.strip_image_and_search_suffixes("gemini-3.8-flash-4k"),
             ("gemini-3.8-flash-4k", False))
 
+    def test_only_translated_routes_consume_the_bare_lowercase_search_alias(self):
+        self.assertEqual(mc.strip_image_and_search_suffixes("-search"), ("-search", False))
+        for name, expected in (("-search", ("", True)), ("-SEARCH", ("-SEARCH", False)),
+                               ("-search-search", ("-search", True)), ("", ("", False))):
+            with self.subTest(name=name):
+                self.assertEqual(mc.translated_model_and_search(name), expected)
+
     def test_express_normalize_both_orders(self):
         for combined in ("gemini-3.1-flash-image-4k-search",
                          "gemini-3.1-flash-image-search-4k"):

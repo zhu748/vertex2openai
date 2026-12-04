@@ -12,7 +12,7 @@ import httpx
 from image_delivery import has_inline_image
 from models import file_data_is_image, file_data_markdown
 from message_processing import iter_giant_content
-from protojson import standard_base64
+from protojson import validated_base64
 
 from response_validation import (IncompleteResponseError, KNOWN_PROMPT_BLOCK_REASONS, ResponsesMediaError,
                                  StreamToolCallIds, complete_function_arguments,
@@ -34,14 +34,14 @@ from usage import NATIVE_USAGE_COUNTERS
 FILE_LINK_PROJECTION = "file_link"
 
 
-def _provider_signature_base64(value: object) -> str | None:
+def _provider_signature_base64(value: object, *, canonical: bool = True) -> str | None:
     """A declared Studio Bytes field has no legacy client-literal fallback."""
     if value is None:
         return None
-    canonical = standard_base64(value)
-    if canonical is None:
+    spelling = validated_base64(value, canonical=canonical)
+    if spelling is None:
         raise IncompleteResponseError("上游 thoughtSignature 不是有效的 ProtoJSON Base64 字符串。")
-    return canonical
+    return spelling
 
 
 def _provider_signature_bytes(value: object) -> bytes | None:
@@ -551,8 +551,7 @@ def extract_events(obj: dict, *, preserve_parts: bool = False, strip_thoughts: b
                     raise IncompleteResponseError("上游 part.text 必须是字符串。")
                 # Check before exposing this Part's visible data or recording
                 # any call. Native delivery keeps the original valid spelling.
-                signature = part.get("thoughtSignature")
-                _provider_signature_base64(signature)
+                signature = _provider_signature_base64(part.get("thoughtSignature"), canonical=False)
                 if not preserve_parts and not responses_output and has_native_tool_payload(part):
                     # Chat cannot echo native tool/code output. Its bytes do
                     # not belong to text, a blank, or a client function call.

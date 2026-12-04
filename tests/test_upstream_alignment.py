@@ -69,6 +69,26 @@ class RetryMarkerTests(unittest.TestCase):
         wrapped = Exception("RuntimeError: peer closed connection (incomplete chunked read)")
         self.assertTrue(retry_policy.is_retryable_exception(wrapped))
 
+    def test_retry_classifier_only_formats_for_the_message_fallback(self):
+        for kind, code, expected, formatted in (
+            (Exception, 429, True, False),
+            (Exception, 400, False, False),
+            (TimeoutError, None, True, False),
+            (ValueError, None, False, False),
+            (RuntimeError, None, True, True),
+        ):
+            with self.subTest(kind=kind, code=code):
+                class Counted(kind):
+                    stringify = mock.Mock(return_value="PEER CLOSED CONNECTION")
+
+                    def __str__(self):
+                        return self.stringify()
+
+                err = Counted()
+                err.code = code
+                self.assertIs(retry_policy.is_retryable_exception(err), expected)
+                self.assertEqual(err.stringify.call_count, int(formatted))
+
     def test_status_boundary_still_guards_false_positives(self):
         # 既有防线不回归：数字边界防止 "1500ms" 之类误报
         self.assertFalse(retry_policy.is_retryable_message("elapsed 1500ms"))

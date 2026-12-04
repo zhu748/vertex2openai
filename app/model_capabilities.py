@@ -557,6 +557,12 @@ def strip_image_and_search_suffixes(name: str) -> tuple[str, bool]:
         return name, is_search
 
 
+def translated_model_and_search(name: str) -> tuple[str, bool]:
+    """Translated routes consume a literal final -search even when no model precedes it."""
+    base, search = strip_image_and_search_suffixes(name.removesuffix("-search"))
+    return base, search or name.endswith("-search")
+
+
 # 档位阶梯（与 resolve_image_size 的回退阶梯同序）：目录变体按 512→4K 排列。
 _IMAGE_SIZE_LADDER = ("512", "1K", "2K", "4K")
 

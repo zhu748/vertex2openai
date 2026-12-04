@@ -28,6 +28,11 @@ _BASE64_FINAL = {2: "AQgw", 3: "AEIMQUYcgkosw048"}
 
 def standard_base64(value: object) -> str | None:
     """Canonicalize valid ProtoJSON bytes without a decoded media copy."""
+    return validated_base64(value, canonical=True)
+
+
+def validated_base64(value: object, *, canonical: bool) -> str | None:
+    """Validate ProtoJSON bytes; keep their spelling unless canonical output is needed."""
     if not isinstance(value, str):
         return None
     if not value:
@@ -46,6 +51,8 @@ def standard_base64(value: object) -> str | None:
     # An ignored, nonzero pad bit would silently reinterpret malformed bytes.
     if remainder and value[end - 1] not in _BASE64_FINAL[remainder]:
         return None
+    if not canonical:
+        return value
     normalized = value.translate(_BASE64_TRANSLATE) if urlsafe else value
     if not padding and missing:
         normalized += "=" * missing

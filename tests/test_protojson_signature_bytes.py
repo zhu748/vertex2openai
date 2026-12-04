@@ -3,6 +3,9 @@
 import base64
 import unittest
 from types import SimpleNamespace
+from unittest import mock
+
+import protojson
 
 from message_processing import create_gemini_prompt
 from models import OpenAIMessage
@@ -89,6 +92,27 @@ class ProtoJsonSignatureTests(unittest.TestCase):
 
 
 class CookieProviderSignatureRoutes(SchemaRouteHarness):
+    async def test_native_validates_without_normalizing_discarded_signature_copies(self):
+        self.channel = "web_proxy"
+        source = "-_8"  # Valid URL-safe, unpadded representation of +/8=.
+        self.reply = [{"text": "Checking.", "thoughtSignature": source},
+                      {**assistant("opaque-call"), "thoughtSignature": source}]
+        # Track alphabet translation itself, not elapsed time or interpreter memory size.
+        table = mock.MagicMock()
+        table.__getitem__.side_effect = protojson._BASE64_TRANSLATE.__getitem__
+        with mock.patch.object(protojson, "_BASE64_TRANSLATE", table):
+            native = await self.client.post(f"/v1beta/models/{MODEL}:generateContent", json={
+                "contents": [{"role": "user", "parts": [{"text": "Check."}]}]})
+            self.assertEqual(native.status_code, 200, native.text)
+            self.assertEqual(native.json()["candidates"][0]["content"]["parts"], self.reply)
+            table.__getitem__.assert_not_called()
+            translated = await self.client.post(PATH, json=request())
+            self.assertEqual(translated.status_code, 200, translated.text)
+            text, call = translated.json()["output"]
+            self.assertEqual(text["extra_content"]["google"]["ordinary_parts"][0]["thought_signature"], "+/8=")
+            self.assertEqual(call["extra_content"]["google"]["thought_signature"], "+/8=")
+            table.__getitem__.assert_called()  # Actual byte consumers still canonicalize.
+
     async def test_original_bytes_roundtrip_on_responses_and_native_without_rewriting_application_values(self):
         self.channel = "web_proxy"
         native_path = f"/v1beta/models/{MODEL}:generateContent"

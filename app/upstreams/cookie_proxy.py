@@ -238,19 +238,7 @@ def _prepare_cookie_generation(
     except SchemaValidationError as exc:
         return JSONResponse(status_code=400, content=create_openai_error_response(
             400, str(exc), "invalid_request_error"))
-    is_grounded_search = base_model_name.endswith("-search")
-    if is_grounded_search:
-        base_model_name = base_model_name[: -len("-search")]
-    # 生图分辨率别名（-1k/-2k/-4k/-512）与 -search 按任意顺序循环剥离
-    #（2026-11 第五轮）：目录从不叠加两种变体，但手打名两种次序都应全生效
-    #——旧实现固定「先 -search 后档位」："model-search-4k" 的 -search 对尾部
-    # 检查不可见，档位剥离后残留 "-search" 发往上游（404）；"model-4k-search"
-    # 的档位提示则对 resolve_image_size 不可见（静默回落 1K）。档位由
-    # resolve_image_size 从请求原始名解析（仅生图档案生效）。
-    base_model_name, _search_seen = mc.strip_image_and_search_suffixes(
-        base_model_name
-    )
-    is_grounded_search = is_grounded_search or _search_seen
+    base_model_name, is_grounded_search = mc.translated_model_and_search(base_model_name)
     # Persist the parsed selection for every delivery/retry path. Inspecting the
     # raw request model later misses whitespace and combined transport aliases.
     force_builtin_search = force_builtin_search or is_grounded_search or _forced_search

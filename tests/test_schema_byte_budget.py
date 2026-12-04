@@ -45,3 +45,42 @@ def test_expansion_byte_limit_accepts_exact_size_and_rejects_one_byte_less(monke
     budget.charge(prefix)
     with pytest.raises(sv.SchemaValidationError, match="Schema 展开超过字节上限"):
         budget.charge(value)
+
+
+@pytest.mark.parametrize("text", ['quantity "kg"', "库存 café 🍃"])
+def test_input_and_normalized_caps_use_their_actual_utf8_serializations(monkeypatch, text):
+    schema = {"type": "string", "enum": [text]}
+    raw_size = len(json.dumps(schema, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    monkeypatch.setattr(sv, "MAX_SCHEMA_SERIALIZED_BYTES", raw_size)
+    sv.validate_schema_size(schema)
+    monkeypatch.setattr(sv, "MAX_SCHEMA_SERIALIZED_BYTES", raw_size - 1)
+    with pytest.raises(sv.SchemaValidationError, match="serialized-size limit"):
+        sv.validate_schema_size(schema)
+
+    full_size = json_size(schema)
+    monkeypatch.setattr(sv, "MAX_SCHEMA_SERIALIZED_BYTES", full_size)
+    assert sv._normalize_schema(schema, "tool", None) == (schema, full_size)
+    monkeypatch.setattr(sv, "MAX_SCHEMA_SERIALIZED_BYTES", full_size - 1)
+    with pytest.raises(sv.SchemaValidationError, match="Schema 转换结果超过字节上限"):
+        sv._normalize_schema(schema, "tool", None)
+
+
+def test_ascii_serialized_schema_checks_do_not_encode_a_second_copy(monkeypatch):
+    dumps = json.dumps
+
+    class ObservedJSON(str):
+        def encode(self, encoding="utf-8", errors="strict"):
+            assert not self.isascii(), "ASCII JSON can be charged without a second copy"
+            return super().encode(encoding, errors)
+
+    monkeypatch.setattr(sv.json, "dumps", lambda *a, **kw: ObservedJSON(dumps(*a, **kw)))
+    schema = {"type": "string", "enum": ['quote " and backslash \\']}
+    sv.validate_schema_size(schema)
+    sv._ExpansionBudget().charge(schema["enum"])
+    result, size = sv._normalize_schema(schema, "tool", None)
+    assert size == len(dumps(result, ensure_ascii=False))
+
+
+def test_invalid_unicode_size_error_preserves_schema_label():
+    with pytest.raises(sv.SchemaValidationError, match="tool is not a valid JSON Schema object: .*surrogates"):
+        sv.validate_schema_size({"description": "\ud800"}, label="tool")

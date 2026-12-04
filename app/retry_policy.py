@@ -118,7 +118,6 @@ def is_retryable_message(error_msg: str) -> bool:
 def is_retryable_exception(e: Exception) -> bool:
     if isinstance(e, (AntiTruncationError, IncompleteResponseError)):
         return False
-    error_str = str(e).lower()
     code = error_status(e)
     if code is not None:
         return is_retryable_status(code)
@@ -138,7 +137,7 @@ def is_retryable_exception(e: Exception) -> bool:
         return False
     # 数字标记用有界正则匹配：裸子串 "429" 会误中 "port 4292"/"elapsed
     # 42912ms"，把不可重试错误判成可重试 → 白白重试烧配额（2026-10 修复）。
-    return is_retryable_message(error_str)
+    return is_retryable_message(str(e))
 
 
 def is_auth_or_billing_error(error: object) -> bool:

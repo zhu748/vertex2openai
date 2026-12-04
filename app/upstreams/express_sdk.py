@@ -58,20 +58,7 @@ def _normalize_model_name(model_name: str) -> tuple[str, bool, str | None]:
             "当前版本已经移除 -openai/-openaisearch 直连上游路径，请直接使用普通模型名或 -search 模型名。",
         )
 
-    is_grounded_search = base_model_name.endswith("-search")
-    if is_grounded_search:
-        base_model_name = base_model_name[: -len("-search")]
-
-    # 生图分辨率别名（-1k/-2k/-4k/-512）与 -search 按任意顺序循环剥离
-    #（2026-11 第五轮）：目录里不存在这些叠加 ID，原样发送会 404；固定
-    # 剥离次序会让 "model-search-4k" 残留 -search 发往上游（404）、
-    # "model-4k-search" 的档位提示对 resolve_image_size 不可见（静默回落
-    # 1K）。档位提示仍由 mc.resolve_image_size 从请求原始模型名里解析；
-    # 仅在剥离后仍是生图档案时生效，文本模型名不受影响。
-    base_model_name, _search_seen = mc.strip_image_and_search_suffixes(
-        base_model_name
-    )
-    is_grounded_search = is_grounded_search or _search_seen
+    base_model_name, is_grounded_search = mc.translated_model_and_search(base_model_name)
 
     if not base_model_name.strip():
         return base_model_name, False, "模型名称不能为空。"

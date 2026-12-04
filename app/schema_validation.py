@@ -47,13 +47,18 @@ class SchemaValidationError(ValueError):
     code = 400
 
 
+def _json_utf8_size(serialized: str) -> int:
+    # ASCII JSON has one byte per character; UTF-8 still validates all other text.
+    return len(serialized) if serialized.isascii() else len(serialized.encode("utf-8"))
+
+
 def validate_schema_size(schema: dict, *, label: str = "schema") -> None:
     try:
-        serialized = json.dumps(schema, ensure_ascii=False, separators=(",", ":"),
-                                check_circular=True, allow_nan=False).encode("utf-8")
+        size = _json_utf8_size(json.dumps(schema, ensure_ascii=False, separators=(",", ":"),
+                                         check_circular=True, allow_nan=False))
     except (TypeError, ValueError, RecursionError) as exc:
         raise SchemaValidationError(f"{label} is not a valid JSON Schema object: {exc}") from None
-    if len(serialized) > MAX_SCHEMA_SERIALIZED_BYTES:
+    if size > MAX_SCHEMA_SERIALIZED_BYTES:
         raise SchemaValidationError(
             f"{label} exceeds the {MAX_SCHEMA_SERIALIZED_BYTES}-byte serialized-size limit")
 
@@ -260,7 +265,7 @@ class _ExpansionBudget:
             # With ensure_ascii=False these bytes are unchanged between the quotes.
             size = len(value) + 2
         else:
-            size = len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+            size = _json_utf8_size(json.dumps(value, ensure_ascii=False))
         self.bytes += size
         if self.bytes > MAX_SCHEMA_SERIALIZED_BYTES:
             raise SchemaValidationError("Schema 展开超过字节上限。")
@@ -544,7 +549,7 @@ def _normalize_schema(schema: Any, label: str, sdk_carrier: SDKCarrier | None) -
         schema = _resolve_schema_references(schema)
     result = _sanitize_node(schema, 0, _ExpansionBudget(), label, sdk_carrier)
     # Include structural overhead/expanded unconstrained nodes in the final cap.
-    size = len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+    size = _json_utf8_size(json.dumps(result, ensure_ascii=False))
     if size > MAX_SCHEMA_SERIALIZED_BYTES:
         raise SchemaValidationError("Schema 转换结果超过字节上限。")
     return result, size
