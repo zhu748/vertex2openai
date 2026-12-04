@@ -234,7 +234,7 @@ class ImageTests(unittest.TestCase):
         image_processing.reset_image_clients()
 
     def test_proxy_does_not_disable_private_address_checks(self):
-        with mock.patch.object(image_processing, "get_effective_proxy_url", return_value="http://proxy:8080"), \
+        with mock.patch.object(image_processing, "get_effective_proxy_urls", return_value=["http://proxy:8080"]), \
              mock.patch.object(proxy_resolver, "resolve_proxy_uri", return_value="http://proxy:8080"), \
              mock.patch.object(image_processing.httpx, "Client") as client:
             self.assertIsNone(image_processing.fetch_remote_image("http://127.0.0.1/private.png"))
@@ -249,7 +249,7 @@ class ImageTests(unittest.TestCase):
         resolver = image_processing._public_image_addresses
         def addresses(host):
             return ["93.184.216.34"] if host == "images.example" else resolver(host)
-        with mock.patch.object(image_processing, "get_effective_proxy_url", return_value="http://proxy:8080"), \
+        with mock.patch.object(image_processing, "get_effective_proxy_urls", return_value=["http://proxy:8080"]), \
              mock.patch.object(image_processing, "_public_image_addresses", side_effect=addresses), \
              mock.patch.object(image_processing.httpx, "Client", return_value=client):
             self.assertIsNone(image_processing.fetch_remote_image("https://images.example/image.png"))
@@ -264,7 +264,7 @@ class ImageTests(unittest.TestCase):
                 return httpx.Response(302, headers={"location": "/next.png"})
             return httpx.Response(200, content=b"image", headers={"content-type": "image/png"})
         client = httpx.Client(transport=httpx.MockTransport(handle))
-        with mock.patch.object(image_processing, "get_effective_proxy_url", return_value=""), \
+        with mock.patch.object(image_processing, "get_effective_proxy_urls", return_value=[]), \
              mock.patch.object(image_processing, "_public_image_addresses", return_value=["93.184.216.34"]), \
              mock.patch.object(image_processing.httpx, "Client", return_value=client):
             self.assertEqual(image_processing.fetch_remote_image("https://images.example/one.png"), (b"image", "image/png"))
@@ -282,7 +282,7 @@ class ImageTests(unittest.TestCase):
             return httpx.Response(200, content=b"image", headers={"content-type": "image/png"})
         client = httpx.Client(transport=httpx.MockTransport(handle))
         with mock.patch("socket.getaddrinfo", side_effect=[public, private]) as dns, \
-             mock.patch.object(image_processing, "get_effective_proxy_url", return_value=""), \
+             mock.patch.object(image_processing, "get_effective_proxy_urls", return_value=[]), \
              mock.patch.object(image_processing.httpx, "Client", return_value=client):
             self.assertEqual(image_processing.fetch_remote_image("https://rebound.example/image"), (b"image", "image/png"))
         self.assertEqual(dns.call_count, 1)

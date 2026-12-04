@@ -106,6 +106,15 @@ class AuthOrBillingTests(unittest.TestCase):
         self.assertFalse(retry_policy.is_auth_or_billing_error(err))
         self.assertTrue(retry_policy.is_retryable_exception(err))
 
+    def test_transient_status_takes_precedence_over_credential_words(self):
+        for code in (429, 500, 502, 503, 504):
+            with self.subTest(code=code):
+                err = _api_error(code, "Capacity is limited, not API_KEY_INVALID.")
+                self.assertFalse(retry_policy.is_auth_or_billing_error(err))
+                self.assertTrue(retry_policy.is_retryable_exception(err))
+                err.is_auth_or_billing = True
+                self.assertTrue(retry_policy.is_auth_or_billing_error(err))
+
     def test_none_is_not_bad_credential(self):
         self.assertFalse(retry_policy.is_auth_or_billing_error(None))
 

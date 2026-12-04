@@ -1,7 +1,7 @@
 """Opt-in, process-local copies of complete original failed request bodies."""
 import asyncio
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import threading
 import time
 
@@ -17,7 +17,7 @@ TTL_SECONDS = 15 * 60
 @dataclass(repr=False)
 class _Capture:
     expires: float
-    data: bytearray | bytes = field(default_factory=bytearray)
+    data: bytes | bytearray = b""
     complete: bool = False
 
 
@@ -95,7 +95,16 @@ class FailedRequestBodies:
             if self._used + len(chunk) > self._max_total:
                 self._drop(self._pending, request_id)
                 return
-            capture.data.extend(chunk)
+            # Keep one immutable ASGI chunk until a second data chunk needs
+            # assembly. The usual empty EOF must not promote or copy it.
+            data = capture.data
+            if isinstance(data, bytearray):
+                data.extend(chunk)
+            elif not data and type(chunk) is bytes:
+                capture.data = chunk
+            elif chunk:
+                capture.data = bytearray(data)
+                capture.data.extend(chunk)
             self._used += len(chunk)
             capture.complete = final
 

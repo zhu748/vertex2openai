@@ -2,8 +2,9 @@
 
 import asyncio
 import json
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, redirect_stdout
 from functools import partial
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -160,6 +161,29 @@ class TranslatedPinRetryMemoryTests(NativeSDKHarness):
         self.assertEqual([(key, pinned) for key, pinned, _ in calls], expected)
         self.assertEqual(len({request.content for _, _, request in calls}), 1)
         self.assertEqual(json.loads(calls[-1][2].content)["generationConfig"]["maxOutputTokens"], 24)
+
+    async def test_capacity_diagnostics_never_exclude_the_only_healthy_key(self):
+        for protocol in PATHS:
+            for mode in (("json", "buffered") if protocol == "responses" else MODES):
+                for code, status, hint in ((429, "RESOURCE_EXHAUSTED", None), (503, "UNAVAILABLE", "600")):
+                    with self.subTest(protocol=protocol, mode=mode, code=code):
+                        replies = iter((
+                            (code, {"error": {"code": code, "status": status,
+                                              "message": "Temporary capacity issue, not API_KEY_INVALID."}},
+                             {"Retry-After": hint} if hint else {}),
+                            (200, GOOD, {}),
+                        ))
+                        with redirect_stdout(StringIO()) as log:
+                            async with self.local_express(records(A), lambda *_: next(replies)) as calls:
+                                reply, trace = await self.generate(protocol, mode)
+                        self.assertNotIn("密钥失效提醒", log.getvalue())
+                        if hint is None:
+                            self.assert_delivery(protocol, mode, reply, trace, 2, 1, calls=calls)
+                            self.assert_requests(calls, [(A, True), (A, True)])
+                        else:
+                            self.assertEqual((trace["outcome"], trace["error_code"]), ("error", code))
+                            self.assertIn(hint, reply.headers.get("retry-after", "") + reply.text)
+                            self.assert_requests(calls, [(A, True)])
 
     async def test_rotated_key_gets_its_own_attempt_at_an_identical_pin_in_every_translation(self):
         def respond(key, pinned, _request):

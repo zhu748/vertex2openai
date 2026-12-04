@@ -429,10 +429,12 @@ def _candidate_prompt_events(data: dict, boundary: CookieCandidateBoundary, *, p
 
 def _inline_wire_fields(blob: dict, *, responses_output: bool) -> tuple[str, str]:
     mime, data = blob.get("mimeType", ""), blob.get("data", "")
-    if responses_output:
-        # ProtoJSON null on these optional scalars is absence. A genuine
-        # payload remains unsupported even without its MIME; don't render it.
-        mime, data = "" if mime is None else mime, "" if data is None else data
+    # A private Blob stub with no bytes is not media and must not invalidate
+    # a signed sibling. Keep the existing policy for genuine bytes without MIME.
+    if data is None:
+        data = ""
+    if mime is None and (data == "" or responses_output):
+        mime = ""
     if not isinstance(mime, str) or not isinstance(data, str):
         raise IncompleteResponseError("上游 inlineData 的 mimeType / data 必须是字符串。")
     if responses_output and data:

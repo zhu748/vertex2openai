@@ -63,7 +63,15 @@ class NativeCookieCandidateGroups(NativeSDKHarness):
             with self.subTest(channel=channel, stream=stream, parts=len(parts)):
                 await self._assert_sdk_parallel_followup(channel, stream, parts)
 
-    async def _assert_sdk_parallel_followup(self, channel, stream, parts):
+    async def test_empty_nullable_blob_projection_does_not_discard_a_signed_tool_group(self):
+        for stream in (False, True):
+            for blob in ({"mimeType": None, "data": None}, {"mimeType": "image/png", "data": None},
+                         {"mimeType": None, "data": ""}):
+                with self.subTest(stream=stream, blob=blob):
+                    source = [PARTS[0], {**LEADER, "inlineData": blob}, FOLLOWER, EMPTY]
+                    await self._assert_sdk_parallel_followup("web_proxy", stream, PARTS, source_parts=source)
+
+    async def _assert_sdk_parallel_followup(self, channel, stream, parts, *, source_parts=None):
         self.channel = channel
         studio = channel == "web_proxy"
         observed, called, sent = [], [], []
@@ -78,7 +86,8 @@ class NativeCookieCandidateGroups(NativeSDKHarness):
             called.append("two")
             return "red"
 
-        head = candidate(parts) if stream else candidate(parts, finishReason="STOP")
+        source_parts = parts if source_parts is None else source_parts
+        head = candidate(source_parts) if stream else candidate(source_parts, finishReason="STOP")
         result = candidate([{"text": "Blue and red."}], finishReason="STOP")
 
         def provider(request, number):

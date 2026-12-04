@@ -76,7 +76,7 @@ class SystemRoutesTests(unittest.IsolatedAsyncioTestCase):
                             })
                         else:
                             self.assertEqual(response.content, b"")
-                        raw.assert_called_once_with("proxy_urls")
+                        raw.assert_called_once_with("proxy_urls", fallback_key="proxy_url")
                         channel.assert_called_once()
                         self.assertTrue(channel.call_args.kwargs.get("committed", True))
 

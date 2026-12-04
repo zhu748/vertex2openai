@@ -10,7 +10,7 @@ import httpx
 from image_client_pool import ImageClientPool
 from media_tasks import check_media_budget
 from proxy_tls import build_httpx_proxy
-from runtime_state import app_state, get_effective_proxy_url, get_effective_proxy_urls
+from runtime_state import app_state, get_effective_proxy_urls
 
 try:
     from PIL import Image, ImageOps
@@ -255,8 +255,7 @@ def fetch_remote_image(url: str, timeout: float = 10.0) -> Optional[Tuple[bytes,
     usage = current_proxy_usage.get()
     chain = getattr(usage, "route", None) if usage else None
     if chain is None:
-        candidates = get_effective_proxy_urls() or [get_effective_proxy_url()]
-        chain = ProxyChain(candidates=candidates)
+        chain = ProxyChain(candidates=get_effective_proxy_urls())
     deadline = time.monotonic() + min(timeout, check_media_budget())
     try:
         return chain.run_sync(lambda raw, resolved: _fetch_remote_image_once(url, timeout, resolved, deadline=deadline))

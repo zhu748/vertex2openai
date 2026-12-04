@@ -44,7 +44,7 @@ def test_waiting_parse_cannot_expose_or_publish_a_mismatched_pair(monkeypatch, t
 
 def test_parse_failure_never_caches_a_previous_result_under_the_invalid_input(monkeypatch):
     raw = ["http://last-good.invalid:8304"]
-    monkeypatch.setattr(runtime_state.app_state, "get_raw_stored_setting", lambda _: raw)
+    monkeypatch.setattr(runtime_state.app_state, "get_raw_stored_setting", lambda _, **kw: raw)
     assert runtime_state.get_effective_proxy_urls() == list(raw)
     raw = '{"iceServers":'
     for _ in range(2):
@@ -54,7 +54,7 @@ def test_parse_failure_never_caches_a_previous_result_under_the_invalid_input(mo
 
 def test_cache_owns_immutable_input_and_returns_independent_lists(monkeypatch):
     raw = ["http://mutable.invalid:8305"]
-    monkeypatch.setattr(runtime_state.app_state, "get_raw_stored_setting", lambda _: raw)
+    monkeypatch.setattr(runtime_state.app_state, "get_raw_stored_setting", lambda _, **kw: raw)
     saved = runtime_state.get_effective_proxy_urls()
     saved.clear()
     assert runtime_state.get_effective_proxy_urls() == raw
@@ -66,7 +66,7 @@ def test_cache_owns_immutable_input_and_returns_independent_lists(monkeypatch):
 def test_structured_imports_continue_to_follow_their_current_value(monkeypatch, as_list):
     record = {"type": "http", "host": "structured.invalid", "port": 8307}
     raw = [record] if as_list else record
-    monkeypatch.setattr(runtime_state.app_state, "get_raw_stored_setting", lambda _: raw)
+    monkeypatch.setattr(runtime_state.app_state, "get_raw_stored_setting", lambda _, **kw: raw)
     assert runtime_state.get_effective_proxy_urls() == ["http://structured.invalid:8307"]
     record["port"] = 8308
     assert runtime_state.get_effective_proxy_urls() == ["http://structured.invalid:8308"]

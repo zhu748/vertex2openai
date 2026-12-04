@@ -160,6 +160,10 @@ def is_auth_or_billing_error(error: object) -> bool:
     code = error_status(error)
     if code in (401, 403):
         return True
+    if code is not None and is_retryable_status(code):
+        # A transient status does not implicate a credential just because the
+        # explanatory message mentions authentication or billing.
+        return False
     low = str(error).lower()
     return any(marker in low for marker in AUTH_OR_BILLING_MARKERS)
 

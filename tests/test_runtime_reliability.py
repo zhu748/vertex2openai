@@ -439,7 +439,7 @@ class ImageFetchTests(unittest.TestCase):
         with mock.patch.object(image_processing.httpx, "Client", return_value=client), \
              mock.patch.object(image_processing, "_is_blocked_host", return_value=False), \
              mock.patch.object(image_processing, "_public_image_addresses", return_value=["93.184.216.34"]), \
-             mock.patch.object(image_processing, "get_effective_proxy_url", return_value=""), \
+             mock.patch.object(image_processing, "get_effective_proxy_urls", return_value=[]), \
              mock.patch.object(image_processing, "MAX_REMOTE_IMAGE_BYTES", 64 * 1024):
             self.assertIsNone(image_processing.fetch_remote_image("https://example.test/image"))
         self.assertEqual(len(read), 2)

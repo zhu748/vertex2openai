@@ -99,6 +99,19 @@ class TestFailedBodyRoute(NativeSDKHarness):
         self.assertEqual((await self.set_capture(False)).status_code, 200)
         self.assertEqual((await self.client.get(base + "/raw-body")).status_code, 404)
 
+    async def test_default_single_data_chunk_is_retained_and_exported_without_copying(self):
+        self.assertEqual((await self.set_capture(True)).status_code, 200)
+        self.channel = "api_key"
+        path = "/v1beta/models/gemini-2.5-flash:generateContent"
+        body = BODY.replace(b'"compress"', b'"offline_tool"') + b" " * 16384
+        async with self.provider(lambda *_: httpx.Response(400, json=ERROR)) as calls:
+            failed = await self.client.post(path, content=body, headers={"content-type": "application/json",
+                                                                         "x-goog-api-key": "test-key"})
+            self.assertEqual((failed.status_code, [r.content for r in calls]), (400, [body]))
+        trace_id = failed.headers["x-trace-id"]
+        self.assertTrue(self.store.get(trace_id) is body)
+        await self.check_export(failed, True, body)
+
     async def test_whole_json_error_still_exports_with_only_error_inspection_enabled(self):
         self.channel = "api_key"
         self.assertEqual((await self.set_capture(True)).status_code, 200)
@@ -273,6 +286,31 @@ def test_bounds_and_incomplete_capture():
     store.set_enabled(True)
     store.finish("stale", failed=True)
     assert store.get("stale") is None
+
+
+def test_multipart_capture_copies_mutable_data_and_snapshots_only_complete_failures():
+    original = b"one offline fixture"
+    for wrap in (bytes, bytearray, memoryview):
+        store = FailedRequestBodies()
+        store.set_enabled(True)
+        assert store.begin("input", "")
+        backing = bytearray(original)
+        first = wrap(backing)
+        store.feed("input", b"", final=False)
+        store.feed("input", first, final=False)
+        backing[:] = b"X" * len(original)
+        if isinstance(first, bytearray):
+            first[:] = b"Y" * len(first)
+        for part in (b"", bytearray(b"!"), b""):
+            store.feed("input", part, final=False)
+            if isinstance(part, bytearray):
+                part[0] = ord("?")
+        assert store.get("input") is None
+        store.feed("input", b"", final=True)
+        store.feed("input", b"ignored", final=True)
+        store.finish("input", failed=True)
+        assert store.get("input") == original + b"!"
+        assert type(store.get("input")) is bytes
 
 
 def test_capture_only_sse_error_does_not_echo_private_diagnostic_text():

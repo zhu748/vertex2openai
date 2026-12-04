@@ -599,8 +599,10 @@ class AppState:
         with self._lock:
             return {key: self._setting_from(self._committed, key) for key in keys}
 
-    def get_raw_stored_setting(self, key: str, default=None):
-        """只取**用户在控制台持久化保存过**的原始值，不做任何回退。
+    def get_raw_stored_setting(self, key: str, default=None, *, fallback_key: str | None = None):
+        """只取**用户在控制台持久化保存过**的原始值。
+
+        指定旧字段时，仅在新值缺失或为 None 时，从同一已提交版本读取旧值。
 
         与 get_setting 的区别：get_setting 在“从未保存过”时会落回
         DEFAULT_SETTINGS（其初始值可能来自环境变量），无法区分
@@ -610,9 +612,11 @@ class AppState:
         """
         with self._lock:
             stored = self._committed.get("settings")
-            if isinstance(stored, dict) and key in stored:
-                return copy.deepcopy(stored[key])
-            return default
+            if not isinstance(stored, dict):
+                return default
+            if fallback_key is not None and stored.get(key) is None:
+                key = fallback_key
+            return copy.deepcopy(stored[key]) if key in stored else default
 
     def update_settings(self, patch: dict, *, expected=None) -> dict:
         """合并更新设置，只接受已知键，返回更新后的完整设置。"""
@@ -824,9 +828,7 @@ def get_effective_proxy_url() -> str:
 
 def get_effective_proxy_urls() -> list[str]:
     """Ordered global candidates; a saved empty list explicitly restores direct access."""
-    stored = app_state.get_raw_stored_setting("proxy_urls")
-    if stored is None:
-        stored = app_state.get_raw_stored_setting("proxy_url")
+    stored = app_state.get_raw_stored_setting("proxy_urls", fallback_key="proxy_url")
     if stored is None:
         stored = app_config.PROXY_URLS if app_config.PROXY_URLS is not None else app_config.PROXY_URL
     return _cached_parse_proxy_list(stored)

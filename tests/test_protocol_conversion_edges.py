@@ -279,6 +279,19 @@ class FileReferenceTests(unittest.TestCase):
                 self.assertEqual(process_gemini_response_to_openai_dict(source, "model")["choices"][0]["message"]["content"], expected)
                 self.assertEqual(_build_chunk_payload(source, "model", "id")["choices"][0]["delta"]["content"], expected)
 
+    def test_empty_optional_blob_scalars_are_absent_but_bad_types_are_still_invalid(self):
+        for preserve in (False, True):
+            def parse(blob):
+                return list(extract_events(wire({"text": "normal", "inlineData": blob}), preserve_parts=preserve))
+            for empty in ({"mimeType": None}, {"data": None}, {"mimeType": None, "data": ""},
+                          {"mimeType": "image/png", "data": None}):
+                with self.subTest(preserve=preserve, empty=empty):
+                    self.assertEqual(parse(empty), parse({}))
+            for invalid in ({"mimeType": None, "data": "AQI="}, {"mimeType": 0, "data": None},
+                            {"mimeType": None, "data": []}, {"mimeType": "image/png", "data": False}):
+                with self.subTest(preserve=preserve, invalid=invalid), self.assertRaises(IncompleteResponseError):
+                    parse(invalid)
+
     def test_invalid_file_fields_fail_but_empty_proto_defaults_do_not(self):
         for data in ({"fileUri": 3}, {"fileUri": "https://example.test", "mimeType": []}):
             with self.subTest(data=data), self.assertRaises(IncompleteResponseError):
