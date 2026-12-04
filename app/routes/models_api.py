@@ -85,24 +85,35 @@ async def retrieve_model(model_id: str, fastapi_request: Request,
         raise ClaudeAPIError(claude_error(
             404, "not_found_error", f"model: {model_id} not found"))
 
-    for entry in await openai_model_entries(express_key_manager_instance):
-        if entry.get("id") == model_id:
-            return entry
+    if entries := await openai_model_entries(express_key_manager_instance, model_id=model_id):
+        return entries[0]
     raise HTTPException(
         status_code=404,
         detail=f"The model '{model_id}' does not exist or you do not have access to it.")
 
 
-async def openai_model_entries(express_key_manager_instance) -> list[dict]:
+async def openai_model_entries(express_key_manager_instance, *, model_id: str | None = None) -> list[dict]:
     """OpenAI 格式模型目录（列表 /v1/models 与检索 /v1/models/{id} 共用）。"""
     availability = CatalogAvailability.read(app_state, express_key_manager_instance)
     if not availability.has_translated_route:
         return []
     raw_models = await get_express_models()
 
+    if model_id is not None:
+        # Published variants retain the exact configured root and only append
+        # suffixes. Keep potential owners in catalog order; a prefix alone
+        # neither establishes eligibility nor makes an ID a published alias.
+        raw_models = [root for root in raw_models if model_id.startswith(root)]
+        if not raw_models:
+            return []
+
     roots: dict[str, str] = {}
     for root, variant in translated_variants(raw_models, availability, app_state.get_settings()):
-        roots.setdefault(variant, root)
+        if model_id is None:
+            roots.setdefault(variant, root)
+        elif variant == model_id:
+            roots[variant] = root
+            break  # same first owner as the full list's setdefault
     created = int(time.time())
     return [{"id": variant, "object": "model", "created": created, "owned_by": "google",
              "permission": [], "root": roots[variant], "parent": None} for variant in sorted(roots)]

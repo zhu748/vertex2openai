@@ -56,6 +56,7 @@ from catalog_availability import CatalogAvailability, NativeMethods
 from catalog_pagination import CatalogPageError, gemini_model_page
 from protocol_errors import NativeAPIError as NativeAPIError, native_error as _native_error
 from express_fingerprint import sdk_label
+from native_sdk_view import escape_sdk_json
 from logger import stats
 from native_thinking import forced_native_generation, native_generation_fields, rewrite_native_generation
 from model_loader import get_express_models
@@ -189,7 +190,12 @@ async def _run_express_sse(request: Request, action: str, operation: Callable) -
         code = result.status_code if result.status_code >= 400 else 502
         return _native_error(code, f"上游返回非 SSE 响应（HTTP {result.status_code}）。").body
 
-    return await prepare_sse(execute, request, error_body, stats.add_error,
+    # Only the slow path emits this JSON inside SSE; a fast HTTP error stays raw.
+    def stream_error(result):
+        body = error_body(result)
+        return escape_sdk_json(body) if _sdk_native_data_only_view(request) else body
+
+    return await prepare_sse(execute, request, stream_error, stats.add_error,
                              error_first=_python_sdk_error_first(request), setup_deadline_message=setup_deadline_message,
                              setup_connection=ClientConnection.for_request(request))
 

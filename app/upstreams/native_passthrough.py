@@ -11,9 +11,8 @@ import asyncio
 import codecs
 import hashlib
 import json
-import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, AsyncIterator, Iterable, Optional
@@ -30,8 +29,10 @@ from starlette.background import BackgroundTasks
 from starlette.requests import ClientDisconnect
 from request_connection import ClientConnection
 from replay_event import ReplayEvent, data_only_frame
+from native_sdk_view import escape_sdk_json, sdk_native_data_only_view as _sdk_native_data_only_view
 
 import config as app_config
+from retry_policy import retry_after_seconds
 from retry_policy import advisory_fits, get_retry_settings, is_retryable_exception, is_retryable_status, note_retry_deadline
 from retry_policy import response_requests_delay, response_retry_after, retry_delay as _retry_delay, wait_for_retry as _wait_for_retry
 from protocol_errors import NativeAPIError as NativeAPIError, google_status_detail, native_error as _native_error
@@ -76,15 +77,6 @@ from upstreams.native_catalog import (
 _PROMPT_BLOCK_REASONS = frozenset(reason.value for reason in BlockedReason
                                   if reason is not BlockedReason.BLOCKED_REASON_UNSPECIFIED)
 _UPSTREAM_TIMEOUT = httpx.Timeout(connect=30.0, read=600.0, write=60.0, pool=10.0)
-# Only the audited Python SDK version and its emitted chat/AFC usage labels.
-# This selects a reader format, not an identity or a server SDK version.
-_PINNED_PYTHON_SDK_LABEL = "google-genai-sdk/2.31.0"
-_DATA_ONLY_PYTHON_SDK_USAGE_LABELS = frozenset(
-    f"{_PINNED_PYTHON_SDK_LABEL}{suffix}" for suffix in ("+chat", "+afc", "+afc+chat")
-)
-_DATA_ONLY_PYTHON_SDK_LABELS = _DATA_ONLY_PYTHON_SDK_USAGE_LABELS | {_PINNED_PYTHON_SDK_LABEL}
-_PYTHON_RUNTIME_LABEL = re.compile(r"gl-python/[0-9]+\.[0-9]+\.[0-9]+(?:(?:a|b|rc)[0-9]+)?\+?")
-
 
 def _looks_like_pin_failure(status_code: int, body: bytes) -> bool:
     """仅项目/模型权限错误允许切回裸模型路径，复用 SDK 判据。"""
@@ -183,6 +175,12 @@ def _asgi_media_type(upstream: httpx.Response, default: str) -> str:
     # HTTPX may have decoded a quoted parameter as UTF-8 (or fallen back to
     # Latin-1 based on an unrelated header). Only reverse its chosen codec.
     return media_type.encode(upstream.headers.encoding).decode("latin-1")
+
+
+def _asgi_retry_after(headers: Mapping[str, str]) -> dict[str, str]:
+    """Project only a usable hint at egress; attempt and backoff own the original value."""
+    value = headers.get("retry-after")
+    return {"retry-after": value} if value is not None and retry_after_seconds(value) is not None else {}
 
 
 async def _buffered_upstream_result(upstream: httpx.Response) -> tuple:
@@ -526,7 +524,7 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
                 # Recheck after the diagnostic read and close: all of it spends
                 # the same budget. Preserve the actual status/body/advisory.
                 return Response(content=last_error_body, status_code=last_error_status, media_type=ctype,
-                                headers=last_error_headers)
+                                headers=_asgi_retry_after(last_error_headers))
             wait = _retry_delay(hint, backoff_seconds, key_attempts, jitter_seconds, identity_rotates=False)
             print(f"⚠️ [Gemini 透传] 上游 HTTP {upstream.status_code}，"
                   f"{wait:.1f}s 后重试（{key_attempts + 1}/{retry_max}，单 Key 同样适用）。")
@@ -578,13 +576,13 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
         if status < 400:
             _record_buffered_outcome(model, action, started_at, status, ctype, body)
         return Response(content=body, status_code=status, media_type=ctype,
-                        headers=headers or None)
+                        headers=_asgi_retry_after(headers))
 
     return Response(
         content=last_error_body or _native_error(last_error_status, "Upstream unreachable").body,
         status_code=last_error_status,
         media_type="application/json",
-        headers=last_error_headers or None,
+        headers=_asgi_retry_after(last_error_headers),
     )
 
 
@@ -1000,7 +998,7 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
                     if data_only:
                         # Here the original event has already passed validation.
                         # Preserve a transport write even for control-only events.
-                        item = data_only_frame(item) or GEMINI_HEARTBEAT_FRAME.encode()
+                        item = escape_sdk_json(data_only_frame(item)) or GEMINI_HEARTBEAT_FRAME.encode()
                     total += len(item)
                     yield item
             completed = True
@@ -1027,6 +1025,8 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
                 error_frame = _sdk_native_provider_error_frame(body, 0, len(body))
             else:
                 error_frame = b"data: " + body + b"\n\n"
+            if data_only:
+                error_frame = escape_sdk_json(error_frame)
         finally:
             if events:
                 with anyio.CancelScope(shield=True):
@@ -1078,8 +1078,7 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
             await _close_upstream(upstream)
 
     media_type = _asgi_media_type(upstream, "text/event-stream")
-    passthrough = {k: v for k, v in upstream.headers.items()
-                   if k.lower() == "retry-after"}
+    passthrough = _asgi_retry_after(upstream.headers)
     if keepalive:
         passthrough.update(SSE_NO_BUFFER_HEADERS)
     body = _relay()
@@ -1209,15 +1208,6 @@ def native_replay_fingerprint(model: str, action: str, query: str, payload: byte
          hashlib.sha256(payload).hexdigest()], sort_keys=True,
         ensure_ascii=False, separators=(",", ":"))
 
-
-def _sdk_native_data_only_view(request: Request, *, usage_labels_only: bool = False) -> bool:
-    accepted = _DATA_ONLY_PYTHON_SDK_USAGE_LABELS if usage_labels_only else _DATA_ONLY_PYTHON_SDK_LABELS
-    headers = getattr(request, "headers", {})
-    for name in ("x-goog-api-client", "user-agent"):
-        labels = headers.get(name, "").split()
-        if not accepted.isdisjoint(labels) and any(_PYTHON_RUNTIME_LABEL.fullmatch(label) for label in labels):
-            return True
-    return False
 
 
 async def _resumable_native(request: Request, api_key: str, model: str, action: str, query: str, payload: bytes,
@@ -1362,8 +1352,8 @@ async def _resumable_native(request: Request, api_key: str, model: str, action: 
                 raw = frame.encode()
                 # Numbering a relay-generated terminal adds only the id line.
                 start = raw.index(b"\ndata: ") + len(b"\ndata: ")
-                return _sdk_native_provider_error_frame(raw, start, len(raw) - 2)
-            return data_only_frame(frame)
+                return escape_sdk_json(_sdk_native_provider_error_frame(raw, start, len(raw) - 2))
+            return escape_sdk_json(data_only_frame(frame))
 
         return ReplayStreamResponse(request, buf, start, headers=headers, heartbeat_frame=GEMINI_HEARTBEAT_FRAME,
                                     render_frame=render)

@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, patch
 from urllib.parse import quote
 
 import translated_catalog
+from model_catalog import catalog_variant_ids
 from routes import models_api
 from test_schema_contract_fidelity import SchemaRouteHarness
 
@@ -68,3 +69,28 @@ class ScopedModelRetrievalTests(SchemaRouteHarness):
         self.assertEqual(native.status_code, 200, native.text[:240])
         self.assertEqual(native.json()["candidates"][0]["content"]["parts"], [{"text": "Native fixture."}])
         self.assertEqual(len(self.sent), 1)
+
+    async def test_openai_exact_lookup_expands_only_possible_owners(self):
+        alias = MODEL + "-search"
+        unrelated = [f"other-{index}" for index in range(32)]
+        for owners in ([MODEL, alias], [alias, MODEL]):
+            self.openai_catalog.return_value = [*unrelated, *owners, *unrelated]
+            with self.subTest(owners=owners), patch("routes.models_api.time.time", return_value=123):
+                listed = (await self.client.get("/v1/models")).json()["data"]
+                expected = next(row for row in listed if row["id"] == alias)
+                self.assertEqual(expected["root"], owners[0])
+                with patch.object(translated_catalog, "catalog_variant_ids", wraps=catalog_variant_ids) as expand:
+                    response = await self.client.get("/v1/models/" + alias)
+                self.assertEqual((response.status_code, response.json()), (200, expected))
+                self.assertEqual([call.args[0] for call in expand.call_args_list], [owners[0]])
+
+        # A prefix alone cannot authorize a variant. With no possible root,
+        # don't copy the full settings tree just to discover the same miss.
+        with patch.object(translated_catalog, "catalog_variant_ids", wraps=catalog_variant_ids) as expand:
+            response = await self.client.get("/v1/models/" + MODEL + "-not-a-variant")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual([call.args[0] for call in expand.call_args_list], [MODEL])
+        with patch.object(models_api.app_state, "get_settings", side_effect=AssertionError("unrelated settings")):
+            response = await self.client.get("/v1/models/absent")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(self.sent, [])

@@ -49,6 +49,7 @@ from protojson import int32_value, standard_base64
 from request_connection import ClientConnection
 from request_tracking import configure as track_configure
 from request_tracking import current_trace
+from native_sdk_view import escape_sdk_json, sdk_native_data_only_view
 from native_thinking import native_destination_fields, native_generation_fields
 from response_validation import IncompleteResponseError, PendingMetadataGate
 from resumable import request_timeout_seconds
@@ -996,6 +997,8 @@ async def _handle_native_request_impl(fastapi_request: Request, model: str, acti
           f"{'SSE' if use_sse and is_stream else 'JSON'} | 协议转码")
 
     if is_stream:
+        sdk_view = use_sse and sdk_native_data_only_view(fastapi_request)
+
         async def stream():
             assembler = NativeAssembler(
                 requested_model or model, retain_parts=False,
@@ -1011,12 +1014,17 @@ async def _handle_native_request_impl(fastapi_request: Request, model: str, acti
                     first = False
                 if not fragmented:
                     # Keep smaller candidate groups as one text frame.
-                    yield prefix.decode("ascii") + json.dumps(payload, ensure_ascii=False) + suffix.decode("ascii")
+                    frame = prefix.decode("ascii") + json.dumps(payload, ensure_ascii=False) + suffix.decode("ascii")
+                    if sdk_view:
+                        frame = escape_sdk_json(frame)
+                    yield frame
                     return
                 yield prefix
                 # These are byte fragments of ONE SSE event/array element.
                 # Never turn an inlineData string into multiple model Parts.
-                yield from iter_json_bytes(payload)
+                # iter_json_bytes encodes whole character slices, not split UTF-8.
+                fragments = iter_json_bytes(payload)
+                yield from map(escape_sdk_json, fragments) if sdk_view else fragments
                 yield suffix
 
             yield GEMINI_HEARTBEAT_FRAME if use_sse else "["
