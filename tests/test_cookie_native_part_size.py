@@ -5,6 +5,8 @@ import io
 import json
 import random
 import unittest
+import weakref
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -35,6 +37,33 @@ class CookieNativePartSizeTests(unittest.TestCase):
                 }}}
                 self.assertEqual(cookie_native._part_json_size(part), _wire_size(part))
 
+    def test_ascii_tool_batch_is_charged_without_an_encoded_copy(self):
+        # Observe the encoder result, not the application values. Non-ASCII
+        # text (including invalid surrogates) must still take strict UTF-8.
+        dumps = json.dumps
+        encoded = []
+
+        class ObservedJSON(str):
+            def encode(self, encoding="utf-8", errors="strict"):
+                encoded.append(self.isascii())
+                return super().encode(encoding, errors)
+
+        lead = {"functionCall": {"name": "catalog", "args": {"paths": ["src/notes"] * 8000}},
+                "thoughtSignature": "AQI="}
+        sibling = {"functionCall": {"id": "b", "name": "report", "args": {"summary": '"\n' * 40000}}}
+        parts = [lead, sibling]
+        wire_size = sum(map(_wire_size, parts))
+        with patch.object(cookie_native.json, "dumps", lambda *a, **kw: ObservedJSON(dumps(*a, **kw))):
+            for retain in (True, False):
+                assembler = cookie_native.NativeAssembler("model", retain_parts=retain, max_response_bytes=wire_size)
+                self.assertIs(assembler.feed("native_parts", parts), parts)
+                self.assertEqual(assembler.response_bytes, wire_size)
+            self.assertEqual(encoded, [])
+            self.assertEqual(cookie_native._part_json_size({"text": "茶"}), 15)
+            with self.assertRaises(UnicodeEncodeError):
+                cookie_native._part_json_size({"text": "\ud800"})
+            self.assertEqual(encoded, [False, False])
+
     def test_long_string_subclass_still_uses_its_original_slices(self):
         slices = []
 
@@ -46,6 +75,31 @@ class CookieNativePartSizeTests(unittest.TestCase):
         part = {"text": Report(_REPORT[:_CHUNK_CHARS + 1])}
         self.assertEqual(cookie_native._part_json_size(part), _wire_size(part))
         self.assertEqual(slices, [slice(0, _CHUNK_CHARS), slice(_CHUNK_CHARS, 2 * _CHUNK_CHARS)])
+
+    def test_long_unicode_slice_is_released_before_its_utf8_encoding(self):
+        slices = []
+        dumps = json.dumps
+
+        class Slice(str):
+            pass
+
+        class Report(str):
+            def __getitem__(self, index):
+                value = Slice(super().__getitem__(index))
+                slices.append(weakref.ref(value))
+                return value
+
+        class ObservedJSON(str):
+            def encode(self, encoding="utf-8", errors="strict"):
+                self_test.assertIsNone(slices[-1]())
+                return super().encode(encoding, errors)
+
+        self_test = self
+        part = {"text": Report("说明" * _CHUNK_CHARS)}
+        expected = _wire_size(part)
+        with patch.object(cookie_native.json, "dumps", lambda *a, **kw: ObservedJSON(dumps(*a, **kw))):
+            self.assertEqual(cookie_native._part_json_size(part), expected)
+        self.assertEqual(len(slices), 2)
 
     def test_real_png_keeps_the_exact_cumulative_budget_and_part_identity(self):
         # Local deterministic pixels produce a valid PNG whose base64 crosses the cutoff.

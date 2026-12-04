@@ -8,6 +8,7 @@ from google import genai
 from google.genai import errors, types
 
 from catalog_availability import CatalogAvailability
+import claude_protocol
 from main import app
 import model_catalog
 from model_catalog import native_catalog_ids
@@ -254,6 +255,27 @@ class CatalogPagination(IsolatedAsyncioTestCase):
                     self.assertEqual((response.status_code, response.json()["error"]["type"]),
                                      (400, "invalid_request_error"))
                     self.assertEqual(built, [])
+
+    async def test_anthropic_aliases_rank_each_reachable_family_once_per_list(self):
+        aliases = claude_protocol.CANONICAL_CLAUDE_MODELS
+        scope = "projects/fixture/locations/global/publishers/google/models/"
+        a, b = (scope + "gemini-4.3-flash-" + suffix for suffix in ("a", "b"))
+        foreign = a.replace("/fixture/", "/other/").replace("4.3", "99")
+        pro, lite, fixed = "gemini-4.3-pro", "gemini-4.3-flash-lite", "gemini-2-flash-fixed"
+        with (patch.object(models_api.app_state, "get_catalog_routing_inputs",
+                           return_value=("web_proxy", False, frozenset({"fixture"}), None)),
+              patch.dict(claude_protocol._CLAUDE_MODEL_ALIASES, {aliases[3]: fixed}),
+              patch.object(claude_protocol, "_pick_family_model", wraps=claude_protocol._pick_family_model) as rank):
+            for first, second in ((a, b), (b, a)):
+                rank.reset_mock()
+                self.raw[:] = [foreign, first, second, pro, lite, fixed]
+                result = await self.anthropic(limit=len(aliases))
+                self.assertEqual(result.status_code, 200, result.text)
+                targets = (pro, first, lite, fixed, first, lite)
+                self.assertEqual([(row["id"], row["display_name"]) for row in result.json()["data"]],
+                                 [(alias, f"Claude 别名 （映射 {target}）") for alias, target in zip(aliases, targets, strict=True)])
+                self.assertEqual([call.args for call in rank.call_args_list],
+                                 [(family, self.raw[1:]) for family in ("opus", "sonnet", "haiku")])
 
     async def test_anthropic_forward_backward_and_empty_page_boundaries(self):
         all_items = (await self.anthropic(limit=1000)).json()["data"]

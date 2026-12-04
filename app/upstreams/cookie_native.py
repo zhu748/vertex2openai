@@ -640,6 +640,12 @@ def _image_part(markdown: str) -> dict:
     return {"text": markdown}
 
 
+def _native_json_size(serialized: str) -> int:
+    # Accept the serialized text, not its original slice: it need not coexist
+    # with the temporary UTF-8 bytes when a non-ASCII chunk is charged.
+    return len(serialized) if serialized.isascii() else len(serialized.encode("utf-8"))
+
+
 def _part_json_size(part: dict) -> int:
     """Measure the existing JSON wire format without copying giant string values.
 
@@ -654,14 +660,17 @@ def _part_json_size(part: dict) -> int:
 
     def shrink(value: str):
         nonlocal extra
-        if isinstance(value, str) and len(value) > chunk_chars:
-            if (type(value) is str and value.isascii()
-                    and '"' not in value and "\\" not in value and value.isprintable()):
-                extra += len(value)
+        if isinstance(value, str):
+            if len(value) > chunk_chars:
+                if (type(value) is str and value.isascii()
+                        and '"' not in value and "\\" not in value and value.isprintable()):
+                    extra += len(value)
+                    return ""
+                for start in range(0, len(value), chunk_chars):
+                    extra += _native_json_size(json.dumps(value[start:start + chunk_chars], ensure_ascii=False)) - 2
                 return ""
-            for start in range(0, len(value), chunk_chars):
-                extra += len(json.dumps(value[start:start + chunk_chars], ensure_ascii=False).encode("utf-8")) - 2
-            return ""
+            if type(value) is str:
+                return value  # A short tool-argument leaf cannot be a container.
         if isinstance(value, dict):
             return {key: shrink(item) for key, item in value.items()}
         if isinstance(value, (list, tuple)):
@@ -669,7 +678,7 @@ def _part_json_size(part: dict) -> int:
         return value
 
     skeleton = shrink(part)
-    return len(json.dumps(skeleton, ensure_ascii=False).encode("utf-8")) + extra
+    return _native_json_size(json.dumps(skeleton, ensure_ascii=False)) + extra
 
 
 class NativeAssembler:

@@ -220,10 +220,10 @@ class RawSampler:
     全量序列化再扔掉）。
 
     留存停止（2026-11 第五轮）：样本只服务「无正文」诊断，正文/工具内容
-    一旦到达，dump 永不触发，而留存会把含巨型 inlineData 的对象（4K
+    一旦到达，继续留存会把含巨型 inlineData 的对象（4K
     单张 30-90MB）钉到函数返回。见到 BODY_EVENT_TYPES 事件即调
-    stop_retaining()：丢弃已存引用且后续只计数不再留存；无正文路径
-    （含「只有思考」）不受影响，样本照常保留。
+    stop_retaining()：丢弃已存引用且后续只计数不再留存。只有隐藏思考时也会
+    停止留存；无正文诊断仍可报告对象数。
     """
 
     def __init__(self, keep: int = 2):
@@ -253,6 +253,8 @@ class RawSampler:
     def dump(self) -> str:
         if self.count == 0:
             return "（上游未返回任何可解析的 JSON 对象）"
+        if not self._head and not self._tail:
+            return f"共 {self.count} 个对象；未保留样本。"
         lines = [f"共 {self.count} 个对象；首尾样本："]
         lines += [f"  ▸ {_summ_obj(o)}" for o in self._head]
         if self._tail:

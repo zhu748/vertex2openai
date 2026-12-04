@@ -4,7 +4,8 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 
 from catalog_availability import CatalogAvailability
 from claude_protocol import (
-    CANONICAL_CLAUDE_MODELS, anthropic_models_payload, is_claude_catalog_alias_target, resolve_claude_model,
+    CANONICAL_CLAUDE_MODELS, anthropic_models_payload, canonical_claude_targets,
+    is_claude_catalog_alias_target, resolve_claude_model,
 )
 from model_capabilities import split_model_alias
 from model_catalog import catalog_id_needs_settings, catalog_variant_ids
@@ -54,9 +55,13 @@ def reachable_alias_candidates(models: list[str], availability: CatalogAvailabil
             and is_claude_catalog_alias_target(model) and availability.supports_translated(model)]
 
 
-def _alias_targets(aliases: Iterable[str], models: list[str], availability: CatalogAvailability) -> dict[str, str]:
+def _alias_targets(models: list[str], availability: CatalogAvailability, alias: str | None = None) -> dict[str, str]:
     candidates = reachable_alias_candidates(models, availability)
-    return {alias: resolve_claude_model(alias, candidates)[1] for alias in aliases} if candidates else {}
+    if not candidates:
+        return {}
+    if alias is None:
+        return canonical_claude_targets(candidates)
+    return {alias: resolve_claude_model(alias, candidates)[1]}
 
 
 async def anthropic_models_data(express_key_manager, *, model_id: str | None = None,
@@ -66,12 +71,12 @@ async def anthropic_models_data(express_key_manager, *, model_id: str | None = N
         return anthropic_models_payload([], [], alias_targets={}, page_query=page_query)
     models = await available_models()
     if model_id is None:
-        targets = _alias_targets(CANONICAL_CLAUDE_MODELS, models, availability)
+        targets = _alias_targets(models, availability)
         variants = [variant for _, variant in translated_variants(models, availability, app_state.get_settings())]
     elif model_id in CANONICAL_CLAUDE_MODELS:
         # Only a reachable chat target publishes this alias, even if a raw
         # catalog row has the same name. Never fall back to that raw row.
-        targets = _alias_targets((model_id,), models, availability)
+        targets = _alias_targets(models, availability, model_id)
         variants = []
     else:
         targets = {}

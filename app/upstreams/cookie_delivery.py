@@ -105,7 +105,7 @@ _THINKING_RUNAWAY_HINT = (
     "仅凭没有正文无法判断思考档位是否过高。请核对请求详情里的结束原因和思考档位："
     "“跟随请求”时才可能采用前端的 reasoning_effort；“强制用上方档位”会忽略它。"
 )
-_NO_BODY_HINT = "可能被安全策略拦截或接口行为变化；原始响应样本已写入运行日志，可到大盘“运行日志”页查看。"
+_NO_BODY_HINT = "详情见控制台“运行日志”；未保留响应样本时只显示诊断信息。"
 
 
 def _choice_frame(gen: "CookieGeneration", **delta: Any) -> str:
@@ -516,11 +516,11 @@ async def _collect_full_response(
                 # 无正文：给出可见的诊断信息，而不是静默空回复
                 detail = _no_body_detail(finish_raw, blocked_msg)
                 print(
-                    f"🔎 [Studio 诊断] 生图无正文（{detail}）。原始响应样本：\n{sampler.dump()}"
+                    f"🔎 [Studio 诊断] 生图无正文（{detail}）：\n{sampler.dump()}"
                 )
                 return {
                     "kind": "error",
-                    "message": f"上游未返回图片/正文（{detail}）。已在日志记录原始响应样本。",
+                    "message": f"上游未返回图片/正文（{detail}）。{_NO_BODY_HINT}",
                 }
 
             require_finish_reason(finish_raw)
@@ -1071,7 +1071,7 @@ async def _finalize_cookie_stream(gen: "CookieGeneration", st: _StreamAttemptSta
         print(
             f"❌ [Studio] {gen.base_model_name} | 上游{desc}（{detail}）"
         )
-        print(f"🔎 [Studio 诊断] 原始响应样本：\n{st.sampler.dump()}")
+        print(f"🔎 [Studio 诊断]\n{st.sampler.dump()}")
         usage_prefix = notice  # Same logical content as the whole-response diagnostic.
         usage_meta = st.refusal_usage()
         yield _choice_frame(gen, content=f"\n{notice}")
@@ -1429,7 +1429,7 @@ def _assemble_whole_response(gen: "CookieGeneration", st: _WholeBodyState) -> "R
         print(
             f"❌ [Studio] {gen.base_model_name} | 上游{desc}（{detail}）| {elapsed:.1f}s"
         )
-        print(f"🔎 [Studio 诊断] 原始响应样本：\n{st.sampler.dump()}")
+        print(f"🔎 [Studio 诊断]\n{st.sampler.dump()}")
         st.full_text = notice
 
     usage = _final_usage(st.usage_meta, gen.request_obj, st.full_text, st.reasoning_text)

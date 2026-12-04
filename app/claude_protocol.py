@@ -35,8 +35,9 @@ import json
 import math
 import re
 import secrets
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import date
+from functools import cache
 from typing import Any, Optional
 
 from catalog_pagination import anthropic_model_page
@@ -216,6 +217,24 @@ def _static_claude_target(name: str) -> Optional[str]:
     return _CLAUDE_MODEL_ALIASES.get(name[:-7]) if name.endswith("-latest") else None
 
 
+def _claude_alias_target(lowered: str, available: list[str],
+                        pick_family: Callable[[str], str | None]) -> str:
+    static_hit = _static_claude_target(lowered)
+    if static_hit and (not available or static_hit in available):
+        return static_hit
+    family = "opus" if "opus" in lowered else ("haiku" if "haiku" in lowered else "sonnet")
+    return (pick_family(family) if available else None) or static_hit or _CLAUDE_FAMILY_FALLBACK[family]
+
+
+def canonical_claude_targets(candidates: list[str]) -> dict[str, str]:
+    # Cache only the dynamic ranking over this catalog's ordered, reachable candidates.
+    @cache
+    def pick(family: str) -> str | None:
+        return _pick_family_model(family, candidates)
+
+    return {alias: _claude_alias_target(alias, candidates, pick) for alias in CANONICAL_CLAUDE_MODELS}
+
+
 def resolve_claude_model(raw_model: str, available: Optional[list] = None) -> tuple[str, str]:
     """解析请求模型名 → (display_model, internal_model)。
 
@@ -231,18 +250,8 @@ def resolve_claude_model(raw_model: str, available: Optional[list] = None) -> tu
     if not lowered.startswith("claude"):
         return name, name  # 透传
 
-    static_hit = _static_claude_target(lowered)
-    available = [m for m in (available or []) if isinstance(m, str)]
-    if static_hit and (not available or static_hit in available):
-        return name, static_hit
-
-    family = "opus" if "opus" in lowered else ("haiku" if "haiku" in lowered else "sonnet")
-    if available:
-        dynamic = _pick_family_model(family, available)
-        if dynamic:
-            return name, dynamic
-    # 清单不可用 / 家族未命中：静态映射（若有）优先于家族兜底
-    return name, static_hit or _CLAUDE_FAMILY_FALLBACK[family]
+    models = [m for m in (available or []) if isinstance(m, str)]
+    return name, _claude_alias_target(lowered, models, lambda family: _pick_family_model(family, models))
 
 
 # ============================================================
