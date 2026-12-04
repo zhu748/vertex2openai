@@ -32,7 +32,7 @@ from google.genai import types
 
 # 引入报错重试统计器
 from logger import stats
-from json_encoding import LargeJSONResponse
+from json_encoding import LargeJSONResponse, StructuredCompletion
 from media_tasks import prompt_needs_media_pool, run_media_task
 from message_processing import (
     GIANT_CONTENT_THRESHOLD,
@@ -163,18 +163,6 @@ def _record_usage(resp: Any) -> dict:
     return usage
 
 
-def _resolve_retry_target(
-    current_client: Any, current_model: str, current_fallback: Optional[str], target: Any, *,
-    preserve_wrapper_fallback: bool = True,
-):
-    client, model, fallback = target
-    # Legacy callers lack a route identity. Managed retries use the exact pin
-    # memo instead, since the same facade can select a new legacy project.
-    if preserve_wrapper_fallback and client is current_client and current_model == current_fallback == fallback:
-        model = current_model
-    return client, model, fallback
-
-
 def _failed_pin_key(model: str, pin_route_identity: Optional[Callable[[], object]]) -> str | tuple[object, str]:
     # Compatibility callers without a route identity keep their old path-only behavior.
     return model if pin_route_identity is None else (pin_route_identity(), model)
@@ -232,7 +220,7 @@ def _response_has_giant_content(openai_response_dict: Optional[Dict[str, Any]]) 
     return False
 
 
-async def _fake_stream_retry_target(
+async def _select_sdk_retry_target(
     retry_target_factory: Callable,
     last_error: Optional[Exception],
     client: Any,
@@ -240,28 +228,37 @@ async def _fake_stream_retry_target(
     fallback_model: Optional[str],
     failed_pin_paths: set,
     pin_route_identity: Optional[Callable[[], object]] = None,
-) -> tuple:
-    """假流式重试的目标重选与失败路径记忆（拆分自 gemini_fake_stream_generator）。
-
-    REQ-P1-1：这把 Key 的钉定路径本轮已确认失败，直接改用裸模型名，
-    不再重打已知会失败的 projects/locations 路径。返回
-    (client, model, fallback_model)；无可选目标时抛 last_error。
-    """
+) -> tuple[Any, str, str | None] | None:
+    """Select another route and skip a pin that already failed for that credential."""
     target = _call_retry_factory(retry_target_factory, last_error)
     if inspect.isawaitable(target):
         target = await target
     if target is None:
-        raise last_error or RuntimeError("没有可用的 Express API Key。")
-    client, model, fallback_model = _resolve_retry_target(
-        client, model, fallback_model, target, preserve_wrapper_fallback=pin_route_identity is None,
-    )
+        return None
+    new_client, new_model, new_fallback = target
+    if pin_route_identity is None and new_client is client and model == fallback_model == new_fallback:
+        new_model = model
     if (
-        fallback_model
-        and model != fallback_model
-        and _failed_pin_key(model, pin_route_identity) in failed_pin_paths
+        new_fallback
+        and new_model != new_fallback
+        and _failed_pin_key(new_model, pin_route_identity) in failed_pin_paths
     ):
-        model = fallback_model
-    return client, model, fallback_model
+        new_model = new_fallback
+    return new_client, new_model, new_fallback
+
+
+def _sdk_retry_allowed(error: Exception, request: Any, *, bad_credential: bool,
+                       attempt: int, max_retries: int) -> bool:
+    return (attempt < max_retries and (is_retryable_exception(error) or bad_credential)
+            and advisory_fits(exception_retry_after(error), request))
+
+
+def _sdk_retry_delay(error: Exception, backoff: float, attempt: int, jitter: float, *,
+                     bad_credential: bool) -> float | None:
+    """None means rotate a rejected credential without a delay advisory."""
+    if bad_credential and not advisory_headers(error):
+        return None
+    return exception_retry_delay(error, backoff, attempt, jitter, identity_rotates=False)
 
 
 def _sdk_stream_error_payload(e: Exception) -> str:
@@ -443,17 +440,13 @@ async def gemini_fake_stream_generator(
 
             if retry_pending:
                 if retry_target_factory:
-                    gemini_client_instance, model_for_api_call, fallback_model = (
-                        await _fake_stream_retry_target(
-                            retry_target_factory,
-                            last_error,
-                            gemini_client_instance,
-                            model_for_api_call,
-                            fallback_model,
-                            failed_pin_paths,
-                            pin_route_identity,
-                        )
+                    target = await _select_sdk_retry_target(
+                        retry_target_factory, last_error, gemini_client_instance, model_for_api_call,
+                        fallback_model, failed_pin_paths, pin_route_identity,
                     )
+                    if target is None:
+                        raise last_error or RuntimeError("没有可用的 Express API Key。")
+                    gemini_client_instance, model_for_api_call, fallback_model = target
                 stats.add_retry()
                 retry_pending = False
 
@@ -514,19 +507,14 @@ async def gemini_fake_stream_generator(
                 bad_credential = _warn_bad_credential(
                     credential_describer, e_call, warned_credentials
                 )
-                if (
-                    (is_retryable_exception(e_call) or bad_credential)
-                    and attempt < max_retries
-                    and advisory_fits(exception_retry_after(e_call), fastapi_request)
-                ):
-                    if bad_credential and not advisory_headers(e_call):
+                if _sdk_retry_allowed(e_call, fastapi_request, bad_credential=bad_credential,
+                                      attempt=attempt, max_retries=max_retries):
+                    wait_time = _sdk_retry_delay(e_call, backoff_sec, attempt, jitter_sec, bad_credential=bad_credential)
+                    if wait_time is None:
                         print(
                             f"⚠️ [凭证隔离] 假流式检测到坏凭证（{e_call.__class__.__name__}），跳过退避等待，立即切换下一个 Express Key。"
                         )
                     else:
-                        wait_time = exception_retry_delay(
-                            e_call, backoff_sec, attempt, jitter_sec, identity_rotates=False
-                        )
                         print(
                             f"⚠️ [自动重试] 假流式上游繁忙（{e_call.__class__.__name__}），"
                             f"第 {attempt + 1} 次退避重试，等待 {wait_time} 秒。"
@@ -767,15 +755,13 @@ def _retry_wait_time(
     attempt_started: float,
 ) -> float:
     """可重试失败的退避时长（0.0 = 坏凭证立即切换，对齐上游隔离语义）。"""
-    if bad_credential and not advisory_headers(exc):
+    wait_time = _sdk_retry_delay(exc, backoff_sec, attempt, jitter_sec, bad_credential=bad_credential)
+    if wait_time is None:
         print(
             f"⚠️ [凭证隔离] 检测到坏凭证（{type(exc).__name__}），"
             f"跳过退避等待，立即切换下一个 Express Key。"
         )
         return 0.0
-    # F-5：退避时长改读控制台的 retry_backoff_seconds，原先硬编码
-    # 2**(attempt%4)，控制台设置对真流式完全没作用。
-    wait_time = exception_retry_delay(exc, backoff_sec, attempt, jitter_sec, identity_rotates=False)
     code, _ = extract_upstream_error(exc)
     elapsed = time.monotonic() - attempt_started
     # 首回复超时等有完整中文说明的异常直接展示 message，与 429 重试
@@ -896,26 +882,21 @@ class SDKGeneration:
     async def select_retry_target(self, error: Optional[Exception] = None) -> bool:
         if self.retry_target_factory is None:
             return True
-        target = _call_retry_factory(self.retry_target_factory, error)
-        if inspect.isawaitable(target):
-            target = await target
+        target = await _select_sdk_retry_target(
+            self.retry_target_factory, error, self.current_client, self.model_to_call, self.fallback_model,
+            self.failed_pin_paths, self.pin_route_identity,
+        )
         if target is None:
             return False
-        self.current_client, self.model_to_call, self.fallback_model = (
-            _resolve_retry_target(
-                self.current_client, self.model_to_call, self.fallback_model, target,
-                preserve_wrapper_fallback=self.pin_route_identity is None,
-            )
-        )
-        # REQ-P1-1：这把 Key 的钉定路径本轮已确认失败（404 模型不在该区域 /
-        # 403 项目未开计费）——直接改用裸模型名，不再重打已知会失败的
-        # projects/locations 路径白烧一次上游调用。
-        if (
-            self.fallback_model
-            and self.model_to_call != self.fallback_model
-            and _failed_pin_key(self.model_to_call, self.pin_route_identity) in self.failed_pin_paths
-        ):
-            self.model_to_call = self.fallback_model
+        self.current_client, self.model_to_call, self.fallback_model = target
+        return True
+
+    def retry_without_pin(self, error: Exception) -> bool:
+        fallback = self.fallback_model
+        if not fallback or self.model_to_call == fallback or not _can_immediately_unpin(error):
+            return False
+        self.failed_pin_paths.add(_failed_pin_key(self.model_to_call, self.pin_route_identity))
+        self.model_to_call, self.current_client = _pin_failure_fallback(fallback, error, self.fallback_client)
         return True
 
     async def stream_frames(self) -> AsyncIterator[str]:
@@ -996,7 +977,6 @@ class SDKGeneration:
                     with suppress(Exception):
                         await close()
                 stream_gen_obj = None
-                is_retryable = is_retryable_exception(e_stream_call)
                 # 坏凭证（鉴权失效/欠费）：告警 + 隔离 + 立即切换下一把 Key
                 bad_credential = _warn_bad_credential(
                     self.credential_describer, e_stream_call, self.warned_credentials
@@ -1018,27 +998,17 @@ class SDKGeneration:
                 # location 钉定路径不对 → 退回裸模型名再试一次（仅在还没输出内容时）。
                 # REQ-P1-1：记录失败路径；重选到同一把 Key 时 select_retry_target
                 # 会直接用裸模型名，不会再次走到这里。
-                if (
-                    self.fallback_model
-                    and self.model_to_call != self.fallback_model
-                    and not has_yielded
-                    and _can_immediately_unpin(e_stream_call)
-                ):
-                    self.failed_pin_paths.add(_failed_pin_key(self.model_to_call, self.pin_route_identity))
-                    self.model_to_call, self.current_client = _pin_failure_fallback(
-                        self.fallback_model, e_stream_call, self.fallback_client
-                    )
+                if not has_yielded and self.retry_without_pin(e_stream_call):
                     continue
 
                 # 关键修复：只有在“尚未向客户端输出任何内容”时才重试；
                 # 否则重试会导致整段答案重复输出（前半段 + 完整重发）。
                 # 坏凭证同样必须未输出内容才允许切换（半截答案绝不重发）。
                 if (
-                    (is_retryable or bad_credential)
-                    and not has_yielded
+                    not has_yielded
                     and not target_unavailable
-                    and attempt < max_retries
-                    and advisory_fits(exception_retry_after(e_stream_call), self.fastapi_request)
+                    and _sdk_retry_allowed(e_stream_call, self.fastapi_request, bad_credential=bad_credential,
+                                           attempt=attempt, max_retries=max_retries)
                 ):
                     wait_time = _retry_wait_time(
                         e_stream_call,
@@ -1415,37 +1385,24 @@ class SDKGeneration:
                     400, str(exc), "invalid_request_error"))
             except Exception as e_call:
                 last_error = e_call
-                if (
-                    self.fallback_model
-                    and self.model_to_call != self.fallback_model
-                    and _can_immediately_unpin(e_call)
-                ):
-                    # REQ-P1-1：记录失败路径；重选到同一把 Key 时
-                    # select_retry_target 会直接改用裸模型名，避免重复白烧。
-                    self.failed_pin_paths.add(_failed_pin_key(self.model_to_call, self.pin_route_identity))
-                    self.model_to_call, self.current_client = _pin_failure_fallback(
-                        self.fallback_model, e_call, self.fallback_client
-                    )
+                if self.retry_without_pin(e_call):
                     continue
                 # 坏凭证（鉴权失效/欠费）：告警 + 隔离 + 立即切换下一把 Key
                 bad_credential = _warn_bad_credential(
                     self.credential_describer, e_call, self.warned_credentials
                 )
                 if (
-                    (is_retryable_exception(e_call) or bad_credential)
-                    and not target_unavailable
-                    and attempt < max_retries
-                    and advisory_fits(exception_retry_after(e_call), self.fastapi_request)
+                    not target_unavailable
+                    and _sdk_retry_allowed(e_call, self.fastapi_request, bad_credential=bad_credential,
+                                           attempt=attempt, max_retries=max_retries)
                 ):
-                    if bad_credential and not advisory_headers(e_call):
+                    wait_time = _sdk_retry_delay(e_call, backoff_sec, attempt, jitter_sec, bad_credential=bad_credential)
+                    if wait_time is None:
                         print(
                             f"⚠️ [凭证隔离] 非流式检测到坏凭证（{e_call.__class__.__name__}），"
                             f"跳过退避等待，立即切换下一个 Express Key。"
                         )
                     else:
-                        wait_time = exception_retry_delay(
-                            e_call, backoff_sec, attempt, jitter_sec, identity_rotates=False
-                        )
                         detail = (
                             str(e_call).rstrip("。")
                             if isinstance(e_call, FirstReplyTimeout)
@@ -1491,7 +1448,7 @@ class SDKGeneration:
                 # not assistant text or a reason to reissue the prompt. Do not
                 # process any candidate, prefill, or tool bytes on this path.
                 created = int(time.time())
-                result = JSONResponse(content={
+                result = StructuredCompletion({
                     "id": f"chatcmpl-{created}-{uuid.uuid4().hex[:12]}",
                     "object": "chat.completion", "model": self.request_obj.model, "created": created,
                     "choices": [{"index": 0, "message": {"role": "assistant", "content": None},
@@ -1552,7 +1509,9 @@ class SDKGeneration:
         # Encode giant strings in bounded slices into the final byte buffer;
         # unlike pre-serializing with dumps(), this also avoids its accumulator
         # and the complete JSON-text -> UTF-8 copy.
-        if _response_has_giant_content(openai_response_content):
+        if typed_output:
+            result = StructuredCompletion(openai_response_content)
+        elif _response_has_giant_content(openai_response_content):
             gc.collect()
             result = LargeJSONResponse(content=openai_response_content)
         else:

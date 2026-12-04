@@ -2,10 +2,15 @@
 
 import json
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Literal
 from urllib.parse import quote, unquote
 
 SDKCarrier = Literal["response", "function"]
+_prepared_schemas: ContextVar[dict | None] = ContextVar("prepared_request_schemas", default=None)
+_PREPARED_SCHEMA_COUNT = 8
+_PREPARED_SCHEMA_BYTES = 64 * 1024
 
 
 MAX_SCHEMA_DEPTH = 32
@@ -183,8 +188,7 @@ def preflight_schema_contracts(request: Any) -> None:
     """Reject invalid references and positional items before replay or mixed credential selection."""
     def check(schema, label):
         if isinstance(schema, dict) and _needs_schema_preflight(schema):
-            validate_json_schema(schema, label=label)
-            sanitize_for_gemini(schema, label=label)
+            prepare_request_schema(schema, label=label, validate=True)
 
     _validate_choice_name(request)
     fmt = request.response_format or {}
@@ -218,9 +222,8 @@ def validate_request_schemas(request: Any, *, sdk: bool = False) -> None:
         validate_tool_strict(function.get("strict"), f"tools[{index}].function.strict")
         parameters = function.get("parameters")
         if parameters is not None:
-            validate_json_schema(parameters, label=f"tools[{index}].function.parameters")
-            sanitize_for_gemini(parameters, label=f"tools[{index}].function.parameters",
-                                sdk_carrier="function" if sdk else None)
+            prepare_request_schema(parameters, label=f"tools[{index}].function.parameters", validate=True,
+                                   sdk_carrier="function" if sdk else None)
 
     response_format = getattr(request, "response_format", None)
     if isinstance(response_format, dict) and response_format.get("type") == "json_schema":
@@ -228,8 +231,8 @@ def validate_request_schemas(request: Any, *, sdk: bool = False) -> None:
         if not isinstance(json_schema, dict):
             raise SchemaValidationError("response_format.json_schema must be an object")
         schema = json_schema.get("schema")
-        validate_json_schema(schema, label="response_format.json_schema.schema")
-        sanitize_for_gemini(schema, label="response_format.json_schema.schema", sdk_carrier="response" if sdk else None)
+        prepare_request_schema(schema, label="response_format.json_schema.schema", validate=True,
+                               sdk_carrier="response" if sdk else None)
 
 
 def _any_value_schema(description: str | None = None) -> dict:
@@ -536,12 +539,47 @@ def _resolve_schema_references(schema: dict) -> dict:
     return expand(schema, 0, set())
 
 
-def sanitize_for_gemini(schema: Any, *, label: str = "schema", sdk_carrier: SDKCarrier | None = None) -> Any:
-    """Convert OpenAI schemas without mutating input or weakening refs/unions."""
+def _normalize_schema(schema: Any, label: str, sdk_carrier: SDKCarrier | None) -> tuple[Any, int]:
     if isinstance(schema, dict):
         schema = _resolve_schema_references(schema)
     result = _sanitize_node(schema, 0, _ExpansionBudget(), label, sdk_carrier)
     # Include structural overhead/expanded unconstrained nodes in the final cap.
-    if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > MAX_SCHEMA_SERIALIZED_BYTES:
+    size = len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+    if size > MAX_SCHEMA_SERIALIZED_BYTES:
         raise SchemaValidationError("Schema 转换结果超过字节上限。")
-    return result
+    return result, size
+
+
+def sanitize_for_gemini(schema: Any, *, label: str = "schema", sdk_carrier: SDKCarrier | None = None) -> Any:
+    """Convert OpenAI schemas without mutating input or weakening refs/unions."""
+    return _normalize_schema(schema, label, sdk_carrier)[0]
+
+
+@contextmanager
+def request_schema_scope():
+    token = _prepared_schemas.set({})
+    try:
+        yield
+    finally:
+        _prepared_schemas.reset(token)
+
+
+def prepare_request_schema(schema: Any, *, label: str = "schema", sdk_carrier: SDKCarrier | None = None,
+                           validate: bool = False, strip_dialect: bool = False) -> Any:
+    """Reuse a small, validated result for the same input schema and carrier."""
+    if strip_dialect and isinstance(schema, dict) and "$schema" in schema:
+        schema = {key: value for key, value in schema.items() if key != "$schema"}
+    cache = _prepared_schemas.get()
+    key = (id(schema), sdk_carrier)
+    if cache is not None:
+        # A builder takes exclusive ownership of the normalized tree.
+        saved = cache.get(key) if validate else cache.pop(key, None)
+        if saved is not None:
+            return saved[1]
+    if validate:
+        validate_json_schema(schema, label=label)
+    normalized, size = _normalize_schema(schema, label, sdk_carrier)
+    if validate and cache is not None and len(cache) < _PREPARED_SCHEMA_COUNT and size <= _PREPARED_SCHEMA_BYTES:
+        # Keep the input alive so Python cannot reuse its identity in this scope.
+        cache[key] = (schema, normalized)
+    return normalized

@@ -28,7 +28,7 @@ import model_loader
 import resumable
 from logger import ProxyStats
 from models import OpenAIRequest
-from routes import chat_api, gemini_native
+from routes import chat_api
 from usage import map_usage
 
 
@@ -99,8 +99,9 @@ class ConfigTests(unittest.TestCase):
         with mock.patch.object(config, "API_KEY", "口令🔑"):
             self.assertEqual(self.client.post("/api/login", json={"password": "口令🔑"}).status_code, 200)
             self.assertEqual(self.client.post("/api/login", json={"password": "错误"}).status_code, 401)
-        with mock.patch.object(gemini_native, "API_KEY", "口令🔑"):
-            self.assertTrue(asyncio.run(gemini_native._require_native_key(None, "口令🔑")))
+        with mock.patch.object(auth, "API_KEY", "口令🔑"):
+            request = SimpleNamespace(query_params={"key": "口令🔑"})
+            self.assertEqual(asyncio.run(auth.get_gemini_auth(request, None, None)), "口令🔑")
 
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):

@@ -14,7 +14,7 @@ from starlette.requests import ClientDisconnect
 
 from admission import GenerationCapacityError, ManagedStreamingResponse, SETUP_FAST_WINDOW_SECONDS
 from auth import get_api_key
-from json_encoding import json_response_offloop
+from json_encoding import StructuredCompletion, json_response_offloop
 from logger import defer_producer_outcomes, stats
 from media_tasks import run_media_task
 from request_connection import ClientConnection
@@ -30,7 +30,7 @@ from responses_protocol import (
     parse_responses_request,
 )
 from retry_policy import advisory_headers, bounded_sse_advisory, response_retry_after
-from routes.chat_api import call_upstream
+from channel_dispatch import call_upstream
 from runtime_state import app_state
 from schema_validation import SchemaValidationError, validate_request_schemas
 from signature_origin import (
@@ -83,14 +83,21 @@ def _parse_request(raw):
     return parsed
 
 
+def _completion_size(raw) -> int:
+    if isinstance(raw, StructuredCompletion):
+        return raw.json_size
+    return len(raw) if isinstance(raw, bytes) else 0
+
+
 def _parse_response(raw, status, hint, base):
-    if not isinstance(raw, bytes) or not raw or len(raw) > MAX_RESPONSE_BYTES:
+    size = _completion_size(raw)
+    if not 0 < size <= MAX_RESPONSE_BYTES:
         if status >= 400:
             return _failure(status, f"Upstream generation request failed (HTTP {status}).",
                             headers={"retry-after": hint} if hint else None)
         raise IncompleteResponseError("Upstream completion was empty or exceeded the 8 MiB Responses limit.")
     try:
-        payload = json.loads(raw)
+        payload = raw.content if isinstance(raw, StructuredCompletion) else json.loads(raw)
     except (UnicodeError, ValueError, RecursionError):
         if status >= 400:
             return _failure(status, f"Upstream generation request failed (HTTP {status}).",
@@ -133,9 +140,10 @@ async def _generate(parsed, fastapi_request):
                 # wrongly returned live owned stream or invent a successful body.
                 await await_owned_close(close_stream_response(source))
                 raise IncompleteResponseError("Expected a complete upstream JSON response.")
-        raw = getattr(source, "body", None)
         status, hint = source.status_code, response_retry_after(source)
-        if isinstance(raw, bytes) and _PARSE_INLINE_BYTES < len(raw) <= MAX_RESPONSE_BYTES:
+        raw = source if isinstance(source, StructuredCompletion) else getattr(source, "body", None)
+        size = _completion_size(raw)
+        if _PARSE_INLINE_BYTES < size <= MAX_RESPONSE_BYTES:
             result = await run_media_task(_parse_response, raw, status, hint, parsed.base, heavy=False)
         else:
             result = _parse_response(raw, status, hint, parsed.base)

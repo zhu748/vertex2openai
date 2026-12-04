@@ -579,7 +579,9 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_model_list_variants_and_no_image_or_native_pollution(self):
         raw = [MODEL, "nano-banana-2.1", "gemini-3.1-flash-image", "gemini-live", "text-embedding-005"]
-        with mock.patch.object(models_api, "get_express_models", mock.AsyncMock(return_value=raw)):
+        settings = dict(self.settings, model_overrides={MODEL: {"anti_truncation_mode": "both"}})
+        with (mock.patch.object(models_api, "get_express_models", return_value=raw),
+              mock.patch.object(app_state, "get_settings", return_value=settings)):
             result = await models_api.list_models(self.http_request, "test")
         ids = {m["id"] for m in result["data"]}
         self.assertIn(MODEL + "-antitruncation-stream", ids)

@@ -7,7 +7,7 @@ from admission import ManagedStreamingResponse, generation_limiter, image_limite
 import channel_dispatch
 from request_ingress import ingress_budget
 from resumable import DONE_FRAME
-from routes import claude_api
+import translated_catalog
 from asgi_peer import Peer
 
 
@@ -44,7 +44,7 @@ class DirectStreamSendTests(unittest.IsolatedAsyncioTestCase):
                 await send_allowed.wait()
 
         gen, img, ingress = generation_limiter.active, image_limiter.active, tuple(ingress_budget.used)
-        with patch.object(claude_api, "_available_models", return_value=[model]), \
+        with patch.object(translated_catalog, "available_models", return_value=[model]), \
                 patch.object(channel_dispatch.express_upstream, "chat_completions", side_effect=upstream):
             task = asyncio.create_task(peer.run(blocked))
             try:

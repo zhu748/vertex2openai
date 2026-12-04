@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 
+import translated_catalog
 import claude_protocol as cp
 from google.genai import types
 from message_processing import create_gemini_prompt, process_gemini_response_to_openai_dict
@@ -216,7 +217,7 @@ class ClaudeRouteContractTests(unittest.IsolatedAsyncioTestCase):
         body = claude_body(tools=[tool])
         request = SimpleNamespace(body=mock.AsyncMock(return_value=json.dumps(body).encode("utf-8")),
                                   json=mock.AsyncMock(return_value=body), headers={})
-        with (mock.patch.object(claude_api, "_available_models", mock.AsyncMock(return_value=[])),
+        with (mock.patch.object(translated_catalog, "available_models", mock.AsyncMock(return_value=[])),
               mock.patch.object(claude_api, "call_upstream",
                                 mock.AsyncMock(return_value=JSONResponse(content={}))) as generate,
               mock.patch.object(claude_api, "_express_exact_input_tokens", mock.AsyncMock(return_value=1)) as count):
@@ -240,7 +241,7 @@ class ClaudeRouteContractTests(unittest.IsolatedAsyncioTestCase):
             }]}])
             request = SimpleNamespace(body=mock.AsyncMock(return_value=json.dumps(body).encode("utf-8")))
             with self.subTest(invalid=invalid), \
-                 mock.patch.object(claude_api, "_available_models", mock.AsyncMock(return_value=[])), \
+                 mock.patch.object(translated_catalog, "available_models", mock.AsyncMock(return_value=[])), \
                  mock.patch.object(claude_api, "call_upstream", mock.AsyncMock()) as call:
                 response = await claude_api.claude_messages(request, "unused")
                 self.assertEqual(response.status_code, 400)

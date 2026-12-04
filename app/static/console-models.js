@@ -7,48 +7,14 @@ let GLOBAL_SETTINGS = {},
   BUILTIN_OVERRIDES = {},
   MODEL_OVERRIDE_FALLBACKS = {},
   MODEL_CATALOG = new Set();
-// The runtime form has always used these reset values for blank controls.
-// Keep draft comparison and the submitted wire value on the same conversion.
-const RUNTIME_NUMERIC_DEFAULTS = {
-  img_compress_max_dim: 1536,
-  img_compress_max_mb: 1.5,
-  img_compress_quality: 85,
-  retry_max: 10,
-  retry_backoff_seconds: 5,
-  retry_jitter_seconds: 1,
-  fake_streaming_interval: 1,
-  resumable_disconnect_grace_seconds: 10,
-  resumable_ttl_seconds: 1800,
-  resumable_max_streams: 200,
-  request_timeout_seconds: 1800,
-  upstream_max_concurrency: 32,
-  image_max_concurrency: 1,
-  resumable_max_buffer_mb: 64,
-  resumable_max_total_mb: 256,
-  keepalive_interval: 60,
-  cookie_refresh_interval_seconds: 600
-};
+const SETTINGS_SCHEMA = JSON.parse(document.querySelector('meta[name="console-settings"]').content);
+const RUNTIME_NUMERIC_KEYS = [
+  ...document.querySelectorAll('#view-runtime input[type="number"][id]')
+].map((input) => input.id);
 function runtimeNumericValue(key, raw) {
-  return raw === '' ? RUNTIME_NUMERIC_DEFAULTS[key] : Number(raw);
+  return raw === '' ? SETTINGS_SCHEMA.numeric_defaults[key] : Number(raw);
 }
-const PER_MODEL_KEYS = [
-  'first_reply_timeout_seconds',
-  'anti_truncation_mode',
-  'native_thinking_mode',
-  'thinking_g3_level',
-  'image_size',
-  'image_aspect_ratio',
-  'default_temperature',
-  'default_top_p',
-  'default_max_tokens',
-  'inject_system_instruction',
-  'inject_prefill',
-  'prefill_instruction',
-  'image_system_instruction',
-  'inject_prefill_for_image',
-  'sampling_policy',
-  'prefill_cot_guard'
-];
+const PER_MODEL_KEYS = SETTINGS_SCHEMA.model_keys;
 const COMMON_ARS = [
   '1:1',
   '3:2',
@@ -179,12 +145,9 @@ async function loadParams() {
     GLOBAL_SETTINGS = s;
     settingsLoaded = true;
     curAR = s.image_aspect_ratio || '';
-    [
-      ...Object.keys(RUNTIME_NUMERIC_DEFAULTS),
-      'prefill_mode',
-      'express_location',
-      'keepalive_url'
-    ].forEach((k) => setV(k, s[k]));
+    [...RUNTIME_NUMERIC_KEYS, 'prefill_mode', 'express_location', 'keepalive_url'].forEach((k) =>
+      setV(k, s[k])
+    );
     setV('retry_backoff_mode', s.retry_backoff_mode || 'fixed');
     setV('debug_failed_request_body', s.debug_failed_request_body === true);
     [
@@ -933,10 +896,7 @@ async function saveSettings() {
   // 一起提交会把某个模型的专属值（比如生图的注入内容）写成全局默认。
   const values = {
     ...Object.fromEntries(
-      Object.keys(RUNTIME_NUMERIC_DEFAULTS).map((key) => [
-        key,
-        runtimeNumericValue(key, $(key).value)
-      ])
+      RUNTIME_NUMERIC_KEYS.map((key) => [key, runtimeNumericValue(key, $(key).value)])
     ),
     img_compress_enabled: $('img_compress_enabled').checked,
     cross_channel_fallback: $('cross_channel_fallback').checked,

@@ -26,7 +26,7 @@
   "app/routes/console.py": 3,
   "app/routes/credentials_api.py": 2,
   "app/routes/gemini_native.py": 4,
-  "app/runtime_state.py": 12,
+  "app/runtime_state.py": 10,
   "app/thought_signatures.py": 1,
   "app/upstreams/cookie_delivery.py": 24,
   "app/upstreams/cookie_native.py": 12,

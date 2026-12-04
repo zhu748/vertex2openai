@@ -13,6 +13,7 @@ from credential_manager import credential_manager
 from main import app
 from proxy_failover import ProxyChain
 import resumable
+import auth
 from routes import gemini_native
 from asgi_peer import Peer, joined_body
 from upstreams import cookie_native, native_passthrough as native
@@ -419,7 +420,7 @@ class NativeSetupReceiptTests(unittest.IsolatedAsyncioTestCase):
                     ({"url_query": b"alt=json&fixture=a+b"}, 400), ({"auth": b"bad"}, 401)):
                 with self.subTest(kwargs=kwargs):
                     await check(peer(**kwargs), status)
-            with patch.object(gemini_native, "API_KEY", "rotated"):
+            with patch.object(auth, "API_KEY", "rotated"):
                 await check(peer(auth=b"rotated"), 403)
                 await check(peer(auth=b"rotated", headers=(cursor,)), 404)
             for setting, value in (("resumable_enabled", False), ("image_bypass_enabled", True)):
@@ -483,7 +484,7 @@ class NativeSetupReceiptTests(unittest.IsolatedAsyncioTestCase):
                     result = await reconnect(**kwargs)
                     self.assertEqual(result.messages[0]["status"], expected)
                     self.assertNotIn(b"AP9maXh0dXJl", self.body(result))
-            with patch.object(gemini_native, "API_KEY", "another-service-key"):
+            with patch.object(auth, "API_KEY", "another-service-key"):
                 different_owner = await reconnect(auth=b"another-service-key")
                 self.assertEqual(different_owner.messages[0]["status"], 404)
             with patch.object(gemini_native, "resumable_enabled", return_value=False):

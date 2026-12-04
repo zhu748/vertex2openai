@@ -1,14 +1,15 @@
 import time
-from typing import List, Dict, Any, Set, Optional
+from typing import Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 
-from auth import extract_candidate_key, validate_api_key
+from auth import extract_candidate_key, is_anthropic_client, validate_api_key
 from catalog_availability import CatalogAvailability
+from catalog_pagination import CatalogPageError, anthropic_model_page
 from model_loader import get_express_models
+from protocol_errors import ClaudeAPIError, claude_error
 from runtime_state import app_state
-from model_catalog import catalog_variant_ids
-from model_capabilities import split_model_alias
-from routes import claude_api
+from translated_catalog import anthropic_models_data, translated_variants
 
 router = APIRouter()
 
@@ -28,10 +29,10 @@ async def get_models_api_key(
     candidate = extract_candidate_key(
         fastapi_request, authorization=authorization or "",
         x_api_key=x_api_key or "", x_goog_api_key=x_goog_api_key or "")
-    anthropic = claude_api.is_anthropic_client(fastapi_request)
+    anthropic = is_anthropic_client(fastapi_request)
     if not candidate:
         if anthropic:
-            raise claude_api.ClaudeAPIError(claude_api.claude_error(
+            raise ClaudeAPIError(claude_error(
                 401, "authentication_error",
                 "缺少 API Key：请传入 x-api-key 或 Authorization: Bearer 请求头。"))
         raise HTTPException(
@@ -40,8 +41,7 @@ async def get_models_api_key(
         )
     if not validate_api_key(candidate):
         if anthropic:
-            raise claude_api.ClaudeAPIError(
-                claude_api.claude_error(401, "authentication_error", "API Key 无效。"))
+            raise ClaudeAPIError(claude_error(401, "authentication_error", "API Key 无效。"))
         raise HTTPException(status_code=401, detail="API Key 无效。")
     return candidate
 
@@ -51,8 +51,13 @@ async def list_models(fastapi_request: Request, api_key: str = Depends(get_model
     express_key_manager_instance = fastapi_request.app.state.express_key_manager
 
     # Anthropic 客户端：返回 Anthropic List Models 格式（claude 别名 + Gemini 模型）
-    if claude_api.is_anthropic_client(fastapi_request):
-        return await claude_api.anthropic_model_list(fastapi_request.query_params, express_key_manager_instance)
+    if is_anthropic_client(fastapi_request):
+        data = await anthropic_models_data(express_key_manager_instance)
+        try:
+            page = anthropic_model_page(data["data"], fastapi_request.query_params)
+        except CatalogPageError as exc:
+            return claude_error(400, "invalid_request_error", str(exc))
+        return JSONResponse(content=page)
 
     return {"object": "list", "data": await openai_model_entries(express_key_manager_instance)}
 
@@ -72,12 +77,12 @@ async def retrieve_model(model_id: str, fastapi_request: Request,
     """
     express_key_manager_instance = fastapi_request.app.state.express_key_manager
 
-    if claude_api.is_anthropic_client(fastapi_request):
-        data = await claude_api.anthropic_models_data(express_key_manager_instance)
+    if is_anthropic_client(fastapi_request):
+        data = await anthropic_models_data(express_key_manager_instance)
         for entry in data.get("data") or []:
             if isinstance(entry, dict) and entry.get("id") == model_id:
                 return entry
-        raise claude_api.ClaudeAPIError(claude_api.claude_error(
+        raise ClaudeAPIError(claude_error(
             404, "not_found_error", f"model: {model_id} not found"))
 
     for entry in await openai_model_entries(express_key_manager_instance):
@@ -88,41 +93,16 @@ async def retrieve_model(model_id: str, fastapi_request: Request,
         detail=f"The model '{model_id}' does not exist or you do not have access to it.")
 
 
-async def openai_model_entries(express_key_manager_instance) -> List[Dict[str, Any]]:
+async def openai_model_entries(express_key_manager_instance) -> list[dict]:
     """OpenAI 格式模型目录（列表 /v1/models 与检索 /v1/models/{id} 共用）。"""
     availability = CatalogAvailability.read(app_state, express_key_manager_instance)
-    if not (availability.translated_express or availability.translated_cookie_projects):
+    if not availability.has_translated_route:
         return []
     raw_models = await get_express_models()
 
-    # 设置基底只取一次（旧实现每个模型都 get_effective_settings → 全量
-    # deepcopy 整个设置树，N 个模型 = N 次深拷贝；现在每模型只剩浅拷贝）。
-    settings_base = app_state.get_settings()
-
-    final_model_list: List[Dict[str, Any]] = []
-    processed_ids: Set[str] = set()
-    current_time = int(time.time())
-
-    def add_model(base_id: str):
-        # OpenAI 与 Anthropic 共用相同的翻译协议变体规则。
-        plain_id, _ = split_model_alias(base_id)
-        effective = app_state.get_model_settings(plain_id, base=settings_base)
-        for final_id in catalog_variant_ids(base_id, effective):
-            if final_id in processed_ids:
-                continue
-            final_model_list.append({
-                "id": final_id,
-                "object": "model",
-                "created": int(current_time),
-                "owned_by": "google",
-                "permission": [],
-                "root": base_id,
-                "parent": None,
-            })
-            processed_ids.add(final_id)
-
-    for model_id in raw_models:
-        if availability.supports_translated(model_id):
-            add_model(model_id)
-
-    return sorted(final_model_list, key=lambda item: item["id"])
+    roots: dict[str, str] = {}
+    for root, variant in translated_variants(raw_models, availability, app_state.get_settings()):
+        roots.setdefault(variant, root)
+    created = int(time.time())
+    return [{"id": variant, "object": "model", "created": created, "owned_by": "google",
+             "permission": [], "root": roots[variant], "parent": None} for variant in sorted(roots)]

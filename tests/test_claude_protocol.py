@@ -13,6 +13,7 @@ from unittest import mock
 
 import claude_protocol as cp
 import model_capabilities as mc
+import translated_catalog
 from routes import claude_api, models_api
 from claude_protocol import (
     ClaudeRequestError,
@@ -892,7 +893,7 @@ class RouteStreamingTests(unittest.IsolatedAsyncioTestCase):
         return namespace
 
     async def _run(self, body, upstream_response):
-        with mock.patch.object(claude_api, "get_express_models",
+        with mock.patch.object(translated_catalog, "get_express_models",
                                mock.AsyncMock(return_value=list(AVAILABLE))), \
              mock.patch.object(claude_api, "call_upstream",
                                mock.AsyncMock(return_value=upstream_response)):
@@ -1126,7 +1127,7 @@ class ExactCountTokensTests(unittest.IsolatedAsyncioTestCase):
     async def _run(self, manager, count_call=None, prepare_error=None):
         request = self._request(manager)
         patches = [mock.patch.object(
-            claude_api, "get_express_models",
+            translated_catalog, "get_express_models",
             mock.AsyncMock(return_value=list(AVAILABLE)))]
         if count_call is not None or prepare_error is not None:
             count_call = count_call or mock.AsyncMock(return_value=SimpleNamespace(total_tokens=123))
@@ -1164,7 +1165,7 @@ class ExactCountTokensTests(unittest.IsolatedAsyncioTestCase):
         request = SimpleNamespace(json=mock.AsyncMock(return_value=body),
                                   headers={}, query_params={})
         request.app = SimpleNamespace()
-        with mock.patch.object(claude_api, "get_express_models",
+        with mock.patch.object(translated_catalog, "get_express_models",
                                mock.AsyncMock(return_value=list(AVAILABLE))):
             result = await claude_api.claude_count_tokens(request, "test-key")
         self.assertEqual(json.loads(result.body),
@@ -1245,7 +1246,7 @@ class ModelRetrieveTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_anthropic_retrieve_by_alias_and_gemini_id(self):
         request = self._request({"anthropic-version": "2023-06-01"})
-        with mock.patch.object(claude_api, "get_express_models",
+        with mock.patch.object(translated_catalog, "get_express_models",
                                mock.AsyncMock(return_value=list(AVAILABLE))):
             entry = await models_api.retrieve_model("claude-sonnet-4-5", request, "test-key")
             self.assertEqual(entry["id"], "claude-sonnet-4-5")
@@ -1256,7 +1257,7 @@ class ModelRetrieveTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_anthropic_retrieve_unknown_returns_not_found_shape(self):
         request = self._request({"x-api-key": "test-key"})
-        with mock.patch.object(claude_api, "get_express_models",
+        with mock.patch.object(translated_catalog, "get_express_models",
                                mock.AsyncMock(return_value=list(AVAILABLE))), \
              self.assertRaises(claude_api.ClaudeAPIError) as ctx:
             await models_api.retrieve_model("no-such-model", request, "test-key")

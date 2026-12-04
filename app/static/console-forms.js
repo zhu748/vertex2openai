@@ -11,7 +11,7 @@
     if (id === 'proxy-input')
       return JSON.stringify(proxyDraft(left)) === JSON.stringify(proxyDraft(right));
     if (id === 'keepalive_url' || id === 'express-ua-custom') return left.trim() === right.trim();
-    if (Object.hasOwn(RUNTIME_NUMERIC_DEFAULTS, id))
+    if (RUNTIME_NUMERIC_KEYS.includes(id))
       return runtimeNumericValue(id, left) === runtimeNumericValue(id, right);
     return left === right;
   }

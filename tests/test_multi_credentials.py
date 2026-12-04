@@ -26,6 +26,7 @@ from express_key_manager import ExpressKeyManager
 from express_endpoint import resolve_express_model_path
 import main
 from models import OpenAIRequest
+import auth
 from routes import chat_api, gemini_native, models_api
 import runtime_state
 from runtime_state import AppState, app_state, get_effective_proxy_uri_for_key, get_effective_proxy_uris_for_account
@@ -217,7 +218,7 @@ class ManagementTests(StateFixture, unittest.TestCase):
         super().setUp()
         for patch in (mock.patch.object(config, "API_KEY", "multi-console"),
                       mock.patch("auth.API_KEY", "multi-console"),
-                      mock.patch.object(gemini_native, "API_KEY", "multi-console")):
+                      mock.patch.object(auth, "API_KEY", "multi-console")):
             patch.start()
             self.addCleanup(patch.stop)
         self.client = TestClient(main.app)

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
+import translated_catalog
 from google import genai
 from google.genai import errors, types
 
@@ -102,7 +103,7 @@ class TranslatedScopedModelRoutes(Round15Harness):
             patch.object(app_state, "get_project_id", return_value=""),
             patch.object(express_sdk, "get_pooled_express_client", return_value=sdk),
             patch.object(claude_api, "get_pooled_express_client", return_value=sdk),
-            patch.object(claude_api, "_available_models", AsyncMock(return_value=[MODEL])),
+            patch.object(translated_catalog, "available_models", AsyncMock(return_value=[MODEL])),
             patch.object(cookie_proxy, "build_headers", side_effect=headers),
             patch.object(cookie_delivery, "build_headers", side_effect=headers),
             patch.object(cookie_native, "build_headers", side_effect=headers),
@@ -147,8 +148,8 @@ class TranslatedScopedModelRoutes(Round15Harness):
         return await self.client.post(path, json={**body, "model": model})
 
     def catalog_fixture(self, catalog):
-        for module, name in ((models_api, "get_express_models"),
-                             (gemini_native, "get_express_models"), (claude_api, "_available_models")):
+        for module, name in ((models_api, "get_express_models"), (gemini_native, "get_express_models"),
+                             (translated_catalog, "available_models"),):
             self.enterContext(patch.object(module, name, AsyncMock(side_effect=lambda: list(catalog))))
         sdk = genai.Client(api_key="test-key", http_options=types.HttpOptions(
             base_url="http://local", api_version="v1beta",
@@ -348,8 +349,8 @@ class TranslatedScopedModelRoutes(Round15Harness):
         lite = resource(model="gemini-2.5-flash-lite")
         expected = {"claude-opus-4-1": pro, "claude-sonnet-4-5": flash, "claude-haiku-4-5": lite}
         self.express_rows[0]["project_id"] = "other-key-project"
-        self.enterContext(patch.object(
-            claude_api, "_available_models", AsyncMock(return_value=[flash, pro, lite])))
+        for module, name in ((translated_catalog, "available_models"),):
+            self.enterContext(patch.object(module, name, AsyncMock(return_value=[flash, pro, lite])))
         headers = {"anthropic-version": "2023-06-01"}
 
         for self.channel in ("api_key", "web_proxy"):

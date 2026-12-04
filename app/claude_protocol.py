@@ -40,6 +40,7 @@ from typing import Any, Optional
 from model_capabilities import split_model_alias
 from model_resource import model_id_for_policy
 from models import OpenAIMessage, OpenAIRequest
+from protocol_errors import anthropic_error_type as anthropic_error_type, new_request_id as new_request_id
 from tool_arguments import parse_tool_arguments
 from tool_policy import validate_model_tool_choice
 from response_validation import IncompleteResponseError
@@ -65,11 +66,6 @@ def new_message_id() -> str:
     return f"msg_{secrets.token_hex(12)}"
 
 
-def new_request_id() -> str:
-    """Anthropic 错误体携带的 request_id：req_ + 24 位 hex（对齐 vertex-master）。"""
-    return f"req_{secrets.token_hex(12)}"
-
-
 def new_tool_id() -> str:
     """流式中上游未给 id 时兜底生成的 tool_use ID（toolu_ 前缀）。"""
     return f"toolu_{secrets.token_hex(12)}"
@@ -82,24 +78,6 @@ def thinking_signature(thinking_text: str) -> str:
     「signature 必须非空」的校验，但不与任何真实密钥相关。
     """
     return hashlib.sha256((thinking_text or "").encode("utf-8")).hexdigest()[:64]
-
-
-def anthropic_error_type(status: int) -> str:
-    """HTTP 状态码 → Anthropic 错误类型（对齐 vertex-master 的映射表）。"""
-    return {
-        400: "invalid_request_error",
-        401: "authentication_error",
-        403: "permission_error",
-        404: "not_found_error",
-        408: "invalid_request_error",
-        413: "invalid_request_error",
-        429: "rate_limit_error",
-        500: "api_error",
-        502: "api_error",
-        503: "overloaded_error",
-        504: "api_error",
-        529: "overloaded_error",
-    }.get(int(status), "api_error")
 
 
 # ============================================================

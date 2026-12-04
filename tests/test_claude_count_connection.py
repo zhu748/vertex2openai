@@ -11,6 +11,7 @@ from main import app
 from logger import ProxyStats
 from proxy_failover import ProxyChain
 from proxy_resolver import current_proxy_usage
+import translated_catalog
 from routes import claude_api
 from asgi_peer import Peer
 
@@ -22,7 +23,7 @@ class CountConnectionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.slots = threading.BoundedSemaphore(1)
         self.enterContext(patch.object(claude_api, "_count_tokens_slots", self.slots))
-        self.enterContext(patch.object(claude_api, "get_express_models", return_value=[MODEL]))
+        self.enterContext(patch.object(translated_catalog, "get_express_models", return_value=[MODEL]))
         self.enterContext(patch.object(app.state.express_key_manager, "get_express_record",
                                       return_value={"key": "fixture", "project_id": "local"}))
         self.enterContext(patch.object(claude_api, "ProxyChain", side_effect=lambda _: ProxyChain(candidates=[""])))

@@ -9,7 +9,7 @@ import model_capabilities as mc
 from model_resource import model_id_for_policy
 from models import OpenAIRequest, normalize_content_part, wants_json_output
 from runtime_state import app_state
-from schema_validation import sanitize_for_gemini
+from schema_validation import prepare_request_schema
 from tool_policy import is_builtin_search_tool, is_forced_builtin_search
 
 
@@ -97,8 +97,7 @@ def _response_format(request: OpenAIRequest) -> dict[str, Any]:
         if isinstance(schema, dict):
             # 方言净化：OpenAI 宽松写法（空节点/{} / type 数组）会被 Gemini
             # 服务端以 400 "missing field" 拒绝，或令 SDK 序列化崩溃。
-            result["response_schema"] = sanitize_for_gemini(
-                {key: value for key, value in schema.items() if key != "$schema"}, sdk_carrier="response")
+            result["response_schema"] = prepare_request_schema(schema, sdk_carrier="response", strip_dialect=True)
     return result
 
 
@@ -116,8 +115,7 @@ def _function_tools(request: OpenAIRequest) -> list[dict]:
         parameters = declaration.get("parameters")
         if isinstance(parameters, dict):
             # 与 response_schema 同一严格 proto 校验：工具参数同样需要方言净化。
-            declaration["parameters"] = sanitize_for_gemini(
-                {key: value for key, value in parameters.items() if key != "$schema"}, sdk_carrier="function")
+            declaration["parameters"] = prepare_request_schema(parameters, sdk_carrier="function", strip_dialect=True)
         declarations.append(declaration)
     return [{"function_declarations": declarations}] if declarations else []
 

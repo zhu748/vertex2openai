@@ -20,6 +20,7 @@ import retry_policy
 import resumable
 from logger import ProxyStats
 from request_connection import ClientConnection
+import auth
 from routes import gemini_native
 from upstreams import native_passthrough
 from settings_validation import validate_settings_patch
@@ -61,7 +62,7 @@ class FirstReplyTests(unittest.IsolatedAsyncioTestCase):
         manager = SimpleNamespace(get_total_keys=lambda: 1, get_express_record=lambda **kwargs: {"key": "fake", "project_id": "p"})
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as upstream:
             with mock.patch.object(main.app.state, "express_key_manager", manager), \
-                 mock.patch.object(gemini_native, "API_KEY", "test-client"), \
+                 mock.patch.object(auth, "API_KEY", "test-client"), \
                  mock.patch.object(native_passthrough, "passthrough_client_pool", SimpleNamespace(get=lambda *args: upstream)), \
                  mock.patch.object(gemini_native.app_state, "get_settings", return_value=self.settings):
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:

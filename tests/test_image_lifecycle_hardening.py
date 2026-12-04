@@ -29,6 +29,7 @@ from message_processing import (  # noqa: E402
 )
 from models import OpenAIRequest  # noqa: E402
 import resumable  # noqa: E402
+import channel_dispatch
 from routes import chat_api  # noqa: E402
 from upstreams.cookie_response import (  # noqa: E402
     iter_openai_content_chunks,
@@ -157,7 +158,7 @@ class ImageConcurrencyGateTests(unittest.IsolatedAsyncioTestCase):
             seen_active.append(chat_api.image_limiter.active)
             return plain
 
-        with mock.patch.object(chat_api, "_dispatch_upstream", fake_dispatch):
+        with mock.patch.object(channel_dispatch, "_dispatch_upstream", fake_dispatch):
             resp = await chat_api._call_upstream(
                 OpenAIRequest(model=IMAGE_MODEL, messages=[]), None
             )
@@ -176,7 +177,7 @@ class ImageConcurrencyGateTests(unittest.IsolatedAsyncioTestCase):
         async def fake_dispatch(request_obj, fastapi_request):
             return StreamingResponse(frames(), media_type="text/event-stream")
 
-        with mock.patch.object(chat_api, "_dispatch_upstream", fake_dispatch):
+        with mock.patch.object(channel_dispatch, "_dispatch_upstream", fake_dispatch):
             resp = await chat_api._call_upstream(
                 OpenAIRequest(model=IMAGE_MODEL, messages=[], stream=True), None
             )
@@ -191,7 +192,7 @@ class ImageConcurrencyGateTests(unittest.IsolatedAsyncioTestCase):
         async def boom(request_obj, fastapi_request):
             raise RuntimeError("上游炸了")
 
-        with mock.patch.object(chat_api, "_dispatch_upstream", boom), \
+        with mock.patch.object(channel_dispatch, "_dispatch_upstream", boom), \
                 self.assertRaises(RuntimeError):
             await chat_api._call_upstream(
                 OpenAIRequest(model=IMAGE_MODEL, messages=[]), None
@@ -203,7 +204,7 @@ class ImageConcurrencyGateTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(chat_api.image_limiter.active, 0)
             return JSONResponse(content={"ok": True})
 
-        with mock.patch.object(chat_api, "_dispatch_upstream", fake_dispatch):
+        with mock.patch.object(channel_dispatch, "_dispatch_upstream", fake_dispatch):
             await chat_api._call_upstream(
                 OpenAIRequest(model=TEXT_MODEL, messages=[]), None
             )
@@ -222,7 +223,7 @@ class ImageConcurrencyGateTests(unittest.IsolatedAsyncioTestCase):
                 called.append(1)
                 return JSONResponse(content={})
 
-            with mock.patch.object(chat_api, "_dispatch_upstream", fake_dispatch), \
+            with mock.patch.object(channel_dispatch, "_dispatch_upstream", fake_dispatch), \
                     self.assertRaises(GenerationCapacityError) as ctx:
                 await chat_api._call_upstream(
                     OpenAIRequest(model=IMAGE_MODEL, messages=[]), None

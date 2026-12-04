@@ -12,7 +12,7 @@ from google.genai import types
 import channel_dispatch
 from main import app
 from models import OpenAIRequest
-from routes import claude_api
+import translated_catalog
 from upstreams import express_pipeline as sdk, native_passthrough as native
 
 
@@ -52,7 +52,7 @@ class ExpressRetryAdvisories(unittest.IsolatedAsyncioTestCase):
     async def test_sdk_direct_advisory_is_not_a_shorter_backoff_or_a_second_generation(self):
         self.enterContext(patch.object(sdk, "get_retry_settings", return_value=(1, 5, 0)))
         self.enterContext(patch.object(channel_dispatch, "request_timeout_seconds", return_value=10))
-        self.enterContext(patch.object(claude_api, "_available_models", return_value=["gemini-3.6-flash"]))
+        self.enterContext(patch.object(translated_catalog, "available_models", return_value=["gemini-3.6-flash"]))
         self.enterContext(patch.object(channel_dispatch.app_state, "is_web_proxy_enabled", return_value=False))
         self.enterContext(patch.object(channel_dispatch, "_other_channel", return_value=None))
         exc = RuntimeError("original quota window")

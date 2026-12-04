@@ -273,9 +273,9 @@ class TranslatedPinRetryMemoryTests(NativeSDKHarness):
         new_client = object()
         pinned = f"projects/{PROJECT}/locations/{REGION}/publishers/google/models/{MODEL}"
         target = (new_client, pinned, MODEL)
-        self.assertEqual(await express_pipeline._fake_stream_retry_target(
+        self.assertEqual(await express_pipeline._select_sdk_retry_target(
             lambda: target, None, object(), MODEL, MODEL, {pinned},
         ), (new_client, MODEL, MODEL))
-        self.assertEqual(await express_pipeline._fake_stream_retry_target(
+        self.assertEqual(await express_pipeline._select_sdk_retry_target(
             lambda: target, None, new_client, MODEL, MODEL, set(),
         ), (new_client, MODEL, MODEL))

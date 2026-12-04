@@ -14,7 +14,9 @@ from console_auth import require_auth
 from keepalive import keepalive_service
 from model_loader import get_express_models
 from model_resource import parse_google_model_resource
-from runtime_state import app_state, SettingsConflictError, model_override_lookup_keys, model_override_receipt
+from credential_config import mask_cookie
+from model_settings import ModelSettingsBase, model_override_lookup_keys, model_override_receipt
+from runtime_state import app_state, SettingsConflictError
 from request_connection import BodyTooLargeError
 from request_ingress import IngressError
 from settings_validation import validate_global_settings_patch, validate_settings_patch
@@ -61,18 +63,6 @@ def _expected_settings(patch, keys):
 
 def _settings_conflict(exc):
     return JSONResponse(status_code=409, content={"error": str(exc), "field": exc.field})
-
-
-def mask_cookie(cookie_str: str) -> str:
-    """S-1：控制台只回显掩码，不再把完整 Google 会话 Cookie 明文吐回前端。"""
-    if not cookie_str:
-        return ""
-    names = []
-    for seg in cookie_str.split(";"):
-        name = seg.strip().split("=", 1)[0].strip()
-        if name:
-            names.append(name)
-    return f"已配置（共 {len(names)} 个 cookie 字段，{len(cookie_str)} 字符）"
 
 
 class ModeSetting(BaseModel):
@@ -158,9 +148,8 @@ async def get_capabilities_api(_auth: bool = Depends(require_auth)):
     # 能力摘要要反映该模型生效的采样策略，否则控制台提示与实际下发不一致
     # （设置基底只取一次：旧实现每个模型都全量 deepcopy 整个设置树）
     settings_base, saved_overrides = app_state.get_model_editor_settings()
-    caps = {
-        m: mc.capabilities_summary(m, app_state.get_model_settings(m, base=settings_base)) for m in models
-    }
+    projection = ModelSettingsBase(settings_base)
+    caps = {m: mc.capabilities_summary(m, projection.settings_for(m)) for m in models}
     # 附带各模型是否已有专属参数覆盖，供前端标示
     overrides = settings_base["model_overrides"]
     # Fallback keys are presentation metadata, not owned override records.

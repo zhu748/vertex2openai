@@ -9,11 +9,14 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
 | 位置 | 职责 |
 | --- | --- |
 | `app/main.py` | ASGI 入口；注册路由、中间件与异常处理 |
+| `app/auth.py`、`app/request_errors.py`、`app/protocol_errors.py` | 各协议鉴权依赖、入口路径分类与错误交付格式 |
 | `app/lifecycle.py` | 启动初始化、后台任务登记、关闭连接池与代理进程 |
 | `app/routes/chat_api.py` | OpenAI 请求分流、请求期限、续传与轮询 |
+| `app/routes/responses_api.py`、`app/responses_protocol.py` | 无状态 Responses 子集、整包结果投影与缓冲 SSE |
+| `app/channel_dispatch.py` | Chat、Messages 和 Responses 共用生成入口、并发准入、通道选择与回退 |
 | `app/routes/claude_api.py`、`app/claude_protocol.py` | Anthropic 路由、消息/事件转换与 count_tokens 请求准备 |
 | `app/routes/gemini_native.py` | Gemini 原生鉴权与路由装配；透传编排在 `upstreams/native_passthrough.py`，目录/变体/URL 在 `upstreams/native_catalog.py`（QUA-P2-9 拆分） |
-| `app/routes/models_api.py` | OpenAI 模型清单 |
+| `app/routes/models_api.py`、`app/translated_catalog.py` | OpenAI / Anthropic 模型清单及精确检索；共用可达性过滤与每次查询的模型设置投影 |
 | `app/model_catalog.py` | 三种协议共用的模型目录规则：搜索、生图分辨率与抗截断后缀；不读取运行状态，不依赖传输实现 |
 | `app/routes/console.py` | 页面、登录退出、统计和日志流 |
 | `app/routes/settings_api.py` | 全局设置、模型设置和能力摘要 |
@@ -25,7 +28,9 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
 | `app/auth.py`、`app/console_auth.py` | 分别处理 API Key 鉴权、控制台会话与登录限速 |
 | `app/request_errors.py`、`app/http_io.py` | 请求边界错误的协议映射、敏感校验输入剥离，以及辅助 HTTP 响应的有界读取 |
 | `app/settings_validation.py` | 管理入口的类型、范围和专项设置校验 |
-| `app/runtime_state.py`、`app/config.py` | 可持久化运行状态（凭证 CRUD 已拆出 `CredentialsRepository`，QUA-P2-6）、环境变量和内置默认值 |
+| `app/runtime_state.py`、`app/config.py` | 已提交状态快照、落盘事务、环境变量和内置默认值 |
+| `app/credential_repository.py` | Express / Cookie 账号的归一化、版本比较与写入，复用 `AppState` 持久化事务 |
+| `app/model_settings.py` | 模型设置查找、别名优先级、覆盖结果与修订缓存 |
 | `app/credential_config.py`、`app/credential_manager.py` | 多 Key / Cookie 环境导入、混合账号选择，以及 Cookie 与项目绑定 |
 | `app/express_key_probe.py`、`app/cookie_probe.py` | 有界凭证探测；固定 worker、共享并发限制、总期限与响应读取预算 |
 | `app/proxy_config.py`、`app/proxy_failover.py` | 代理输入归一化、有序候选链、账号到全局回退及交付前切换 |
@@ -35,7 +40,7 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
 | `app/static/channel-config.js` | Cookie 账号列表与账号回退策略；代理编辑弹窗在 `proxy-editor.js`（QUA-P1-4 拆分，`window.proxyEditorKit` 显式命名空间） |
 | `app/console_assets.py` | 控制台资源内容版本与缓存重新验证，防止部署后混用新旧脚本 |
 | `app/upstreams/` | 两种上游协议，以及共用的消息准备流程 |
-| `app/upstreams/cookie_request.py` | batchGraphql 请求参数、消息及工具协议转换 |
+| `app/upstreams/cookie_request.py` | 探测、Chat 与原生桥共用 GraphQL 封装；转换 Chat 消息、工具和参数 |
 | `app/upstreams/cookie_response.py` | 连续 JSON 对象解析、事件与签名还原、响应诊断 |
 | `app/upstreams/cookie_transport.py` | Cookie HTTP 事件读取、首回复窗口、代理切换、工具降级及传输错误分类 |
 | `app/upstreams/cookie_proxy.py` | Cookie 请求准备与 OpenAI 响应交付；`CookieGeneration` 持有单次请求状态 |
@@ -52,7 +57,7 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
 | `app/thought_signatures.py`、`app/signature_store.py`、`app/signature_origin.py` | 思考签名编码与回放；有界 TTL/LRU 保存来源摘要及拓扑，冲突不选择最后写入者 |
 | `app/tool_history.py`、`app/parallel_result_order.py` | 两条转译通道共用的工具历史遍历、调用 ID 关联与并行结果排序 |
 | `app/prefill.py` | 消息注入、预填充兼容、标签守卫与输出去重 |
-| `app/api_helpers.py` | SDK 调用与重试编排；`SDKGeneration` 管理单次请求、流式与非流式交付 |
+| `app/upstreams/express_pipeline.py` | SDK 调用与重试编排；`SDKGeneration` 管理单次请求、流式与非流式交付 |
 | `app/retry_policy.py`、`app/streaming.py` | 重试配置、可重试性、等待、断连检查和流式心跳 |
 | `app/tool_stream.py` | Express（官方 SDK）工具参数分片的有界合并；保留调用 ID、签名及 Part 顺序，完整校验后交付。Cookie 私有接口实测不返回分片，完整调用直接解析 |
 | `app/json_stream.py` | 有界 JSON 对象增量分帧；Cookie 连续对象与原生 JSON 文档复用 |
@@ -88,14 +93,9 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
 
 已有的 `proxy_resolver` 公共解析入口和 `api_helpers` 响应转换入口以显式导入方式保留，
 避免现有调用方随内部拆分失效；新增内部调用优先引用实际归属模块。
-QUA-P3-4（2026-11 审查）：`api_helpers` 兼容层里 6 个 `_` 前缀私有名
-（`_build_chunk_payload` / `_call_retry_factory` / `_chunk_openai_response_dict_for_sse`
-/ `_record_usage` / `_warn_bad_credential` 及 `chat_api` 的同类 seam）属**带期限的过渡
-re-export**，计划在 2026-12 的清理轮移除——届时测试 patch 落点应已全部迁至
-`upstreams.express_pipeline` 等实际归属模块（新增测试禁止再 patch 兼容层私有名，
-存量 26 处随触及逐步迁移）。公共名（`SDKGeneration` / `execute_gemini_call` 等）
-是稳定 API，不在移除范围。
-`scripts/check_architecture.py` 静态检查协议响应、Cookie 传输、模型目录与日志投递模块的反向依赖（含函数内导入），
+`api_helpers` 保留公开 SDK 入口；测试替换实际定义所在模块。`call_upstream()` 由
+`channel_dispatch.py` 提供，Chat、Messages 和 Responses 路由分别负责公开协议与交付。
+`scripts/check_architecture.py` 禁止路由互相导入，静态检查入口鉴权、错误响应、凭证、模型设置、Cookie 传输、模型目录与日志投递模块的反向依赖（含函数内导入），
 并检查应用模块加载时的导入环；动态导入和运行时调用关系仍需人工复查。
 目录规则从 `model_catalog.py` 引入；`anti_truncation.py` 负责可选传输与解码，
 保留旧目录函数的导出供现有调用者迁移。日志订阅从 `log_stream.py` 引入，
@@ -118,6 +118,8 @@ re-export**，计划在 2026-12 的清理轮移除——届时测试 patch 落�
 
 控制台继续使用本地 classic scripts 和 `defer`，无需运行时打包；模板中的 script 标签
 是加载顺序的唯一清单，DOM 测试从模板读取，不另维护一份文件数组。
+服务端渲染控制台时从 `config.py` 写入模型作用域和数字默认值。运行设置页的空数字字段
+按同一套默认值提交，浏览器无需维护独立配置表。
 日志以 50ms 窗口批量渲染；待渲染消息与已渲染 DOM 各自最多 500 条，清空同时取消待渲染批次。
 共用函数、模型草稿状态和 HTML 内联事件处理器仍保留既有全局接口；新功能应进入所属模块，
 不要向 bootstrap 或 dashboard 持续堆叠。日志与概览的内部状态封装在各自作用域中。
@@ -131,6 +133,10 @@ re-export**，计划在 2026-12 的清理轮移除——届时测试 patch 落�
 OpenAI 路由负责交付与上游分流，上游负责协议适配。两条通道先调用
 `upstreams/request_preparation.py` 处理控制台消息注入与预填充，再准备抗截断传输。
 Cookie 通道会额外检查历史函数往返，因此共享函数显式接收 `has_tools`，保留各通道的判断。
+入口预检与上游构造可复用同一请求中的小型已校验 Schema，按载体区分 SDK 与 Cookie 的形态。
+Responses 的成功结果直接投影内部结构，按紧凑 UTF-8 JSON 的精确字节数保留原有上限。
+原生 Express 透传的单次尝试持有上游响应和首回复预读，成功后将两者交给流式或整包交付。
+Express 的真流式、缓冲 SSE 与整包 JSON 共用凭证重选、钉定失败记忆和退避计算。Cookie 的生图和整包 JSON 共用发送步骤，真流式在等待退避前结束本次上游客户端租约。
 
 通道模式为 `api_key` / `web_proxy` / `mixed`，旧布尔开关会映射为前两者。
 混合模式在已启用的两类记录间统一随机或轮询；默认结构化输出只选择 Express Key，
@@ -234,8 +240,9 @@ curl 流式上下文必须由 `_CurlClientShim` 关闭。锁定版本的原始
 | 调整重试或流式交付 | `retry_policy.py`、对应上游与路由 | 单 Key 429、已输出内容、断连、清理及统计 |
 | 调整请求监控 | `request_tracking.py`、`middleware.py`、`admission.py` | 并发关联、真实发送失败、后台续传、首字与历史预算 |
 
-后台任务通过 `lifecycle.start_background_task()` 登记，生成缓冲任务由
-`resumable_store` 管理。连接池中的客户端由池统一关闭，单次调用不关闭共享客户端。
+后台任务通过 `lifecycle.start_background_task()` 登记。Chat 和 Gemini 原生的缓冲任务通过
+`ResumableStore.start_pump()` 保留入口配额、沿用原请求期限并登记结束清理。
+连接池中的客户端由池统一关闭，单次调用只释放自己的租约。
 管理入口的持久化写入在线程中执行；状态层负责原子落盘和失败回滚。
 成功落盘的快照在同一 IO 临界区内登记，作为后续失败回滚的基准；显式重载会
 作废重载前尚未落盘的快照，避免并发写者覆盖新配置。

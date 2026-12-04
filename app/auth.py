@@ -3,6 +3,14 @@ import secrets
 from fastapi import HTTPException, Header, Request
 from typing import Optional
 from config import API_KEY
+from protocol_errors import ClaudeAPIError, NativeAPIError, claude_error, native_error
+
+
+def is_anthropic_client(request: Request) -> bool:
+    """The shared model endpoint selects Anthropic format from client headers."""
+    headers = getattr(request, "headers", None) or {}
+    get_header = getattr(headers, "get", None)
+    return callable(get_header) and bool(get_header("anthropic-version") or get_header("x-api-key"))
 
 
 def extract_candidate_key(
@@ -93,4 +101,35 @@ async def get_api_key_flexible(
         )
     if not validate_api_key(candidate):
         raise HTTPException(status_code=401, detail="API Key 无效。")
+    return candidate
+
+
+async def get_claude_auth(
+    request: Request,
+    authorization: str | None = Header(None, include_in_schema=False),
+    x_api_key: str | None = Header(None, alias="x-api-key", include_in_schema=False),
+    x_goog_api_key: str | None = Header(None, alias="x-goog-api-key", include_in_schema=False),
+) -> str:
+    if not API_KEY:
+        raise ClaudeAPIError(claude_error(503, "api_error", "服务端未配置 API_KEY，无法鉴权。"))
+    candidate = extract_candidate_key(
+        request, authorization=authorization or "", x_api_key=x_api_key or "", x_goog_api_key=x_goog_api_key or "",
+    )
+    if not candidate:
+        raise ClaudeAPIError(claude_error(
+            401, "authentication_error",
+            "缺少 API Key：请传入 x-api-key 或 Authorization: Bearer 请求头。"))
+    if not validate_api_key(candidate):
+        raise ClaudeAPIError(claude_error(401, "authentication_error", "API Key 无效。"))
+    return candidate
+
+
+async def get_gemini_auth(
+    request: Request,
+    authorization: str | None = Header(None, include_in_schema=False),
+    x_goog_api_key: str | None = Header(None, include_in_schema=False),
+) -> str:
+    candidate = extract_candidate_key(request, authorization=authorization or "", x_goog_api_key=x_goog_api_key or "")
+    if not candidate or not validate_api_key(candidate):
+        raise NativeAPIError(native_error(401, "API key not valid. Please pass a valid API key."))
     return candidate

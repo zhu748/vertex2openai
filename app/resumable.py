@@ -16,7 +16,9 @@ between workers/replicas and do not survive a process restart.
 """
 
 import asyncio
+from collections.abc import Awaitable
 from contextlib import asynccontextmanager
+from functools import partial
 import anyio
 import hashlib
 import inspect
@@ -26,8 +28,11 @@ import secrets
 import time
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.requests import HTTPConnection, Request
+from admission import count_slow_setup_failure
 from request_connection import ClientConnection
+from request_ingress import hold_ingress
 from stream_cleanup import await_owned_close
 
 import config as app_config
@@ -262,6 +267,15 @@ def buffered_setup_result(buf, task):
             raise
         return JSONResponse(status_code=buf.status_code, content=buf.payload,
                             headers={"X-Resume-Id": buf.id, **SSE_NO_BUFFER_HEADERS})
+
+
+async def initial_setup_response(buf: "ResumableBuffer", task: asyncio.Task, window: float, *,
+                                 on_slow_error: Callable[[], None]) -> Response | None:
+    """Return a fast HTTP receipt or leave setup running for an SSE reader."""
+    if await fast_setup_completed(buf, task, window):
+        return buffered_setup_result(buf, task)
+    task.add_done_callback(partial(count_slow_setup_failure, on_error=on_slow_error))
+    return None
 
 
 def request_timeout_seconds() -> float:
@@ -1150,6 +1164,18 @@ class ResumableStore:
             return [b.meta() for b in sorted(self._buffers.values(),
                                              key=lambda x: x.started_monotonic, reverse=True)]
 
+    def start_pump(self, buffer: ResumableBuffer, operation: Callable[[], Awaitable[Any]], *,
+                   close: Callable[[], Awaitable[None]] | None = None) -> asyncio.Task:
+        """Keep the input lease and the original deadline through setup and delivery."""
+        task = asyncio.create_task(within_request_deadline(buffer, operation))
+        try:
+            hold_ingress(task)
+            self.register_pump(buffer.id, task, buffer=buffer, close=close)
+        except BaseException:
+            task.cancel()
+            raise
+        return task
+
     def register_pump(self, stream_id: str, task: asyncio.Task,
                       *, buffer: Optional[ResumableBuffer] = None, close=None) -> None:
         if close is not None:
@@ -1256,6 +1282,12 @@ class DetachedRequest:
 
     def __init__(self, request: Any):
         self._request = request
+
+    @classmethod
+    def from_request(cls, request: Request) -> "DetachedRequest":
+        # Keep ASGI metadata without retaining the original Request's body cache.
+        metadata = HTTPConnection(request.scope) if type(request) is Request else request
+        return cls(metadata)
 
     async def is_disconnected(self) -> bool:
         return False

@@ -24,7 +24,9 @@ from fastapi.testclient import TestClient
 import anti_truncation
 import config
 import main
+import translated_catalog
 from logger import ProxyStats
+import auth
 from routes import claude_api, gemini_native
 from upstreams import native_passthrough
 
@@ -92,17 +94,14 @@ class CatalogVariantTests(unittest.TestCase):
 
 
 # ============================================================
-# 2. Anthropic 目录对齐（claude_api.anthropic_models_data）
+# 2. Anthropic 目录对齐（translated_catalog.anthropic_models_data）
 # ============================================================
 class AnthropicCatalogTests(unittest.IsolatedAsyncioTestCase):
     async def _data(self, models, settings=None):
-        with mock.patch.object(claude_api, "get_express_models",
-                               mock.AsyncMock(return_value=list(models))), \
-             mock.patch.object(claude_api.app_state, "get_settings",
-                               side_effect=lambda: dict(settings or {})), \
-             mock.patch.object(claude_api.app_state, "get_model_settings",
-                               side_effect=lambda model, base=None: dict(settings or {})):
-            return await claude_api.anthropic_models_data(SimpleNamespace(get_total_keys=lambda: 1))
+        snapshot = {"model_overrides": {model: dict(settings or {}) for model in models}}
+        with mock.patch.object(translated_catalog, "get_express_models", return_value=list(models)), \
+             mock.patch.object(translated_catalog.app_state, "get_settings", return_value=snapshot):
+            return await translated_catalog.anthropic_models_data(SimpleNamespace(get_total_keys=lambda: 1))
 
     async def test_variants_listed_alongside_aliases(self):
         data = await self._data(AVAILABLE, {"anti_truncation_mode": "stream"})
@@ -209,7 +208,7 @@ class NativeAliasPassthroughHarness(unittest.TestCase):
         patches = [
             mock.patch.object(main, "stats", self.stats),
             mock.patch.object(gemini_native, "stats", self.stats), mock.patch.object(native_passthrough, "stats", self.stats),
-            mock.patch.object(gemini_native, "API_KEY", "client-key"),
+            mock.patch.object(auth, "API_KEY", "client-key"),
             mock.patch.object(main.app.state, "express_key_manager", self.manager),
             mock.patch.object(native_passthrough, "passthrough_client_pool",
                               types.SimpleNamespace(get=lambda factory, proxy_uri=None: self.upstream)),
@@ -420,7 +419,7 @@ class ClaudeCompletionLogTests(unittest.IsolatedAsyncioTestCase):
         return namespace
 
     async def _run(self, body, upstream_response):
-        with mock.patch.object(claude_api, "get_express_models",
+        with mock.patch.object(translated_catalog, "get_express_models",
                                mock.AsyncMock(return_value=list(AVAILABLE))), \
              mock.patch.object(claude_api, "call_upstream",
                                mock.AsyncMock(return_value=upstream_response)):

@@ -249,18 +249,18 @@ class IngressReceive:
 async def early_generation_auth(scope):
     """Reuse each protocol's auth before FastAPI can read/parse its body."""
     from fastapi import Request
-    from auth import get_api_key
-    from routes.claude_api import ClaudeAPIError, get_claude_auth
-    from routes.gemini_native import NativeAPIError, get_gemini_auth
-    from request_errors import ingress_error_response
+    from auth import get_api_key, get_claude_auth, get_gemini_auth
+    from protocol_errors import ClaudeAPIError, NativeAPIError
+    from request_errors import generation_protocol, ingress_error_response
 
     request = Request(scope)
     path, headers = scope["path"], request.headers
-    if path.startswith(("/v1/models/", "/v1beta/models/")):
+    protocol = generation_protocol(path)
+    if protocol == "gemini":
         dependency = get_gemini_auth
         kwargs = dict(request=request, authorization=headers.get("authorization"),
                       x_goog_api_key=headers.get("x-goog-api-key"))
-    elif path == "/v1/messages" or path.startswith("/v1/messages/"):
+    elif protocol == "anthropic":
         dependency = get_claude_auth
         kwargs = dict(request=request, authorization=headers.get("authorization"),
                       x_api_key=headers.get("x-api-key"), x_goog_api_key=headers.get("x-goog-api-key"))

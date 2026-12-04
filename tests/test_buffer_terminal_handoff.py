@@ -56,7 +56,7 @@ class BufferTerminalTests(unittest.IsolatedAsyncioTestCase):
         path = "/v1/chat/completions"
         body = {"model": "gemini-test", "stream": True, "messages": [{"role": "user", "content": "hello"}]}
         baseline = generation_limiter.active
-        with patch.object(chat_api, "_dispatch_upstream", return_value=StreamingResponse(
+        with patch.object(channel_dispatch, "_dispatch_upstream", return_value=StreamingResponse(
                 source(), media_type="text/event-stream")) as dispatch, \
              patch.object(resumable, "request_timeout_seconds", return_value=.1):
             first = await asyncio.wait_for(self.client.post(path, json=body), 2)
@@ -107,7 +107,7 @@ class BufferTerminalTests(unittest.IsolatedAsyncioTestCase):
                     closed.set()
 
         body = {"model": "gemini-test", "stream": True, "messages": []}
-        with patch.object(chat_api, "_dispatch_upstream", return_value=StreamingResponse(
+        with patch.object(channel_dispatch, "_dispatch_upstream", return_value=StreamingResponse(
                 source(), media_type="text/event-stream")), \
              patch.object(resumable, "SETUP_CLOSE_TIMEOUT_SECONDS", .08), \
              patch.object(resumable, "request_timeout_seconds", return_value=2):

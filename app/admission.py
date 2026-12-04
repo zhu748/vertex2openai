@@ -5,6 +5,7 @@ import threading
 
 import anyio
 from fastapi.responses import StreamingResponse
+from json_encoding import StructuredCompletion
 from runtime_state import app_state
 from proxy_resolver import ProxyUsage, current_proxy_usage
 from request_tracking import PayloadObserver, current_trace
@@ -348,7 +349,10 @@ def limit_generation(function):
         if not isinstance(response, StreamingResponse):
             if lease.trace:
                 observer = PayloadObserver(lease.trace, sse=False)
-                observer.feed(getattr(response, "body", b""), final=True)
+                if isinstance(response, StructuredCompletion):
+                    observer.feed_complete_payload(response.content, response.json_size)
+                else:
+                    observer.feed(getattr(response, "body", b""), final=True)
                 if response.status_code >= 400:
                     lease.trace.fail(f"上游返回 HTTP {response.status_code}", response.status_code)
             lease.release("succeeded" if response.status_code < 400 else "error")

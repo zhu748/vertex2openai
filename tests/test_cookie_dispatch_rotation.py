@@ -10,7 +10,8 @@ from fastapi.responses import JSONResponse
 import channel_dispatch as dispatch
 from credential_manager import COOKIE_AUTH_FAILURE_THRESHOLD, COOKIE_COOLDOWN_SECONDS, credential_manager
 from main import app
-from routes import claude_api, gemini_native
+import translated_catalog
+from routes import gemini_native
 from runtime_state import app_state
 from upstreams import cookie_delivery, cookie_native, cookie_proxy
 
@@ -142,7 +143,7 @@ class CookieDispatchRotationTests(unittest.IsolatedAsyncioTestCase):
         manager = app.state.express_key_manager
         keys = self.enterContext(patch.object(manager, "get_records", return_value=[]))
         self.enterContext(patch.object(app_state, "get_channel_mode", return_value="mixed"))
-        self.enterContext(patch.object(claude_api, "_available_models", new=AsyncMock(return_value=[model])))
+        self.enterContext(patch.object(translated_catalog, "available_models", new=AsyncMock(return_value=[model])))
         clock = SimpleNamespace(now=0.0)
         self.enterContext(patch("credential_manager.time", SimpleNamespace(time=lambda: clock.now)))
         for now, record in zip((900.0, 901.0, 1000.0, 1005.0), self.rows, strict=True):

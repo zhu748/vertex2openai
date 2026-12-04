@@ -39,7 +39,10 @@ async def probe_account(record: dict, *, resolve=None) -> dict:
 
 async def _probe_current_account(record: dict) -> dict:
     """Use a nonexistent model; reject ambiguous responses without quarantining."""
-    from upstreams.cookie_transport import grpc_status_code, is_cookie_expired_error
+    from upstreams.cookie_response import envelope_errors
+    from upstreams.cookie_transport import (
+        QUERY_SIGNATURE_ERROR, grpc_status_code, is_cookie_expired_error, is_query_signature_error,
+    )
 
     started = time.monotonic()
     account_id = record.get("id", "")
@@ -82,6 +85,9 @@ async def _probe_current_account(record: dict) -> dict:
     except Exception as exc:
         return done("error", f"网络/代理或响应读取错误：{type(exc).__name__}: {exc}")
 
+    if status_code == 400 and is_query_signature_error(data):
+        return done("error", QUERY_SIGNATURE_ERROR)
+
     try:
         parser = JsonObjects(limit=MAX_PROBE_RESPONSE_BYTES)
         objects = list(parser.feed(data.decode("utf-8")))
@@ -89,6 +95,7 @@ async def _probe_current_account(record: dict) -> dict:
         errors = []
         recognized = False
         for obj in objects:
+            errors.extend(envelope_errors(obj))
             results = obj.get("results")
             if not isinstance(results, list):
                 continue
@@ -96,10 +103,11 @@ async def _probe_current_account(record: dict) -> dict:
                 if not isinstance(result, dict):
                     raise ValueError("探测返回无效的 results 记录")
                 recognized |= isinstance(result.get("data"), dict) and bool(result["data"])
-                for error in result.get("errors") or []:
-                    if not isinstance(error, dict):
-                        raise ValueError("探测返回无效的 errors 记录")
-                    errors.append(error)
+                errors.extend(envelope_errors(result))
+        if any(is_query_signature_error(error) for error in errors):
+            return done("error", QUERY_SIGNATURE_ERROR)
+        if any(not isinstance(error, dict) for error in errors):
+            raise ValueError("探测返回无效的 errors 记录")
         # Evaluate all errors: a later NOT_FOUND cannot hide an auth rejection.
         codes = {grpc_status_code(error) for error in errors}
         detail = next((str(error["message"]) for error in errors if error.get("message")), "")

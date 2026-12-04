@@ -120,22 +120,29 @@ class CookieKeywordNarrowingTests(unittest.TestCase):
 
 class HotConfigTests(unittest.TestCase):
     def test_signature_defaults(self):
-        with mock.patch("runtime_state.app_state.get_setting", return_value=""):
+        with mock.patch("runtime_state.app_state.get_committed_settings", return_value={}), \
+             mock.patch("runtime_state.app_state.get_setting", return_value=""):
             self.assertEqual(get_stream_query_signature(), STREAM_GENERATE_QUERY_SIGNATURE)
             self.assertEqual(get_client_version(), DEFAULT_CLIENT_VERSION)
             self.assertEqual(get_authuser(), "0")
 
     def test_signature_override_wins(self):
-        with mock.patch("runtime_state.app_state.get_setting", return_value="NEW/SIGNATURE=="):
+        with mock.patch("runtime_state.app_state.get_committed_settings", return_value={
+            "cookie_query_signature": "NEW/SIGNATURE==", "cookie_client_version": "version-override",
+        }), mock.patch("runtime_state.app_state.get_setting", return_value="1"):
             self.assertEqual(get_stream_query_signature(), "NEW/SIGNATURE==")
-            self.assertEqual(get_client_version(), "NEW/SIGNATURE==")
-            self.assertEqual(get_authuser(), "NEW/SIGNATURE==")
+            self.assertEqual(get_client_version(), "version-override")
+            self.assertEqual(get_authuser(), "1")
 
     def test_probe_body_uses_hot_signature(self):
         from upstreams.cookie_request import build_probe_body
-        with mock.patch("runtime_state.app_state.get_setting", return_value="sig-override"):
+        with mock.patch("runtime_state.app_state.get_committed_settings", return_value={
+            "cookie_query_signature": "sig-override", "cookie_client_version": "version-override",
+        }) as snapshot:
             body = build_probe_body("proj-x")
+        snapshot.assert_called_once_with("cookie_query_signature", "cookie_client_version")
         self.assertEqual(body["querySignature"], "sig-override")
+        self.assertEqual(body["requestContext"]["clientVersion"], "version-override")
         model = body["variables"]["model"]
         self.assertIn("proj-x", model)
         self.assertIn("__cookie_health_probe__", model)

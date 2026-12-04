@@ -169,6 +169,18 @@ async function runAction(button, action) {
     window.consoleChannels?.sync?.();
   }
 }
+const cookieActions = {
+  test: () => testCookieAccount(null),
+  save: () => saveCookieAccounts(),
+  refresh: () => refreshCookies()
+};
+for (const button of document.querySelectorAll('button[data-cookie-action]')) {
+  const action = button.dataset.cookieAction;
+  button.addEventListener('click', () => {
+    if (action === 'add') addCookieAccount();
+    else runAction(button, cookieActions[action]);
+  });
+}
 document.addEventListener('input', (event) => {
   event.target.removeAttribute('aria-invalid');
   window.consoleForms?.clearError(event.target);

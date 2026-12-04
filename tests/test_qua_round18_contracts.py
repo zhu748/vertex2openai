@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 import config as app_config
 from claude_protocol import estimate_text_tokens
 from request_errors import (
-    _error_builder_for,
+    generation_protocol,
     body_too_large_response,
     ingress_error_response,
     validation_error_response,
@@ -175,12 +175,13 @@ class RequestErrorShapeContracts(unittest.TestCase):
     """QUA-P2-1：单点分派后三协议错误形状与旧实现逐字段一致。"""
 
     def test_builder_kinds(self):
-        self.assertEqual(_error_builder_for("/v1/messages")[0], "anthropic")
-        self.assertEqual(_error_builder_for("/v1/messages/count_tokens")[0], "anthropic")
-        self.assertEqual(_error_builder_for("/v1/models/x:generateContent")[0], "gemini")
-        self.assertEqual(_error_builder_for("/v1beta/models/x")[0], "gemini")
-        self.assertEqual(_error_builder_for("/v1/chat/completions")[0], "openai")
-        self.assertEqual(_error_builder_for("/api/whatever")[0], "openai")
+        self.assertEqual(generation_protocol("/v1/messages"), "anthropic")
+        self.assertEqual(generation_protocol("/v1/messages/count_tokens"), "anthropic")
+        self.assertEqual(generation_protocol("/v1/models/x:generateContent"), "gemini")
+        self.assertEqual(generation_protocol("/v1beta/models/x"), "gemini")
+        self.assertEqual(generation_protocol("/v1/chat/completions"), "chat")
+        self.assertEqual(generation_protocol("/v1/responses"), "responses")
+        self.assertIsNone(generation_protocol("/api/whatever"))
 
     def test_openai_param_sentinel_serializes_null(self):
         # 有字段定位时 param = 字段路径；无 loc 时显式序列化 null（键保留）

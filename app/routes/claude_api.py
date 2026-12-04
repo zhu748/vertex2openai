@@ -39,7 +39,7 @@ import threading
 import time
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from google.genai import types
 from starlette.background import BackgroundTask
@@ -48,34 +48,28 @@ from starlette.requests import ClientDisconnect
 from admission import GenerationCapacityError, ManagedStreamingResponse
 from signature_origin import DeliveredOrigin, bind_signature_origins
 from claude_signature_projection import OmittedClaudeProjection, bind_omitted_claude_projection
-from auth import constant_time_equal, extract_candidate_key
+from auth import get_claude_auth
 from claude_protocol import (
-    CANONICAL_CLAUDE_MODELS,
     ClaudeRequestError,
     ClaudeStreamState,
     PING_EVENT,
     anthropic_error_type,
-    anthropic_models_payload,
     anthropic_omit_thinking,
     anthropic_to_openai_request,
     estimate_request_tokens,
     error_event,
-    is_claude_catalog_alias_target,
     new_message_id,
-    new_request_id,
     openai_completion_to_anthropic,
     resolve_claude_model,
 )
 from catalog_availability import CatalogAvailability
-from catalog_pagination import CatalogPageError, anthropic_model_page
-from config import API_KEY
+from protocol_errors import ClaudeAPIError as ClaudeAPIError, claude_error
 from express_endpoint import resolve_express_model_path
 from generation_config import function_tools, system_instruction
 from logger import stats
 from json_encoding import LargeJSONResponse
 from media_tasks import prompt_needs_media_pool, run_media_task
 from message_processing import create_gemini_prompt
-from model_loader import get_express_models
 from proxy_failover import FailoverSDKClient, ProxyChain, ProxyResolveError
 from proxy_resolver import ProxyUsage, current_proxy_usage
 from replay_event import ReplayEvent
@@ -86,9 +80,10 @@ from response_validation import IncompleteResponseError
 from request_connection import BodyTooLargeError, ClientConnection
 from stream_cleanup import await_owned_close
 from request_ingress import IngressError
-from routes.chat_api import call_upstream
+from channel_dispatch import call_upstream
 from runtime_state import app_state
 from streaming import ByteBoundedQueue, SSE_NO_BUFFER_HEADERS, sse_frames
+import translated_catalog
 from tool_policy import validate_parallel_tool_calls
 from request_validation import validate_model_response_format
 from schema_validation import SchemaValidationError, preflight_schema_contracts
@@ -104,52 +99,6 @@ router = APIRouter()
 # （对齐 vertex-master 的 10s ping ticker，取「空闲才补」语义）。
 IDLE_PING_SECONDS = 10.0
 
-
-class ClaudeAPIError(Exception):
-    """携带 Anthropic 错误 JSONResponse 的异常，由 main.py 注册的全局
-    exception_handler 转成响应（依赖函数里不能直接 return Response）。"""
-
-    def __init__(self, response: JSONResponse):
-        self.response = response
-        super().__init__("ClaudeAPIError")
-
-
-def claude_error(status: int, err_type: str, message: str) -> JSONResponse:
-    """构造 Anthropic 错误体（官方形状 {"type":"error","error":{...},"request_id":...}）。"""
-    return JSONResponse(status_code=status, content={
-        "type": "error",
-        "error": {"type": err_type, "message": message},
-        "request_id": new_request_id(),
-    })
-
-
-# ============================================================
-# 认证：x-api-key（Anthropic 标准）> Bearer > x-goog-api-key > ?key=
-# ============================================================
-
-async def get_claude_auth(
-    request: Request,
-    authorization: Optional[str] = Header(None, include_in_schema=False),
-    x_api_key: Optional[str] = Header(None, alias="x-api-key", include_in_schema=False),
-    x_goog_api_key: Optional[str] = Header(None, alias="x-goog-api-key", include_in_schema=False),
-) -> str:
-    if not API_KEY:
-        raise ClaudeAPIError(claude_error(503, "api_error", "服务端未配置 API_KEY，无法鉴权。"))
-    candidate = extract_candidate_key(
-        request, authorization=authorization or "",
-        x_api_key=x_api_key or "", x_goog_api_key=x_goog_api_key or "")
-    if not candidate:
-        raise ClaudeAPIError(claude_error(
-            401, "authentication_error",
-            "缺少 API Key：请传入 x-api-key 或 Authorization: Bearer 请求头。"))
-    if not constant_time_equal(str(candidate), API_KEY):
-        raise ClaudeAPIError(claude_error(401, "authentication_error", "API Key 无效。"))
-    return str(candidate)
-
-
-# ============================================================
-# 工具函数
-# ============================================================
 
 async def _parse_json_body(fastapi_request: Request, *, cache_decoded: bool = True) -> dict:
     """手动解析 JSON 体：让 400 错误保持 Anthropic 形状（而非 FastAPI 422）。"""
@@ -173,26 +122,14 @@ def _track_channel() -> str:
     return "cookie" if app_state.is_web_proxy_enabled() else "express"
 
 
-async def _available_models() -> list:
-    try:
-        return list(await get_express_models() or [])
-    except Exception:
-        return []
-
-
-def _reachable_alias_candidates(available: list, policy: CatalogAvailability) -> list[str]:
-    return [model for model in available if isinstance(model, str)
-            and is_claude_catalog_alias_target(model) and policy.supports_translated(model)]
-
-
 async def _resolve_request_model(model: str, request: Request) -> tuple[str, str]:
     if not model.strip().lower().startswith("claude"):
         return resolve_claude_model(model)
-    available = await _available_models()
+    available = await translated_catalog.available_models()
     manager = getattr(getattr(getattr(request, "app", None), "state", None), "express_key_manager", None)
     if manager is None:
         return resolve_claude_model(model, available)
-    reachable = _reachable_alias_candidates(available, CatalogAvailability.read(app_state, manager))
+    reachable = translated_catalog.reachable_alias_candidates(available, CatalogAvailability.read(app_state, manager))
     # Explicit legacy alias requests retain the old path when no configured
     # target is known to be reachable. Do not advertise an unverified target.
     return resolve_claude_model(model, reachable or available)
@@ -748,57 +685,3 @@ async def claude_hello(fastapi_request: Request):
 async def claude_hello_method_guard(fastapi_request: Request):
     """Claude Code 网关探测仅接受 GET/HEAD。"""
     return claude_error(405, "invalid_request_error", "method not allowed: use GET")
-
-
-# ============================================================
-# Anthropic 格式模型目录（供 models_api 的 /v1/models 复用）
-# ============================================================
-
-def is_anthropic_client(fastapi_request: Request) -> bool:
-    """/v1/models 的响应格式判定：anthropic-version 头或 x-api-key 头存在
-    即视为 Anthropic 客户端（OpenAI 客户端发 Authorization: Bearer）。
-    getattr 兜底：单测里常以 SimpleNamespace 直调路由，请求对象可能没有 headers。"""
-    headers = getattr(fastapi_request, "headers", None) or {}
-    get_header = getattr(headers, "get", None)
-    if callable(get_header):
-        if get_header("anthropic-version"):
-            return True
-        return bool(get_header("x-api-key"))
-    return False
-
-
-async def anthropic_models_data(express_key_manager) -> dict:
-    """Anthropic 模型目录数据体（列表 /v1/models 与单模型检索共用）。
-
-    变体目录与 OpenAI /v1/models 同源展开（model_catalog.catalog_variant_ids
-    单一事实源）：-search 变体与按模型设置开启的抗截断后缀一并列出——
-    请求侧 resolve_claude_model 对非 claude-* 名字原样透传，Claude 客户端
-    可直接使用这些变体，目录应与实际能力一致。
-    """
-    from model_catalog import catalog_variant_ids
-    from model_capabilities import split_model_alias
-
-    policy = CatalogAvailability.read(app_state, express_key_manager)
-    if not (policy.translated_express or policy.translated_cookie_projects):
-        return anthropic_models_payload([], [], alias_targets={})
-    available = await _available_models()
-    candidates = _reachable_alias_candidates(available, policy)
-    targets = ({alias: resolve_claude_model(alias, candidates)[1] for alias in CANONICAL_CLAUDE_MODELS}
-               if candidates else {})
-    settings_base = app_state.get_settings()
-    variants: list[str] = []
-    for model_id in available:
-        if policy.supports_translated(model_id):
-            plain_id, _ = split_model_alias(model_id)
-            effective = app_state.get_model_settings(plain_id, base=settings_base)
-            variants.extend(catalog_variant_ids(model_id, effective))
-    return anthropic_models_payload(available, variants, alias_targets=targets)
-
-
-async def anthropic_model_list(query_params, express_key_manager) -> JSONResponse:
-    data = await anthropic_models_data(express_key_manager)
-    try:
-        page = anthropic_model_page(data["data"], query_params)
-    except CatalogPageError as exc:
-        return claude_error(400, "invalid_request_error", str(exc))
-    return JSONResponse(content=page)

@@ -11,8 +11,7 @@ import model_capabilities as mc
 from channel_capabilities import COOKIE_STRUCTURED_OUTPUT_DISABLED_MESSAGE, cookie_feature_error, cookie_settings_model
 from cookie_auth import (
     STREAM_GENERATE_OPERATION_NAME,
-    get_client_version,
-    get_stream_query_signature,
+    get_graphql_settings,
 )
 from image_history import ManagedImageHistory
 from media_tasks import prompt_needs_media_pool, run_media_task
@@ -25,7 +24,7 @@ from message_processing import (
 from models import OpenAIRequest, normalize_content_part
 from ordinary_history import exact_ordinary_slots
 from runtime_state import app_state
-from schema_validation import SchemaValidationError, sanitize_for_gemini
+from schema_validation import SchemaValidationError, prepare_request_schema
 from signature_destination import publisher_destination, studio_model_resource
 from thought_signatures import (
     ordinary_signature,
@@ -84,26 +83,16 @@ def build_probe_body(project_id: str) -> dict:
     Cookie 通过了认证，只是模型不存在；Cookie 失效则返回 401/403 或
     gRPC 7/16。全程不触发生成、不消耗配额。供 /api/cookie-accounts/test 使用。
     """
-    return {
-        "requestContext": _build_request_context(project_id),
-        "querySignature": get_stream_query_signature(),
-        "operationName": STREAM_GENERATE_OPERATION_NAME,
-        "variables": {
-            "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
-            "model": f"projects/{project_id}/locations/global/publishers/google/models/__cookie_health_probe__",
-            "generationConfig": {"maxOutputTokens": 1},
-        },
-    }
+    return build_graphql_body(project_id, {
+        "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+        "model": f"projects/{project_id}/locations/global/publishers/google/models/__cookie_health_probe__",
+        "generationConfig": {"maxOutputTokens": 1},
+    })
 
 
-def _build_request_context(project_id: str) -> dict:
-    """
-    构建 batchGraphql 的 requestContext
-    包含 experimentFlagsBinary，这是 Express Mode 权限的关键标识。
-    clientVersion 可被控制台 cookie_client_version 设置热覆盖（Console 前端版本老化时抓包更新）。
-    """
+def _build_request_context(project_id: str, client_version: str) -> dict:
     return {
-        "clientVersion": get_client_version(),
+        "clientVersion": client_version,
         "pagePath": "/agent-platform/studio/multimodal",
         "pageViewId": int(time.time() * 1000) % (10**15),
         "trackingId": str(int(time.time() * 1000000) % (10**17)),
@@ -114,6 +103,17 @@ def _build_request_context(project_id: str) -> dict:
         "jurisdiction": "global",
         "experimentFlagsBinary": _get_experiment_flags(),
         "localizationData": {"locale": "zh_CN", "timezone": "Asia/Hong_Kong"},
+    }
+
+
+def build_graphql_body(project_id: str, variables: dict) -> dict:
+    """Wrap provider variables using one snapshot of the GraphQL settings."""
+    signature, client_version = get_graphql_settings()
+    return {
+        "requestContext": _build_request_context(project_id, client_version),
+        "querySignature": signature,
+        "operationName": STREAM_GENERATE_OPERATION_NAME,
+        "variables": variables,
     }
 
 
@@ -171,9 +171,7 @@ def _structured_output(request: OpenAIRequest, profile: dict) -> dict | None:
         # OpenAI 契约里 json_schema 类型必须带 schema 对象；与 Express 通道
         # 同口径（那边缺 schema 时仅发 mime 类型，这里保持一致不发 schema）。
         return {}
-    return _cookie_ui_schema(
-        sanitize_for_gemini({key: value for key, value in schema.items() if key != "$schema"})
-    )
+    return _cookie_ui_schema_node(prepare_request_schema(schema, strip_dialect=True))
 
 
 def classify_tool_traffic(messages: list, tools: Any = None) -> dict:
@@ -212,7 +210,7 @@ _SCHEMA_TYPES = {
 
 def _cookie_ui_schema(schema: Any) -> Any:
     # Resolve references against the complete root before recursing into fields.
-    return _cookie_ui_schema_node(sanitize_for_gemini(schema))
+    return _cookie_ui_schema_node(prepare_request_schema(schema))
 
 
 def _cookie_ui_schema_node(schema: Any) -> Any:
@@ -764,16 +762,10 @@ def build_request_body(
             reason = "当前模型不支持内建搜索"
         print(f"⚠️ [Studio 搜索] {model_name} | 忽略搜索：{reason}。")
 
-    return {
-        "requestContext": _build_request_context(project_id),
-        "querySignature": get_stream_query_signature(),
-        "operationName": STREAM_GENERATE_OPERATION_NAME,
-        "variables": variables,
-    }
+    return build_graphql_body(project_id, variables)
 
 
 # 公共别名（2026-11 P2-7）：cookie_native 不再 import 下划线私有名；
 # 引擎内部调用与既有测试 patch seam（原名）不受影响。
-build_request_context = _build_request_context
 cookie_ui_schema = _cookie_ui_schema
 native_default_safety_settings = _native_default_safety_settings

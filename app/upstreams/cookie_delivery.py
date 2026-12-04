@@ -36,7 +36,7 @@ from credential_manager import credential_manager
 from first_reply import timed_call
 from impersonate import open_upstream_client
 from logger import stats
-from json_encoding import LargeJSONResponse
+from json_encoding import LargeJSONResponse, StructuredCompletion
 from message_processing import iter_giant_content, safety_ratings_presentation
 from models import wants_json_output
 from signature_destination import UNQUALIFIED, note_accepted_destination
@@ -83,11 +83,13 @@ from upstreams.cookie_response import (
     openai_tool_call,
 )
 from upstreams.cookie_transport import (
+    QUERY_SIGNATURE_ERROR,
     api_error_details,
     cookie_retry_backoff,
     cookie_retry_backoff_heartbeats,
     is_native_tool_error_response,
     is_native_tool_rejection,
+    is_query_signature_error,
     stream_events,
 )
 from usage import (
@@ -232,21 +234,21 @@ async def _attempt_context(gen: "CookieGeneration", body_cache: _RequestBodyCach
 
 
 class _BackoffPolicy:
-    """cookie_retry_backoff 六处调用的参数包（QUA-P1-2 收敛）。
+    """One Cookie generation's retry budget and wait behavior."""
 
-    退避窗口（backoff/jitter）与断连检测句柄在一次交付内不变，只有
-    attempt / error / label / retry_after 逐次变化；生图整取路径
-    （_collect_full_response）不经 gen，显式传参构造。
-    """
-
-    def __init__(self, fastapi_request: "Request", backoff_sec: float, jitter_sec: float):
+    def __init__(self, fastapi_request: "Request", retry_max: int, backoff_sec: float, jitter_sec: float):
         self.fastapi_request = fastapi_request
+        self.retry_max = retry_max
         self.backoff_sec = backoff_sec
         self.jitter_sec = jitter_sec
 
     @classmethod
     def from_gen(cls, gen: "CookieGeneration") -> "_BackoffPolicy":
-        return cls(gen.fastapi_request, gen.backoff_sec, gen.jitter_sec)
+        return cls(gen.fastapi_request, gen.retry_max, gen.backoff_sec, gen.jitter_sec)
+
+    def allows_status(self, code: int, attempt: int, retry_after: str | None) -> bool:
+        return (attempt < self.retry_max and is_retryable_status(code)
+                and advisory_fits(retry_after, self.fastapi_request))
 
     async def wait(self, attempt: int, *, error: str, label: str, retry_after: Optional[str]=None) -> bool:
         """退避等待：True=继续下一次尝试，False=客户端已断开（调用方
@@ -260,6 +262,26 @@ class _BackoffPolicy:
             error=error,
             label=label,
         )
+
+    def heartbeats(self, attempt: int, *, error: str, label: str, retry_after: str | None) -> AsyncIterator[str]:
+        return cookie_retry_backoff_heartbeats(
+            self.fastapi_request, retry_after=retry_after, backoff_sec=self.backoff_sec,
+            attempt=attempt, jitter_sec=self.jitter_sec, error=error, label=label,
+        )
+
+
+async def _post_whole_response(model: str, client_kwargs: dict, headers: dict, body: dict) -> Any:
+    """Send one complete Cookie request and release its client lease at completion."""
+    async with open_upstream_client(client_kwargs) as client:
+        upstream_attempt()
+        return await timed_call(model, client.post(BATCH_GRAPHQL_URL, headers=headers, json=body), whole_call=True)
+
+
+def _http_error_detail(response: Any, limit: int) -> str:
+    diagnostic = response.text
+    if response.status_code == 400 and is_query_signature_error(diagnostic):
+        return QUERY_SIGNATURE_ERROR
+    return diagnostic[:limit]
 
 
 def _client_gone(message: str = "客户端已断开连接。") -> JSONResponse:
@@ -352,7 +374,7 @@ async def _collect_full_response(
         prefill_active=prefill_active,
         force_search=force_search,
     )
-    backoff = _BackoffPolicy(fastapi_request, backoff_sec, jitter_sec)
+    backoff = _BackoffPolicy(fastapi_request, retry_max, backoff_sec, jitter_sec)
     for attempt in range(retry_max + 1):
         if await fastapi_request.is_disconnected():
             return dict(_CLIENT_GONE_RESULT)
@@ -369,20 +391,10 @@ async def _collect_full_response(
                     "code": 401,
                     "message": "Cookie 中未找到 SAPISID，无法计算认证头。",
                 }
-            async with open_upstream_client(client_kwargs) as client:
-                upstream_attempt()
-                # 整取响应（生图假流式路径）：不参与首回复计时（2026-11
-                # 语义，见 first_reply.timed_call）；挂起由 httpx read 超时
-                # （180s）与整轮期限兑底。
-                response = await timed_call(
-                    base_model_name,
-                    client.post(BATCH_GRAPHQL_URL, headers=req_headers, json=body),
-                    whole_call=True,
-                )
+            response = await _post_whole_response(base_model_name, client_kwargs, req_headers, body)
 
             hint = response_retry_after(response)
-            if (is_retryable_status(response.status_code) and attempt < retry_max
-                    and advisory_fits(hint, fastapi_request)):
+            if backoff.allows_status(response.status_code, attempt, hint):
                 if not await backoff.wait(
                     attempt,
                     retry_after=hint,
@@ -402,7 +414,7 @@ async def _collect_full_response(
                     "kind": "error",
                     "code": response.status_code,
                     "retry_after": hint,
-                    "message": f"HTTP {response.status_code}: {response.text[:300]}",
+                    "message": f"HTTP {response.status_code}: {_http_error_detail(response, 300)}",
                 }
 
             # 生图内存（2026-11 第三轮）：状态码/重试判断完成后立即释放
@@ -484,12 +496,7 @@ async def _collect_full_response(
             thought_pieces = None
             cursor = None
 
-            if (
-                api_error
-                and is_retryable_status(api_error_status)
-                and advisory_fits(hint, fastapi_request)
-                and attempt < retry_max
-            ):
+            if api_error and backoff.allows_status(api_error_status, attempt, hint):
                 if not await backoff.wait(
                     attempt, retry_after=hint, error=api_error, label="生图 429/限流",
                 ):
@@ -1101,6 +1108,7 @@ async def deliver_stream_events(gen: "CookieGeneration") -> AsyncIterator[str]:
     单次尝试的状态经 _StreamAttemptState 传递。
     """
     body_cache = _body_cache_for(gen)
+    backoff = _BackoffPolicy.from_gen(gen)
     settings_model = cookie_settings_model(gen.model_display, gen.project_id, gen.base_model_name)
 
     for attempt in range(gen.retry_max + 1):
@@ -1133,33 +1141,26 @@ async def deliver_stream_events(gen: "CookieGeneration") -> AsyncIterator[str]:
             finally:
                 await events.aclose()
 
-            # 如果标记了需要重试，在当前 attempt 结束时等待并开启下一次循环
-            if st.retry_error is not None:
-                # 重试前再次确认客户端仍在
-                if await gen.fastapi_request.is_disconnected():
-                    print("ℹ️ [Studio] 客户端已断开连接，取消后续重试。")
-                    return
-                # 退避等待期间持续吐心跳，保活前端连接（issue4：3.1-pro 频繁 429 长等待易被前端断开）
-                async for hb in cookie_retry_backoff_heartbeats(
-                    gen.fastapi_request,
-                    retry_after=getattr(st.retry_error, "retry_after", None),
-                    backoff_sec=gen.backoff_sec, attempt=attempt,
-                    jitter_sec=gen.jitter_sec,
-                    error=str(st.retry_error), label="可重试拥堵/限流",
-                ):
-                    yield hb
-                if await gen.fastapi_request.is_disconnected():
-                    print("ℹ️ [Studio] 客户端已断开连接，取消后续重试。")
-                    return
-                gen.start_time = time.time()
-                continue
-
-            # 错误帧已发完（transport / api_error_text / cookie_error / retryable-fatal）
-            if st.terminated:
+        # Upstream events and their client lease are closed before backoff or final framing.
+        if st.retry_error is not None:
+            if await gen.fastapi_request.is_disconnected():
+                print("ℹ️ [Studio] 客户端已断开连接，取消后续重试。")
                 return
+            async for hb in backoff.heartbeats(
+                attempt, error=str(st.retry_error), label="可重试拥堵/限流",
+                retry_after=getattr(st.retry_error, "retry_after", None),
+            ):
+                yield hb
+            if await gen.fastapi_request.is_disconnected():
+                print("ℹ️ [Studio] 客户端已断开连接，取消后续重试。")
+                return
+            gen.start_time = time.time()
+            continue
+
+        if not st.terminated:
             async for frame in _finalize_cookie_stream(gen, st):
                 yield frame
-            return
+        return
 
 async def deliver_stream_frames(gen: "CookieGeneration") -> AsyncIterator[str]:
 
@@ -1468,7 +1469,7 @@ def _assemble_whole_response(gen: "CookieGeneration", st: _WholeBodyState) -> "R
         ],
         "usage": usage,
     }
-    response_class = LargeJSONResponse if gen.is_image else JSONResponse
+    response_class = StructuredCompletion if typed_output else LargeJSONResponse if gen.is_image else JSONResponse
     response = response_class(content=payload)
     if not gen.request_obj.stream:
         note_accepted_destination(gen.request_obj, gen.signature_destination, response=response)
@@ -1494,11 +1495,7 @@ async def _collect_with_tool_fallback(
     an actual provider rejection before any output, never words in user/tool data.
     """
     while True:
-        async with open_upstream_client(gen.client_kwargs) as client:
-            upstream_attempt()
-            response = await timed_call(
-                gen.base_model_name, client.post(BATCH_GRAPHQL_URL, headers=headers, json=body), whole_call=True
-            )
+        response = await _post_whole_response(gen.base_model_name, gen.client_kwargs, headers, body)
         if response.status_code == 200:
             # Drop the HTTP bytes before parsing possibly large media.
             hint = response_retry_after(response)
@@ -1540,12 +1537,7 @@ async def deliver_collect_response(gen: "CookieGeneration") -> "Response":
         # 客户端已断开则立即停止，避免无谓的上游调用与重试
         if await gen.fastapi_request.is_disconnected():
             print("ℹ️ [Studio] 客户端已断开连接，停止非流式重试。")
-            return JSONResponse(
-                status_code=499,
-                content=create_openai_error_response(
-                    499, "客户端已断开连接，请求已取消。", "client_closed_request"
-                ),
-            )
+            return _client_gone("客户端已断开连接，请求已取消。")
         if attempt:
             stats.add_retry()
         try:
@@ -1553,8 +1545,7 @@ async def deliver_collect_response(gen: "CookieGeneration") -> "Response":
 
             response, st, text_decoder = await _collect_with_tool_fallback(gen, body, req_headers, fallback_body)
             hint = response_retry_after(response) if response is not None else None
-            if (response is not None and is_retryable_status(response.status_code)
-                    and attempt < gen.retry_max and advisory_fits(hint, gen.fastapi_request)):
+            if response is not None and backoff.allows_status(response.status_code, attempt, hint):
                 if not await backoff.wait(
                     attempt, retry_after=hint, error=f"HTTP {response.status_code}: {response.text[:200]}",
                     label=f"HTTP {response.status_code}",
@@ -1563,6 +1554,7 @@ async def deliver_collect_response(gen: "CookieGeneration") -> "Response":
                 continue
 
             if response is not None:
+                detail = _http_error_detail(response, 500)
                 if response.status_code in (401, 403):
                     # Use the credential actually sent, not a possible replacement of this row.
                     credential_manager.record_cookie_auth_failure(gen.account_id, credential=gen.record)
@@ -1573,15 +1565,13 @@ async def deliver_collect_response(gen: "CookieGeneration") -> "Response":
                 return JSONResponse(
                     status_code=response.status_code,
                     headers={"retry-after": hint} if hint is not None else None,
-                    content=_cookie_error_payload(response.status_code, response.text[:500], retry_after=hint),
+                    content=_cookie_error_payload(response.status_code, detail, retry_after=hint),
                 )
 
             if (
                 st.api_error
                 and not st.tool_rejection
-                and is_retryable_status(st.api_error_status)
-                and advisory_fits(st.api_error_hint, gen.fastapi_request)
-                and attempt < gen.retry_max
+                and backoff.allows_status(st.api_error_status, attempt, st.api_error_hint)
             ):
                 if not await backoff.wait(
                     attempt, retry_after=st.api_error_hint, error=st.api_error, label="429/限流",

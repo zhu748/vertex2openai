@@ -1,11 +1,11 @@
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from request_ingress import current_ingress, hold_ingress
+from request_ingress import current_ingress
 from media_tasks import run_media_task
 from request_validation import validate_model_response_format, validate_openai_audio, validate_openai_search, validate_openai_logit_bias
 from schema_validation import SchemaValidationError, preflight_schema_contracts, validate_openai_tool_strictness
 from starlette.background import BackgroundTask, BackgroundTasks
-from starlette.requests import ClientDisconnect, HTTPConnection
+from starlette.requests import ClientDisconnect
 from request_connection import ClientConnection, RETAINED_JSON_READER_DISCONNECT
 from signature_origin import ChatOriginDelivery, bind_signature_origins
 from models import OpenAIRequest
@@ -13,7 +13,6 @@ from tool_policy import validate_model_tool_choice, validate_parallel_tool_calls
 from auth import get_api_key, get_api_key_flexible
 
 import asyncio
-from functools import partial
 import hashlib
 import json
 import math
@@ -27,8 +26,7 @@ from retry_policy import advisory_headers, bounded_sse_advisory, response_retry_
 from upstream_errors import error_status, extract_upstream_error, create_openai_error_response
 from logger import stats
 from streaming import SSE_NO_BUFFER_HEADERS
-from admission import (ManagedStreamingResponse, count_slow_setup_failure, image_limiter as image_limiter,
-                       limit_generation, run_with_image_limit, SETUP_FAST_WINDOW_SECONDS)
+from admission import ManagedStreamingResponse, image_limiter as image_limiter, SETUP_FAST_WINDOW_SECONDS
 from response_validation import IncompleteResponseError
 from request_tracking import configure as track_configure
 from json_encoding import iter_json_bytes, json_response_offloop
@@ -47,9 +45,7 @@ from resumable import (
     resolve_buffer,
     resume_cursor,
     resume_intent,
-    within_request_deadline,
-    buffered_setup_result,
-    fast_setup_completed,
+    initial_setup_response,
     FreshReplayCapacityError,
     ResumeRequestError,
 )
@@ -58,17 +54,9 @@ router = APIRouter()
 
 
 
-# ============================================================
-# 跨通道调度引擎本体已下沉至 channel_dispatch（2026-11 P2-7）。
-# 此处 re-export 维持三类历史契约：
-#   1. 路由端点对 _call_upstream/_dispatch_upstream 的模块属性 patch
-#      （tests 中 26 处 / 5 处）——本模块命名空间内的调用点仍解析到
-#      这里的绑定；
-#   2. 测试对 chat_api._sse_frame_kind 等引擎函数的直接调用；
-#   3. express_upstream / cookie_upstream 的对象属性 patch
-#      （patch 的是实例方法，跨模块共享同一实例）。
-# ============================================================
+# Compatibility exports for direct callers of the old Chat dispatch module.
 from channel_dispatch import (  # noqa: F401
+    call_upstream as _call_upstream,
     cookie_upstream,
     express_upstream,
     _apply_json_fallback,
@@ -87,20 +75,6 @@ from channel_dispatch import (  # noqa: F401
 )
 
 
-@limit_generation
-async def _call_upstream(request_obj: OpenAIRequest, fastapi_request: Request):
-    """选择上游；与 Gemini 原生接口共用生图内存并发闸。
-
-    留在路由层（2026-11 P2-7）：内部经本模块命名空间解析 _dispatch_upstream，
-    使 mock.patch("routes.chat_api._dispatch_upstream") 的隔离语义保持不变。
-    claude_api 经公共别名 call_upstream 调用，消除路由间私有 import。
-    """
-    return await run_with_image_limit(
-        request_obj.model, lambda: _dispatch_upstream(request_obj, fastapi_request)
-    )
-
-
-# 公共门面：claude_api 等兄弟路由的正式入口（不再 import 下划线私有名）。
 call_upstream = _call_upstream
 
 
@@ -182,10 +156,7 @@ def _begin_chat_origin_delivery(request):
 
 
 def _detach_chat_request(request: Request) -> DetachedRequest:
-    # Generation owns the parsed OpenAI request separately. Keep the same
-    # ASGI metadata and state without retaining the departed reader's body cache.
-    metadata = HTTPConnection(request.scope) if type(request) is Request else request
-    return DetachedRequest(metadata)
+    return DetachedRequest.from_request(request)
 
 
 async def _resumable_stream(fastapi_request: Request, request_obj: OpenAIRequest, api_key: str):
@@ -248,37 +219,21 @@ async def _resumable_stream(fastapi_request: Request, request_obj: OpenAIRequest
         candidate = proof if 200 <= resp.status_code < 300 else None
         if candidate is None and proof is not None:
             proof.discard()
-        pump_task = hold_ingress(asyncio.create_task(within_request_deadline(
-            buf, lambda: pump_stream(buf, resp.body_iterator, chat_proof=candidate))))
-        # 泵结束的收尾必须走 resp.aclose（若可用）而不是只关 body_iterator：
-        # resp 是 ManagedStreamingResponse，只有 aclose 才会执行 cleanup 链
-        # （case B 下会取消 setup 任务并关闭内层上游流；只关 body_iterator 会让
-        # 慢 prepare 后被取消的泵泄漏孤儿 setup 任务与在飞上游连接，2026-10 修复）。
-        # 正常耗尽路径下 aclose 幂等无害。
-        resumable_store.register_pump(stream_id, pump_task, buffer=buf,
-                                      close=getattr(resp, "aclose", None) or getattr(resp.body_iterator, "aclose", None))
+        # Close the response owner so nested setup/transport cleanup also runs.
+        resumable_store.start_pump(
+            buf, lambda: pump_stream(buf, resp.body_iterator, chat_proof=candidate),
+            close=getattr(resp, "aclose", None) or getattr(resp.body_iterator, "aclose", None),
+        )
         print(f"📦 [续传缓冲] {stream_id}（{id_src}）：后台泵已启动，上游读取与前端连接解绑。")
         return resp
 
-    setup_task = hold_ingress(asyncio.create_task(within_request_deadline(buf, start_stream)))
-    resumable_store.register_pump(stream_id, setup_task, buffer=buf)
-    # Fast setup errors keep their HTTP status. Slow preparation gets an SSE
-    # reader immediately, so image downloads/proxy setup cannot leave it idle.
-    if await fast_setup_completed(buf, setup_task, SETUP_FAST_WINDOW_SECONDS):
-        resp = buffered_setup_result(buf, setup_task)
-        if not isinstance(resp, StreamingResponse):
-            if buf.done and buf.payload is not None:
-                # A concurrent deadline/retirement may have won. Deliver and
-                # acknowledge the immutable accepted terminal, never a late one.
-                return _setup_http_receipt(fastapi_request, buf, replay=False, original=resp)
-            return resp
-    else:
-        # 慢路径：HTTP 200 + SSE 已经发给本次客户端，后台 setup 稍后失败时
-        # 异常/错误响应只会进缓冲（错误帧），middleware 永远看不到——大盘
-        # 上既非 success 也非 error（total ≠ success + error 永久漂移）。
-        # 快路径（窗口内完成）由 result() re-raise / 真实状态码走 middleware
-        # 计数；慢路径补记（2026-10 修复，单一实现见 admission）。
-        setup_task.add_done_callback(partial(count_slow_setup_failure, on_error=stats.add_error))
+    setup_task = resumable_store.start_pump(buf, start_stream)
+    resp = await initial_setup_response(buf, setup_task, SETUP_FAST_WINDOW_SECONDS, on_slow_error=stats.add_error)
+    if resp is not None and not isinstance(resp, StreamingResponse):
+        if buf.done and buf.payload is not None:
+            # A concurrent deadline/retirement may have won. Acknowledge the accepted terminal.
+            return _setup_http_receipt(fastapi_request, buf, replay=False, original=resp)
+        return resp
 
     return ReplayStreamResponse(fastapi_request, buf, 0, headers=_resume_headers(stream_id))
 
@@ -403,8 +358,7 @@ async def _resumable_json(fastapi_request: Request, request_obj: OpenAIRequest, 
             if proof is not None:
                 proof.discard()
 
-    pump_task = hold_ingress(asyncio.create_task(within_request_deadline(buf, _pump_json)))
-    resumable_store.register_pump(stream_id, pump_task, buffer=buf)
+    resumable_store.start_pump(buf, _pump_json)
 
     return await _json_from_buffer(fastapi_request, buf, replay=False)
 

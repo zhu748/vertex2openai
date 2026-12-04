@@ -8,6 +8,7 @@ import httpx
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+import translated_catalog
 from routes import claude_api
 
 
@@ -22,7 +23,7 @@ class ClaudeTerminalRouteTests(unittest.IsolatedAsyncioTestCase):
         app.dependency_overrides[claude_api.get_claude_auth] = lambda: "offline"
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
         self.addAsyncCleanup(self.client.aclose)
-        patch = mock.patch.object(claude_api, "_available_models", mock.AsyncMock(return_value=[]))
+        patch = mock.patch.object(translated_catalog, "available_models", mock.AsyncMock(return_value=[]))
         self.addCleanup(patch.stop)
         patch.start()
 

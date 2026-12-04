@@ -11,7 +11,7 @@ from google import genai
 from google.genai import types
 
 import main
-from routes import claude_api
+import translated_catalog
 from runtime_state import app_state
 from schema_validation import SchemaValidationError, sanitize_for_gemini
 from test_req_round15_contracts import Round15Harness
@@ -96,7 +96,7 @@ class SchemaRouteHarness(Round15Harness):
             mock.patch.object(cookie_native, "build_headers", return_value={"authorization": "offline"}),
             mock.patch.object(cookie_delivery, "open_upstream_client", open_studio),
             mock.patch.object(cookie_native, "open_upstream_client", open_studio),
-            mock.patch.object(claude_api, "_available_models", mock.AsyncMock(return_value=[MODEL])),
+            mock.patch.object(translated_catalog, "available_models", mock.AsyncMock(return_value=[MODEL])),
         ):
             patch.start()
             self.addCleanup(patch.stop)

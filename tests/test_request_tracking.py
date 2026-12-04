@@ -19,7 +19,10 @@ import middleware
 import request_tracking as tracking
 import resumable
 from logger import ProxyStats
-from routes import chat_api, claude_api, console, gemini_native
+import channel_dispatch
+import auth
+import translated_catalog
+from routes import chat_api, console, gemini_native
 from starlette.requests import ClientDisconnect  # B017 断言收窄用
 from upstreams import native_passthrough
 
@@ -350,8 +353,8 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             return StreamingResponse(chunks(), media_type="text/event-stream")
 
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
-            with mock.patch.object(claude_api, "_available_models", return_value=["gemini-test"]), \
-                 mock.patch.object(chat_api, "_dispatch_upstream", side_effect=upstream):
+            with mock.patch.object(translated_catalog, "available_models", return_value=["gemini-test"]), \
+                 mock.patch.object(channel_dispatch, "_dispatch_upstream", side_effect=upstream):
                 for stream in (False, True):
                     for omit in (False, True):
                         with self.subTest(stream=stream, omit=omit):
@@ -526,7 +529,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         settings = dict(config.DEFAULT_SETTINGS, retry_max=1, retry_backoff_seconds=0, express_location="")
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as upstream:
             with mock.patch.object(main.app.state, "express_key_manager", manager), \
-                 mock.patch.object(gemini_native, "API_KEY", "native-client"), \
+                 mock.patch.object(auth, "API_KEY", "native-client"), \
                  mock.patch.object(native_passthrough, "passthrough_client_pool", SimpleNamespace(get=lambda *args: upstream)), \
                  mock.patch.object(gemini_native.app_state, "get_settings", return_value=settings), \
                  saved_settings(gemini_native.app_state, settings):

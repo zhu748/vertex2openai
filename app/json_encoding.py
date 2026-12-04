@@ -6,7 +6,7 @@ import json
 from json.encoder import encode_basestring
 import threading
 
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 JSON_STRING_CHARS = 64 * 1024
 
@@ -210,6 +210,18 @@ def iter_json_bytes(value, *, compact=False, allow_nan=True, sort_keys=False):
 def encoded_json_size(value) -> int:
     """Exact json.dumps(ensure_ascii=False) byte size without a whole-body copy."""
     return sum(len(chunk) for chunk in iter_json_bytes(value))
+
+
+class StructuredCompletion(Response):
+    """Internal successful completion for a protocol projection, with its exact JSON size."""
+
+    def __init__(self, content: dict):
+        super().__init__()
+        self.content = content
+        self.json_size = sum(len(chunk) for chunk in iter_json_bytes(content, compact=True, allow_nan=False))
+
+    async def __call__(self, scope, receive, send):
+        raise RuntimeError("An internal completion must be projected before ASGI delivery.")
 
 
 # A dense logprob tree can have tens of thousands of small scalars but few

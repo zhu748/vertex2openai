@@ -14,6 +14,12 @@ ADAPTERS = (
     "upstreams.express_sdk",
 )
 LEAF_BOUNDARIES = {
+    "protocol_errors": ("request_errors", "request_ingress", *ADAPTERS, "upstreams"),
+    "request_errors": ("routes", "upstreams"),
+    "request_ingress": ("routes", "upstreams"),
+    "model_settings": ("runtime_state", "routes", "upstreams"),
+    "translated_catalog": ("routes", "upstreams"),
+    "credential_repository": ("routes", "upstreams"),
     "log_stream": ("logger", "runtime_state", "request_tracking", *ADAPTERS),
     "model_catalog": ("anti_truncation", "runtime_state", "model_loader", *ADAPTERS),
     "proxies.protocols": ("proxy_resolver", "proxy_failover", *ADAPTERS),
@@ -76,13 +82,13 @@ def dependency_cycles(graph):
 
 
 def check_modules(trees, packages=frozenset()):
-    errors = []
-    for module, forbidden in LEAF_BOUNDARIES.items():
-        if module not in trees:
-            errors.append(f"Missing owned module: {module}")
+    errors = [f"Missing owned module: {module}" for module in sorted(LEAF_BOUNDARIES.keys() - trees.keys())]
+    for module, tree in trees.items():
+        forbidden = ("routes",) if module.startswith("routes.") else LEAF_BOUNDARIES.get(module, ())
+        if not forbidden:
             continue
         # Direction matters even for lazy imports: a leaf should not call its adapter.
-        for node in ast.walk(trees[module]):
+        for node in ast.walk(tree):
             for target in imported_modules(node, module, packages):
                 if any(
                     target == prefix or target.startswith(prefix + ".")

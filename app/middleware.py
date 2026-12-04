@@ -8,10 +8,11 @@ import console_auth
 from generation_policy import generation_settings_scope
 from request_connection import BodyTooLargeError, ClientConnection, ConnectionReceiver, RETAINED_JSON_READER_DISCONNECT
 from request_errors import (MAX_GENERATION_BODY_BYTES, MAX_RESPONSES_REQUEST_BYTES, body_too_large_response,
-                            declared_body_exceeds, ingress_error_response)
+                            declared_body_exceeds, generation_protocol, ingress_error_response)
 from request_ingress import IngressError, IngressReceive, current_ingress, early_generation_auth
 from request_tracking import PayloadObserver, current_trace, request_registry
 from runtime_state import app_state
+from schema_validation import request_schema_scope
 from starlette.requests import ClientDisconnect
 
 # 请求体体积上限：与原生透传通道（gemini_native.MAX_NATIVE_BODY_BYTES）的
@@ -223,9 +224,8 @@ class StatsMiddleware:
         stats = self.stats() if callable(self.stats) else self.stats
         path = scope.get("path", "")
         method = scope.get("method", "")
-        tracked = scope["type"] == "http" and method == "POST" and (
-            path in ("/v1/chat/completions", "/v1/responses", "/v1/messages")
-            or path.startswith(("/v1/messages/", "/v1/models/", "/v1beta/models/")))
+        protocol = generation_protocol(path)
+        tracked = scope["type"] == "http" and method == "POST" and protocol is not None
         declared_length = next((value.decode("latin-1") for key, value in scope.get("headers", [])
                                 if key == b"content-length"), "")
         if (not tracked and scope["type"] == "http" and method in ("POST", "PUT", "PATCH", "DELETE")
@@ -263,7 +263,7 @@ class StatsMiddleware:
                 return await _serve_poll(self.app, scope, receive, send)
             return await self.app(scope, receive, send)
         stats.increment_total()
-        limit = MAX_RESPONSES_REQUEST_BYTES if path == "/v1/responses" else MAX_CHAT_BODY_BYTES
+        limit = MAX_RESPONSES_REQUEST_BYTES if protocol == "responses" else MAX_CHAT_BODY_BYTES
         if declared_body_exceeds(declared_length, limit):
             stats.add_error()
             await body_too_large_response(path, limit)(scope, receive, send)
@@ -337,7 +337,7 @@ class StatsMiddleware:
             ingress = IngressReceive(raw_receive, limit)
             ingress_token = current_ingress.set(ingress)
             receiver.receive = ingress
-            with generation_settings_scope():
+            with generation_settings_scope(), request_schema_scope():
                 await self.app(scope, receiver, relay)
         except IngressError as exc:
             if started or send_failed:

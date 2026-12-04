@@ -13,6 +13,7 @@ from lifecycle import lifespan
 from logger import stats
 from middleware import SecurityHeadersMiddleware, StatsMiddleware
 from image_delivery import ImageDeliveryMiddleware
+from protocol_errors import ClaudeAPIError, NativeAPIError
 from request_connection import BodyTooLargeError
 from request_errors import body_too_large_response, ingress_error_response, validation_error_response
 from request_ingress import IngressError
@@ -98,13 +99,13 @@ async def _ingress_error_handler(request, exc: IngressError):
     return ingress_error_response(request.url.path, exc.status_code, exc.detail)
 
 
-@app.exception_handler(gemini_native.NativeAPIError)
-async def _gemini_native_error_handler(request, exc: "gemini_native.NativeAPIError"):
+@app.exception_handler(NativeAPIError)
+async def _gemini_native_error_handler(request, exc: NativeAPIError):
     return exc.response
 
 
-@app.exception_handler(claude_api.ClaudeAPIError)
-async def _claude_error_handler(request, exc: "claude_api.ClaudeAPIError"):
+@app.exception_handler(ClaudeAPIError)
+async def _claude_error_handler(request, exc: ClaudeAPIError):
     """Claude 端点鉴权异常：返回 Anthropic 错误形状（而非 FastAPI 默认 detail）。"""
     return exc.response
 

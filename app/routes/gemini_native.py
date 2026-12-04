@@ -43,18 +43,18 @@ Key 霸占）；Cookie 桥接不支持的操作在有 Key 时回退 Key 透传�
 
 import time
 import json
-from typing import Callable, Optional
+from typing import Callable
 from urllib.parse import parse_qs, quote
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import Response
 from starlette.requests import ClientDisconnect
 
 from admission import GenerationCapacityError, ManagedStreamingResponse
-from auth import constant_time_equal, extract_candidate_key
+from auth import get_gemini_auth
 from catalog_availability import CatalogAvailability, NativeMethods
 from catalog_pagination import CatalogPageError, gemini_model_page
-from config import API_KEY
+from protocol_errors import NativeAPIError as NativeAPIError, native_error as _native_error
 from express_fingerprint import sdk_label
 from logger import stats
 from native_thinking import forced_native_generation, native_generation_fields, rewrite_native_generation
@@ -99,7 +99,6 @@ from upstreams.native_catalog import (  # noqa: F401
     _strip_search_variant,
 )
 from upstreams.native_passthrough import (  # noqa: F401
-    NativeAPIError,
     native_expects_one_candidate,
     native_replay_fingerprint,
     native_setup_error_body,
@@ -108,7 +107,6 @@ from upstreams.native_passthrough import (  # noqa: F401
     _close_upstream,
     _log_native_usage,
     _native_body_usage,
-    _native_error,
     _native_json_chunks,
     _native_sse_frames,
     _passthrough_once,
@@ -119,36 +117,6 @@ from upstreams.native_passthrough import (  # noqa: F401
     _sdk_native_data_only_view,
 )
 from upstreams.native_passthrough import _UPSTREAM_TIMEOUT  # noqa: F401
-
-
-# ============================================================
-# 认证：兼容 Bearer / x-goog-api-key / ?key= 三种原生写法
-# ============================================================
-async def _require_native_key(request: Request, key: Optional[str]) -> bool:
-    """校验客户端凭据是否等于本服务 API_KEY（常量时间比较）。"""
-    if not key:
-        return False
-    return bool(API_KEY) and constant_time_equal(str(key), API_KEY)
-
-
-async def get_gemini_auth(
-    request: Request,
-    authorization: Optional[str] = Header(None, include_in_schema=False),
-    x_goog_api_key: Optional[str] = Header(None, include_in_schema=False),
-):
-    """Gemini 原生端点鉴权依赖：三种取 Key 方式任选其一。"""
-    candidate = extract_candidate_key(
-        request, authorization=authorization or "",
-        x_goog_api_key=x_goog_api_key or "")
-    if not await _require_native_key(request, candidate):
-        # 错误格式对齐 Google 风格，原生客户端能正常展示
-        raise NativeAPIError(_native_error(
-            401,
-            "API key not valid. Please pass a valid API key.",
-            status_detail="UNAUTHENTICATED",
-        ))
-    return candidate
-
 
 
 async def _run_direct(request: Request, action: str, operation, *,

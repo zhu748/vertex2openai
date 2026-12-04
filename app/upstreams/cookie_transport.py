@@ -244,6 +244,23 @@ def grpc_status_code(data: Any) -> int | None:
     return code
 
 
+QUERY_SIGNATURE_ERROR = "QUERY_SIGNATURE_NOT_FOUND：Cookie 通道的查询签名已失效，请检查 cookie_query_signature 覆盖设置。"
+
+
+def is_query_signature_error(data: Any) -> bool:
+    marker = "QUERY_SIGNATURE_NOT_FOUND"
+    if isinstance(data, bytes):
+        return marker.encode("ascii") in data
+    if isinstance(data, str):
+        return marker in data
+    if not isinstance(data, dict):
+        return False
+    extensions = data.get("extensions")
+    fields = (data.get("message"), data.get("reason"), data.get("code"),
+              extensions.get("code") if isinstance(extensions, dict) else None)
+    return any(isinstance(value, str) and marker in value for value in fields)
+
+
 def api_error_details(data: Any) -> tuple[int, str]:
     """GraphQL 错误块 → (HTTP 状态码, 消息) 的**唯一**分类入口。
 
@@ -256,6 +273,8 @@ def api_error_details(data: Any) -> tuple[int, str]:
     行为一致；结构化信号仍优先于文本（与 COOKIE_EXPIRED_KEYWORDS
     的注释口径对齐）。
     """
+    if is_query_signature_error(data):
+        return 400, QUERY_SIGNATURE_ERROR
     raw = data.get("message") if isinstance(data, dict) else data
     message = raw if isinstance(raw, str) and raw.strip() else str(data)
     code = data.get("code") if isinstance(data, dict) else None
@@ -371,6 +390,9 @@ async def _execute_stream_request_generator_once(
                     error_text = UNAVAILABLE_DIAGNOSTIC
                 error_msg = error_text[:4000].decode("utf-8", errors="replace")[:1000]
                 hint_value = response_retry_after(response)
+                if response.status_code == 400 and is_query_signature_error(error_text):
+                    yield "fatal_error", StreamRequestError(QUERY_SIGNATURE_ERROR, hint_value, 400)
+                    return
 
                 # 原生函数 Schema 被拒优先于 Cookie/项目分类（与事件流分支
                 # 的判定顺序一致；旧实现反序，且 "invalid argument" 被归进

@@ -2,6 +2,9 @@
 
 import asyncio
 from functools import lru_cache
+from html import escape
+import json
+from math import isfinite
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -39,7 +42,19 @@ _TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "templates"
 @lru_cache(maxsize=2)
 def _load_template(name: str) -> str:
     """页面只从随应用分发的模板读取，缓存到进程结束。"""
-    return versioned_assets((_TEMPLATE_DIR / name).read_text(encoding="utf-8"))
+    template = (_TEMPLATE_DIR / name).read_text(encoding="utf-8")
+    if name == "dashboard.html":
+        schema = {
+            "model_keys": config.PER_MODEL_KEYS,
+            "numeric_defaults": {
+                key: value for key, value in config.DEFAULT_SETTINGS.items()
+                if type(value) is int or (type(value) is float and isfinite(value))
+            },
+        }
+        metadata = escape(json.dumps(schema, separators=(",", ":")), quote=True)
+        template = template.replace('name="console-settings" content=""',
+                                    f'name="console-settings" content="{metadata}"', 1)
+    return versioned_assets(template)
 
 
 @router.get("/", response_class=HTMLResponse)

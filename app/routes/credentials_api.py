@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 import express_key_probe
 from auth import constant_time_equal
+from credential_config import mask_cookie
 from console_auth import (
     clear_login_failure,
     client_ip,
@@ -24,7 +25,8 @@ from cookie_refresh import RefreshInProgressError, refresh_once as refresh_cooki
 from lifecycle import start_background_task
 from proxy_resolver import validate_proxy_uri
 from proxy_config import ProxyFormatError, parse_proxy_list
-from runtime_state import CookieAccountConflictError, CredentialRevisionConflictError, app_state
+from credential_repository import CookieAccountConflictError, CredentialRevisionConflictError
+from runtime_state import app_state
 
 
 router = APIRouter()
@@ -138,7 +140,6 @@ class CookieAccountsBody(BaseModel):
 
 
 def _cookie_accounts_payload(receipt: tuple[list, str] | None = None):
-    from routes.settings_api import mask_cookie
     from credential_manager import credential_manager
     records, revision = receipt if receipt is not None else app_state.credential_snapshot("cookies", committed=True)
     health = credential_manager.cookie_health_snapshot(for_records=records)

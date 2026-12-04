@@ -16,6 +16,12 @@ async function main(beforeBootstrap){
  const settings={thinking_g3_level:'low',native_thinking_mode:'request',first_reply_timeout_seconds:15,image_size:'4K',image_aspect_ratio:'16:9',sampling_policy:'auto',default_top_p:null,default_temperature:null,default_max_tokens:null,roundrobin:false,retry_backoff_mode:'fixed',image_max_concurrency:1,proxy_urls:[],cookie_impersonate:'chrome',express_ua_profile:'sdk',retry_max:10,retry_backoff_seconds:5,retry_jitter_seconds:1,request_timeout_seconds:1800,upstream_max_concurrency:32,resumable_enabled:true,resumable_disconnect_grace_seconds:10,resumable_ttl_seconds:1800,resumable_max_streams:200,resumable_max_buffer_mb:64,resumable_max_total_mb:256,keepalive_interval:60,img_compress_enabled:true,img_compress_max_dim:1536,img_compress_max_mb:1.5,img_compress_quality:85,fake_streaming_interval:1,prefill_mode:'smart',express_location:'global'};
  const overrides={},builtins={text:{anti_truncation_mode:'both'}};
  settings.cookie_auto_refresh=true;settings.cookie_refresh_interval_seconds=600;settings.debug_failed_request_body=false;
+ d.querySelector('meta[name="console-settings"]').content=JSON.stringify({
+  model_keys:['first_reply_timeout_seconds','anti_truncation_mode','native_thinking_mode','thinking_g3_level',
+   'image_size','image_aspect_ratio','default_temperature','default_top_p','default_max_tokens','inject_system_instruction',
+   'inject_prefill','prefill_instruction','image_system_instruction','inject_prefill_for_image','sampling_policy','prefill_cot_guard'],
+  numeric_defaults:Object.fromEntries(Object.entries(settings).filter(([,value])=>typeof value==='number'))
+ });
  let mode='mixed';
  let keys=[{key:'ui-fixture-key',project_id:'project-one',note:'主账号',enabled:true,proxies:[],proxy_fallback:true}];
  let cookies=[{id:'cookie-one',project_id:'project-cookie',note:'备用账号',enabled:true,cookie_configured:true,proxies:[],proxy_fallback:true}];

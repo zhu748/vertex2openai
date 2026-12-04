@@ -15,6 +15,7 @@ from message_processing import create_gemini_prompt, process_gemini_response_to_
 from models import OpenAIRequest
 from request_validation import validate_openai_request
 from response_validation import IncompleteResponseError
+import translated_catalog
 from routes import claude_api
 from schema_validation import SchemaValidationError
 from tool_arguments import parse_tool_arguments
@@ -266,7 +267,7 @@ class ClaudeRouteErrors(unittest.IsolatedAsyncioTestCase):
         body = {"model": MODEL, "max_tokens": 10, "messages": [{"role": "user", "content": "x"}]}
         response = JSONResponse({"choices": [{"message": {"tool_calls": [call('not-json')]}, "finish_reason": "tool_calls"}]})
         request = SimpleNamespace(body=mock.AsyncMock(return_value=json.dumps(body).encode("utf-8")))
-        with mock.patch.object(claude_api, "_available_models", mock.AsyncMock(return_value=[])), \
+        with mock.patch.object(translated_catalog, "available_models", mock.AsyncMock(return_value=[])), \
                 mock.patch.object(claude_api, "call_upstream", mock.AsyncMock(return_value=response)):
             result = await claude_api.claude_messages(request, "offline")
         self.assertEqual(result.status_code, 502)

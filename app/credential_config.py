@@ -140,3 +140,15 @@ def parse_cookie_records(value, project_id="", project_ids=""):
         if rec["cookie"]:
             out.append(rec)
     return out
+
+
+def mask_cookie(cookie_str: str) -> str:
+    """S-1：控制台只回显掩码，不再把完整 Google 会话 Cookie 明文吐回前端。"""
+    if not cookie_str:
+        return ""
+    names = []
+    for seg in cookie_str.split(";"):
+        name = seg.strip().split("=", 1)[0].strip()
+        if name:
+            names.append(name)
+    return f"已配置（共 {len(names)} 个 cookie 字段，{len(cookie_str)} 字符）"

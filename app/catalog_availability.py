@@ -60,6 +60,10 @@ class CatalogAvailability:
             native_count_tokens=has_key,
         )
 
+    @property
+    def has_translated_route(self) -> bool:
+        return self.translated_express or bool(self.translated_cookie_projects)
+
     def supports_translated(self, model: str) -> bool:
         return self.translated_express or _cookie_can_address(
             split_model_alias(model)[0], self.translated_cookie_projects)

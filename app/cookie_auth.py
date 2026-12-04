@@ -24,36 +24,32 @@ BATCH_GRAPHQL_URL = (
     "?key=AIzaSyCI-zsRP85UVOi0DjtiCwWBwQ1djDy741g&prettyPrint=false"
 )
 
-# StreamGenerateContent 的固定签名（登录模式）
-# 2026-10-04 更新：Google 作废了旧签名（QUERY_SIGNATURE_NOT_FOUND），
-# 从 Cloud Console 前端 batchGraphql 请求中重新抓取。
-# 控制台设置 cookie_query_signature 可热覆盖本值（Google 再次轮换时
-# 抓包粘贴即恢复，无需改代码重建镜像）。
-STREAM_GENERATE_QUERY_SIGNATURE = "2/Hc4FpJfYmM+gO5TB0hcjYY0Iwj0rqLIVDZOhurBbu/I="
+# StreamGenerateContent 的默认查询签名，可通过设置 API 覆盖。
+STREAM_GENERATE_QUERY_SIGNATURE = "2/pcHs4UHwTxX1Cxr0F/B+1OqvhGSGVFcck141OZc0jfQ="
 STREAM_GENERATE_OPERATION_NAME = "StreamGenerateContent"
 
 # requestContext.clientVersion 内置默认（可被 cookie_client_version 设置热覆盖）
 DEFAULT_CLIENT_VERSION = "boq_cloud-boq-clientweb-vertexaistudio_20260609.06_p0"
 
 
-def get_stream_query_signature() -> str:
-    """当前生效的 querySignature：控制台覆盖值优先，留空回内置默认。"""
+def get_graphql_settings() -> tuple[str, str]:
+    """Read query signature and client version from the same committed settings."""
     try:
         from runtime_state import app_state
-        override = str(app_state.get_setting("cookie_query_signature", "") or "").strip()
+        settings = app_state.get_committed_settings("cookie_query_signature", "cookie_client_version")
     except Exception:
-        override = ""
-    return override or STREAM_GENERATE_QUERY_SIGNATURE
+        settings = {}
+    signature = str(settings.get("cookie_query_signature") or "").strip()
+    version = str(settings.get("cookie_client_version") or "").strip()
+    return signature or STREAM_GENERATE_QUERY_SIGNATURE, version or DEFAULT_CLIENT_VERSION
+
+
+def get_stream_query_signature() -> str:
+    return get_graphql_settings()[0]
 
 
 def get_client_version() -> str:
-    """当前生效的 requestContext.clientVersion：控制台覆盖值优先。"""
-    try:
-        from runtime_state import app_state
-        override = str(app_state.get_setting("cookie_client_version", "") or "").strip()
-    except Exception:
-        override = ""
-    return override or DEFAULT_CLIENT_VERSION
+    return get_graphql_settings()[1]
 
 
 def get_authuser() -> str:

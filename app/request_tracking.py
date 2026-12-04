@@ -513,6 +513,21 @@ class PayloadObserver:
             return
         try:
             payload = json.loads(raw)
+        except (ValueError, TypeError, RecursionError, OverflowError):
+            return
+        self._inspect_payload(payload)
+
+    def feed_complete_payload(self, payload: dict, size: int):
+        with self.trace._lock:
+            self.trace.data["sent_bytes" if self.sent else "generated_bytes"] += size
+        if self._inspect or self._inspect_errors:
+            if size > MAX_INSPECTION_BYTES:
+                self._skipped(size)
+            else:
+                self._inspect_payload(payload)
+
+    def _inspect_payload(self, payload):
+        try:
             for item in payload if isinstance(payload, list) else [payload]:
                 if self._inspect:
                     self.trace.inspect_payload(item, sent=self.sent)

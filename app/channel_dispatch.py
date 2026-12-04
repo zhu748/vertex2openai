@@ -1,9 +1,7 @@
 """跨通道上游调度与兜底引擎（2026-11 P2-7 自 routes/chat_api.py 下沉）。
 
-HTTP 端点（参数解析、认证、resumable 编排）仍在 routes/chat_api.py；
-本模块持有通道选择、快慢 setup 窗口与「未输出内容前可跨通道接力」的
-兜底状态机。路由层经 re-export 保持历史测试 seam（patch
-routes.chat_api._call_upstream / ._dispatch_upstream 的语义不变）。
+Chat、Responses 和 Messages 共用生成准入和通道调度。各协议路由
+负责校验公开请求、选择交付方式和生成公开响应。
 """
 import asyncio
 import json
@@ -16,11 +14,11 @@ from typing import Optional
 
 import httpx
 from fastapi import Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from google.genai.errors import APIError as GenAIAPIError
 from starlette.requests import ClientDisconnect
 
-from admission import SETUP_FAST_WINDOW_SECONDS, ManagedStreamingResponse
+from admission import SETUP_FAST_WINDOW_SECONDS, ManagedStreamingResponse, limit_generation, run_with_image_limit
 from channel_capabilities import CookieModelScopeError, cookie_feature_error, cookie_model_scope
 from credential_manager import CookiePoolCoolingDown, credential_manager
 from logger import StreamCounts, discard_current_stream_attempt, stats
@@ -768,3 +766,11 @@ async def _dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Reques
     if isinstance(response, StreamingResponse):
         return _relay_upstream_stream(response, request_obj, fastapi_request, deadline)
     return response
+
+
+@limit_generation
+async def call_upstream(request_obj: OpenAIRequest, fastapi_request: Request) -> Response:
+    """Generate through the selected channel under shared request and image limits."""
+    return await run_with_image_limit(
+        request_obj.model, lambda: _dispatch_upstream(request_obj, fastapi_request)
+    )

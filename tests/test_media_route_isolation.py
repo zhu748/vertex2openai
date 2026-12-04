@@ -16,6 +16,7 @@ from google.genai import types
 import media_tasks
 import message_processing as mp
 from models import OpenAIMessage, OpenAIRequest
+import translated_catalog
 from routes import claude_api
 from test_req_round15_contracts import Round15Harness, content, response
 from upstreams import cookie_delivery, cookie_proxy
@@ -105,7 +106,7 @@ class MediaRouteIsolationTests(Round15Harness):
                 mock.patch.object(media_tasks, "_prep_executor", light), \
                 mock.patch.object(media_tasks, "_media_executor", heavy), \
                 mock.patch.object(claude_api, "FailoverSDKClient", return_value=wrapper), \
-                mock.patch.object(claude_api, "get_express_models", mock.AsyncMock(return_value=[MODEL])), \
+                mock.patch.object(translated_catalog, "get_express_models", mock.AsyncMock(return_value=[MODEL])), \
                 mock.patch.object(cookie_delivery, "open_upstream_client", client):
             for route in ("express", "count", "cookie"):
                 started, release = threading.Event(), threading.Event()

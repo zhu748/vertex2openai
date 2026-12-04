@@ -14,6 +14,7 @@ import json
 import re
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from functools import partial
 from typing import Any, AsyncIterator, Iterable, Optional
 
@@ -26,19 +27,19 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from google.genai.types import BlockedReason
 from starlette.background import BackgroundTasks
-from starlette.requests import ClientDisconnect, HTTPConnection
+from starlette.requests import ClientDisconnect
 from request_connection import ClientConnection
-from request_ingress import hold_ingress
 from replay_event import ReplayEvent, data_only_frame
 
 import config as app_config
 from retry_policy import advisory_fits, get_retry_settings, is_retryable_exception, is_retryable_status, note_retry_deadline
 from retry_policy import response_requests_delay, response_retry_after, retry_delay as _retry_delay, wait_for_retry as _wait_for_retry
-from upstream_errors import extract_upstream_error, google_status_detail
+from protocol_errors import NativeAPIError as NativeAPIError, google_status_detail, native_error as _native_error
+from upstream_errors import extract_upstream_error
 from usage import merge_usage_metadata
 from protojson import int32_value
 from response_validation import FINISH_CONTENT_FILTER, IncompleteResponseError, has_finish_reason
-from admission import (count_slow_setup_failure, GenerationCapacityError, limit_generation, ManagedStreamingResponse,
+from admission import (GenerationCapacityError, limit_generation, ManagedStreamingResponse,
                        run_with_image_limit, SETUP_FAST_WINDOW_SECONDS)
 from logger import stats
 from request_tracking import (MAX_INSPECTION_BYTES, RequestTrace, configure as track_configure,
@@ -64,8 +65,8 @@ from stream_cleanup import AttemptCancellation
 from streaming import (SSE_NO_BUFFER_HEADERS, sse_frames, with_heartbeats, HEARTBEAT, GEMINI_HEARTBEAT_FRAME,
                        StreamDeadlineExceeded, reads_before_deadline, sse_separator)
 from resumable import (resumable_store, resolve_buffer, ResumableBuffer, ResumeRequestError, BufferCapacityError,
-                       DetachedRequest, ReplayStreamResponse, within_request_deadline, buffered_setup_result,
-                       fast_setup_completed, request_timeout_seconds, resume_cursor)
+                       DetachedRequest, ReplayStreamResponse, initial_setup_response,
+                       request_timeout_seconds, resume_cursor)
 from upstreams.native_catalog import (
     _build_upstream_url,
     _resolve_upstream_model_path,
@@ -83,23 +84,6 @@ _DATA_ONLY_PYTHON_SDK_USAGE_LABELS = frozenset(
 )
 _DATA_ONLY_PYTHON_SDK_LABELS = _DATA_ONLY_PYTHON_SDK_USAGE_LABELS | {_PINNED_PYTHON_SDK_LABEL}
 _PYTHON_RUNTIME_LABEL = re.compile(r"gl-python/[0-9]+\.[0-9]+\.[0-9]+(?:(?:a|b|rc)[0-9]+)?\+?")
-
-
-class NativeAPIError(Exception):
-    """携带 Google 风格 JSONResponse 的鉴权/参数异常，由 main.py 注册的
-    全局 exception_handler 转成响应（依赖函数里不能直接 raise Response）。"""
-
-    def __init__(self, response: JSONResponse):
-        self.response = response
-        super().__init__("NativeAPIError")
-
-
-def _native_error(status: int, message: str, status_detail: Optional[str] = None) -> JSONResponse:
-    """构造 Google 风格错误体（原生 SDK 会按 error.message 展示）。"""
-    detail = status_detail or google_status_detail(status)
-    return JSONResponse(status_code=status, content={
-        "error": {"code": status, "message": message, "status": detail}
-    })
 
 
 def _looks_like_pin_failure(status_code: int, body: bytes) -> bool:
@@ -245,6 +229,56 @@ async def _run_admitted_native_attempt(
     return await operation_factory()
 
 
+def _new_native_client(proxy_uri: str) -> httpx.AsyncClient:
+    options: dict[str, Any] = {"timeout": _UPSTREAM_TIMEOUT, "follow_redirects": False, "trust_env": False}
+    proxy_url = resolve_proxy_uri(proxy_uri)
+    if proxy_url:
+        options["proxy"] = build_httpx_proxy(proxy_url, verify=app_config.SSL_CERT_FILE or True)
+    if app_config.SSL_CERT_FILE:
+        options["verify"] = app_config.SSL_CERT_FILE
+    return httpx.AsyncClient(**options)
+
+
+def _pooled_native_client(proxy_uri: str, _resolved: Any) -> httpx.AsyncClient:
+    return passthrough_client_pool.get(lambda: _new_native_client(proxy_uri), proxy_uri)
+
+
+async def _prepare_native_proxy(record: dict) -> ProxyChain:
+    chain = ProxyChain(record)
+    await chain.prepare(_pooled_native_client)
+    if chain.current:
+        chain.log_current()
+    return chain
+
+
+@dataclass(slots=True)
+class _NativeAttempt:
+    """Own the response through first reply prefetch, then hand it to delivery."""
+
+    upstream: httpx.Response | None = None
+    state: Optional["_NativeStreamState"] = None
+    prefetched: AsyncIterator | None = None
+
+    async def open(self, request: Request, model_path: str, record: dict,
+                   operation: Callable[[], Awaitable[httpx.Response]], first_reply: FirstReplyGuard, *,
+                   is_stream: bool, is_sse_request: bool, single_candidate: bool) -> httpx.Response:
+        self.upstream = upstream = await first_reply.wait(_run_admitted_native_attempt(
+            request, model_path, record, operation,
+        ))
+        if not is_stream:
+            upstream_chunk()
+            if upstream.status_code < 400:
+                first_reply.accept(generated=False)
+        elif upstream.status_code < 400:
+            self.state = _NativeStreamState(reply_guard=first_reply, single_candidate=single_candidate)
+            self.prefetched = await _prefetch_stream_reply(upstream, first_reply, self.state, is_sse_request)
+        return upstream
+
+    async def close(self) -> None:
+        if self.upstream is not None:
+            await _close_upstream(self.upstream)
+
+
 _RetainedSetupOwner = tuple[float, ReferenceType[ResumableBuffer]]
 
 
@@ -308,24 +342,6 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
     last_error_body = b""
     last_error_status = 502
     last_error_headers: dict[str, str] = {}
-    # 每轮尝试的流式契约状态（帧源与 _relay_stream 共享；成功路径下在
-    # 拿到 2xx 流式响应时创建，重试换轮自动丢弃旧用量）。
-    stream_state: Optional[_NativeStreamState] = None
-
-    def _new_client(proxy_raw: str = "") -> httpx.AsyncClient:
-        """按指定代理（原始 URI）建透传客户端。
-
-        调用前池签名已对同一 URI resolve 过一次（命中缓存），
-        这里的 resolve 必然拿到同一结果，不会二次启动 sing-box。
-        """
-        client_kwargs: dict[str, Any] = {"timeout": _UPSTREAM_TIMEOUT, "follow_redirects": False, "trust_env": False}
-        proxy_url = resolve_proxy_uri(proxy_raw)
-        if proxy_url:
-            client_kwargs["proxy"] = build_httpx_proxy(proxy_url, verify=app_config.SSL_CERT_FILE or True)
-        if app_config.SSL_CERT_FILE:
-            client_kwargs["verify"] = app_config.SSL_CERT_FILE
-        return httpx.AsyncClient(**client_kwargs)
-
     is_stream = action == "streamGenerateContent"
     # query 在整个请求生命周期不变：提前解析一次，重试循环里
     # 三处分支不再重复 parse_qs 同一字符串。
@@ -378,17 +394,8 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
             # Key 级代理：该 Key 自己的出口优先，全局兑底（vless 等分享链接
             # 在池签名里转本地 socks5）。解析失败（sing-box 缺失/链接非法）
             # 不静默直连：预算内重选 Key，耗尽后返回明确错误。
-            proxy_chain = ProxyChain(record)
-            def client_for(raw: dict, resolved: Any):
-                return passthrough_client_pool.get(lambda: _new_client(raw), raw)
             try:
-                # 预热（sing-box 首启放线程池）；随后池签名/工厂里的同步
-                # resolve 命中缓存，不卡事件循环。
-                await proxy_chain.prepare(client_for)
-                # 与 Express SDK 通道同款出站可观测性：本次请求的实际首选出口
-                # （Key 级优先、全局兑底）；直连（无候选）静默。
-                if proxy_chain.current:
-                    proxy_chain.log_current()
+                proxy_chain = await _prepare_native_proxy(record)
             except ProxyResolveError as e:
                 _retained_setup_checkpoint(retained_setup_owner, key_attempts=key_attempts)
                 print(f"❌ [Gemini 透传] 出站代理不可用：{e}")
@@ -425,13 +432,12 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
         # Count a retained key retry only after preparation and path resolution
         # are both done, at the check immediately before dispatch.
         _retained_setup_checkpoint(retained_setup_owner, key_attempts=key_attempts if new_key else 0)
-        upstream = None
-        prefetched = None
+        attempt = _NativeAttempt()
         try:
-            async def send(raw: dict, resolved: Any,
+            async def send(raw: str, resolved: Any,
                            _key: str = express_key, _path: str = model_path):  # B023：默认参数绑定重试循环变量
                 nonlocal winning_client
-                winning_client = client_for(raw, resolved)
+                winning_client = _pooled_native_client(raw, resolved)
                 return await _passthrough_once(
                     winning_client, _key, _path, action, query, payload, stream=is_stream)
             if compatibility_payload is not None:
@@ -443,31 +449,16 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
                 )
             else:
                 operation_factory = partial(proxy_chain.run, send)
-            upstream = await first_reply.wait(_run_admitted_native_attempt(
-                fastapi_request, model_path, record, operation_factory,
-            ))
-            if not is_stream:
-                upstream_chunk()
-                if upstream.status_code < 400:
-                    # A whole HTTP success just releases the wait. The bounded
-                    # generation observer records a first reply only for model output.
-                    first_reply.accept(generated=False)
-            elif upstream.status_code < 400:
-                # state 由本层创建并共享给帧源与 _relay_stream：帧源负责
-                # 契约校验（含首回复 guard 的 accept），收尾时从同一 state
-                # 读 usageMetadata 打 💰 日志。reply_guard 必须传入：帧源
-                # 收到首个有效回复时通过它结束首回复计时。
-                stream_state = _NativeStreamState(reply_guard=first_reply, single_candidate=single_candidate)
-                prefetched = await _prefetch_stream_reply(
-                    upstream, first_reply, stream_state, is_sse_request)
+            upstream = await attempt.open(fastapi_request, model_path, record, operation_factory, first_reply,
+                                          is_stream=is_stream, is_sse_request=is_sse_request,
+                                          single_candidate=single_candidate)
         except asyncio.CancelledError:
-            if upstream is not None:
-                with anyio.CancelScope(shield=True):
-                    await _close_upstream(upstream)
+            with anyio.CancelScope(shield=True):
+                await attempt.close()
             raise
         except Exception as e:
-            if upstream is not None:
-                await _close_upstream(upstream)
+            await attempt.close()
+            upstream = attempt.upstream
             _retained_setup_checkpoint(retained_setup_owner)
             if compatibility_payload is not None:
                 last_error_status, last_error_body, last_error_headers = _classify_attempt_error(e, upstream)
@@ -539,9 +530,9 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
             direct = not isinstance(fastapi_request, DetachedRequest)
             return await _relay_stream(
                 upstream, keepalive=is_sse_request,
-                deadline=deadline, source=prefetched,
+                deadline=deadline, source=attempt.prefetched,
                 model=model, started_at=started_at,
-                state=stream_state if stream_state is not None else None,
+                state=attempt.state,
                 data_only=direct and is_sse_request and _sdk_native_data_only_view(fastapi_request),
                 connection=ClientConnection.for_request(fastapi_request) if direct else None,
                 retained_terminal=detached_fields.get("_native_retained_terminal"))
@@ -1214,8 +1205,7 @@ async def _resumable_native(request: Request, api_key: str, model: str, action: 
     if new:
         # The producer owns the final wire bytes, not the reader's original
         # body cache, which can differ after an alias or console rewrite.
-        metadata = HTTPConnection(request.scope) if type(request) is Request else request
-        detached = DetachedRequest(metadata)
+        detached = DetachedRequest.from_request(request)
         detached._native_retained_setup_owner = (buf.deadline_monotonic, ref(buf))
         relay_terminal = detached._native_retained_terminal = _RetainedRelayTerminal()
 
@@ -1236,8 +1226,7 @@ async def _resumable_native(request: Request, api_key: str, model: str, action: 
                 if buf.done:
                     await close_response(response)
                     return _native_error(buf.status_code, buf.error or "响应缓冲已释放。")
-                task = hold_ingress(asyncio.create_task(within_request_deadline(buf, lambda: pump(response))))
-                resumable_store.register_pump(buf.id, task, buffer=buf, close=lambda: close_response(response))
+                resumable_store.start_pump(buf, lambda: pump(response), close=lambda: close_response(response))
                 return response
             except _NativeSetupAbandoned:
                 return _native_error(buf.status_code, buf.error or "响应缓冲已释放。")
@@ -1252,18 +1241,12 @@ async def _resumable_native(request: Request, api_key: str, model: str, action: 
             except Exception as exc:
                 await buf.fail(str(exc), getattr(exc, "code", 502), within_deadline=True)
                 raise
-        task = hold_ingress(asyncio.create_task(within_request_deadline(buf, setup)))
-        resumable_store.register_pump(buf.id, task, buffer=buf)
-        if await fast_setup_completed(buf, task, SETUP_FAST_WINDOW_SECONDS):
-            response = buffered_setup_result(buf, task)
-            if not isinstance(response, StreamingResponse):
-                if buf.status_code == response.status_code and buf.done:
-                    return _acknowledge_native_http(response, request, buf)
-                return response
-        else:
-            # 慢路径统计补记（2026-11 P2-8 修复；单一实现见
-            # admission.count_slow_setup_failure，与 chat_api 共用）。
-            task.add_done_callback(partial(count_slow_setup_failure, on_error=stats.add_error))
+        task = resumable_store.start_pump(buf, setup)
+        response = await initial_setup_response(buf, task, SETUP_FAST_WINDOW_SECONDS, on_slow_error=stats.add_error)
+        if response is not None and not isinstance(response, StreamingResponse):
+            if buf.status_code == response.status_code and buf.done:
+                return _acknowledge_native_http(response, request, buf)
+            return response
     headers = {"X-Resume-Id": buf.id, **SSE_NO_BUFFER_HEADERS,
                **({"X-Resumable-Replay": "1"} if not new else {})}
     if buf.native_setup_headers is not None:

@@ -40,11 +40,7 @@ import model_capabilities as mc
 from json_encoding import LargeJSONResponse, estimate_json_chars, iter_json_bytes
 from admission import GenerationCapacityError, limit_generation, run_with_image_limit
 from channel_capabilities import CookieModelScopeError, cookie_model_id, cookie_model_scope
-from cookie_auth import (
-    STREAM_GENERATE_OPERATION_NAME,
-    build_headers,
-    get_stream_query_signature,
-)
+from cookie_auth import build_headers
 from credential_manager import credential_manager
 from impersonate import open_upstream_client
 from logger import stats
@@ -69,7 +65,7 @@ from streaming import (
 )
 from tool_policy import has_search_suffix
 from usage import merge_usage_metadata
-from upstream_errors import google_status_detail
+from protocol_errors import google_error_body as _google_error_body, native_error as _native_error
 from upstreams.cookie_candidate_metadata import check_grounding_references, merge_candidate_metadata
 from upstreams.cookie_response import RawSampler
 from upstreams.cookie_transport import (
@@ -81,7 +77,7 @@ from upstreams.cookie_transport import (
 from upstreams.cookie_request import (
     COOKIE_STRUCTURED_OUTPUT_DISABLED_MESSAGE,
     NATIVE_GENERATION_KEYS,
-    build_request_context,
+    build_graphql_body,
     cookie_ui_schema,
     native_default_safety_settings,
 )
@@ -195,29 +191,6 @@ def _normalize_thinking_config(gen: dict, profile: dict) -> None:
         gen["thinkingConfig"] = out
     else:
         gen.pop("thinkingConfig", None)
-
-
-def _google_error_body(code: int, message: str, status_detail: Optional[str] = None, *,
-                       retry_after: Optional[str] = None) -> dict:
-    """Google 风格错误体（原生 SDK 按 error.message 展示）。
-
-    状态映射统一走 upstream_errors.google_status_detail——与 gemini_native
-    的 _native_error、resumable 的 native 错误帧共用同一份映射，保证同一
-    状态码在所有路径给出一致的 detail（2026-11 审查修复：此前此处内联的
-    平行映射与共享版在 413/502/默认值上互相矛盾）。
-    """
-    error = {"code": code, "message": message, "status": status_detail or google_status_detail(code)}
-    if retry_after is not None:
-        # A committed SSE/array cannot change HTTP headers. ErrorInfo's string
-        # metadata carries both delay-seconds and HTTP-date without conversion.
-        error["details"] = [{"@type": "type.googleapis.com/google.rpc.ErrorInfo",
-                             "reason": "UPSTREAM_HTTP_ERROR", "domain": "upstream",
-                             "metadata": {"retryAfter": retry_after}}]
-    return {"error": error}
-
-
-def _native_error(code: int, message: str, status_detail: Optional[str] = None) -> JSONResponse:
-    return JSONResponse(status_code=code, content=_google_error_body(code, message, status_detail))
 
 
 class NativeBridgeError(Exception):
@@ -651,13 +624,8 @@ def native_request_to_variables(parsed: dict, model_name: str, project_id: str,
 def build_native_body(parsed: dict, model_name: str, project_id: str,
                       *, requested_model: str = "") -> dict:
     """variables + GraphQL 信封（requestContext / querySignature 均为热改感知）。"""
-    return {
-        "requestContext": build_request_context(project_id),
-        "querySignature": get_stream_query_signature(),
-        "operationName": STREAM_GENERATE_OPERATION_NAME,
-        "variables": native_request_to_variables(parsed, model_name, project_id,
-                                                 requested_model=requested_model),
-    }
+    variables = native_request_to_variables(parsed, model_name, project_id, requested_model=requested_model)
+    return build_graphql_body(project_id, variables)
 
 
 # ============================================================

@@ -25,6 +25,7 @@ import main
 from failed_request_bodies import FailedRequestBodies
 from logger import ProxyStats
 from request_tracking import MAX_INSPECTION_BYTES, request_registry
+import auth
 from routes import gemini_native
 from upstreams import native_passthrough
 from upstreams import native_catalog
@@ -68,7 +69,7 @@ class NativeStatsRetryTests(unittest.TestCase):
         patches = [
             mock.patch.object(main, "stats", self.stats),
             mock.patch.object(gemini_native, "stats", self.stats), mock.patch.object(native_passthrough, "stats", self.stats),
-            mock.patch.object(gemini_native, "API_KEY", "client-key"),
+            mock.patch.object(auth, "API_KEY", "client-key"),
             mock.patch.object(main.app.state, "express_key_manager", self.manager),
             mock.patch.object(native_passthrough, "passthrough_client_pool",
                               types.SimpleNamespace(get=lambda factory, proxy_uri=None: self.upstream)),

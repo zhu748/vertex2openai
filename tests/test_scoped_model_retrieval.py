@@ -3,7 +3,8 @@
 from unittest.mock import AsyncMock, patch
 from urllib.parse import quote
 
-from routes import claude_api, models_api
+import translated_catalog
+from routes import models_api
 from test_schema_contract_fidelity import SchemaRouteHarness
 
 
@@ -19,7 +20,7 @@ class ScopedModelRetrievalTests(SchemaRouteHarness):
         self.openai_catalog = self.enterContext(patch.object(
             models_api, "get_express_models", AsyncMock(return_value=NAMES)))
         self.anthropic_catalog = self.enterContext(patch.object(
-            claude_api, "_available_models", AsyncMock(return_value=NAMES)))
+            translated_catalog, "available_models", AsyncMock(return_value=NAMES)))
 
     async def test_protocol_lists_every_id_that_exact_retrieval_can_get(self):
         for headers, shape_field in (({}, "object"), (ANTHROPIC, "type")):

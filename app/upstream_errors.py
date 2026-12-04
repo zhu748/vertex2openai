@@ -5,6 +5,7 @@ from typing import Any
 
 import httpx
 from curl_cffi.requests.exceptions import ConnectionError as CurlConnectionError, Timeout as CurlTimeout
+from protocol_errors import google_status_detail as google_status_detail
 from request_tracking import redact
 
 
@@ -18,19 +19,6 @@ def error_status(error: Exception) -> int | None:
         if isinstance(value, int) and 400 <= value <= 599:
             return value
     return None
-
-
-def google_status_detail(code: int) -> str:
-    """HTTP 状态码 → Google 风格 error.status（原生端点错误体共用）。
-
-    gemini_native 的 _native_error 与 resumable 缓冲的 native 错误帧共用
-    这一份映射，保证两条路径对同一状态码给出一致的 detail。
-    """
-    return {
-        400: "INVALID_ARGUMENT", 401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED",
-        404: "NOT_FOUND", 413: "RESOURCE_EXHAUSTED", 429: "RESOURCE_EXHAUSTED", 499: "CANCELLED", 500: "INTERNAL",
-        502: "UNAVAILABLE", 503: "UNAVAILABLE", 504: "DEADLINE_EXCEEDED",
-    }.get(code, "UNKNOWN")
 
 
 def create_openai_error_response(status_code: int, message: str, error_type: str) -> dict[str, Any]:

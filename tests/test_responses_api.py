@@ -17,7 +17,8 @@ from admission import ManagedStreamingResponse, generation_limiter
 from auth import get_api_key
 from main import app
 from request_ingress import ingress_budget
-from routes import chat_api, responses_api
+import channel_dispatch
+from routes import responses_api
 from test_schema_contract_fidelity import SchemaRouteHarness, property_of
 
 
@@ -779,7 +780,7 @@ class ResponsesBoundaryTests(unittest.IsolatedAsyncioTestCase):
                         disconnected.set()
                         await asyncio.Event().wait()
 
-                with patch.object(chat_api, "_dispatch_upstream", upstream), patch.object(
+                with patch.object(channel_dispatch, "_dispatch_upstream", upstream), patch.object(
                      responses_api, "SETUP_FAST_WINDOW_SECONDS", 0.001):
                     try:
                         await asyncio.wait_for(responses_asgi(request(stream=True), send, disconnected), 1)

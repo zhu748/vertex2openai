@@ -13,7 +13,8 @@ import channel_dispatch as dispatch
 from admission import ManagedStreamingResponse
 from main import app
 from models import OpenAIRequest
-from routes import claude_api, gemini_native
+import translated_catalog
+from routes import gemini_native
 from streaming import DONE_FRAME, StreamDeadlineExceeded
 
 
@@ -25,7 +26,7 @@ class DispatchResponseBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.model = OpenAIRequest(model="gemini-3.6-flash", messages=[])
 
     async def test_public_json_routes_reject_result_returned_in_timeout_handler(self):
-        self.enterContext(patch.object(claude_api, "_available_models", return_value=[self.model.model]))
+        self.enterContext(patch.object(translated_catalog, "available_models", return_value=[self.model.model]))
         self.enterContext(patch.object(app.state.express_key_manager, "get_total_keys", return_value=1))
         self.enterContext(patch.object(gemini_native, "request_timeout_seconds", return_value=.02))
         self.enterContext(patch.object(dispatch, "request_timeout_seconds", return_value=.02))

@@ -29,7 +29,8 @@ from http_io import read_limited_bytes
 from impersonate import apply_browser_headers, open_upstream_client
 from proxy_failover import ProxyChain
 from request_tracking import redact
-from runtime_state import CookieAccountConflictError, app_state
+from credential_repository import CookieAccountConflictError
+from runtime_state import app_state
 
 ROTATE_COOKIES_URL = "https://accounts.google.com/RotateCookies"
 

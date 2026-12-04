@@ -559,6 +559,8 @@ Render 未挂持久磁盘时，文件会随实例重建或重新部署丢失，�
 
 控制台「通道与凭证」支持三种模式：仅 Express Key、仅 Cookie、Key + Cookie 混合。每条记录可独立启用或停用，账号数量可以为一个或多个。Cookie 的 Project ID 和代理始终跟随该账号，请勿把其他账号的 Cookie 与项目混用。结构化输出请求默认在混合模式中只选择 Express Key；Cookie 通道的结构化输出可经控制台开关 `cookie_structured_output` 显式启用（见下）。Gemini 原生生成接口同时支持 Express 透传与 Cookie 桥接；原生计数和向量接口需要 Express Key。
 
+如果 Cookie 账号探测或生成返回 `QUERY_SIGNATURE_NOT_FOUND`，请检查登录后的 `/api/settings` 中是否仍保存了旧的 `cookie_query_signature`。该签名与可选的 `cookie_client_version` 都由控制台设置 API 管理，空字符串使用应用内置值。清除旧签名覆盖可通过 `POST /api/settings` 提交 `{"cookie_query_signature":""}`。签名不匹配属于上游协议配置错误，探测结果不会因此将账号标记为失效。
+
 显式请求 `projects/{project}/locations/{location}/publishers/google/models/{model}` 时，Cookie 只会在目标项目匹配且区域为 `global` 时参与调度；不会改写到其他项目。混合模式可用 Express 请求指定资源（上游仍校验 Key 权限）。若没有可用的 Express Key，且已配置的 Cookie 都不匹配目标项目或区域，则返回 400；没有可用凭证时仍按接口返回原有鉴权错误。混合模式的 Chat、Messages、Responses 若没有 Express Key 且匹配项目的 Cookie 全部冷却，则用 503 和 `Retry-After` 指示等待时间。裸模型名沿用原账号调度。
 
 | 功能 | Express 通道 | Cookie 通道 |
@@ -579,7 +581,7 @@ Render 未挂持久磁盘时，文件会随实例重建或重新部署丢失，�
 `"_expected": {"retry_max": {"present": true, "value": 10}}`；模型继承字段用
 `{"present": false}` 表示尚无专属值。未传 `_expected` 的旧客户端继续使用原有合并语义。
 
-> **Cookie 通道结构化输出（`cookie_structured_output`，默认关）**：batchGraphql 私有协议对 `responseMimeType` / `responseSchema` 的接受度没有官方承诺，离线无法验证，因此默认对 `response_format` 显式 400 并提示改用 Express 通道。要启用：先在部署环境运行 `python scripts/probe_cookie_structured_output.py --model 模型名`（凭证取 `--cookie/--project-id`、环境变量或加 `--use-state` 读控制台记录），脚本直连上游跑 json_object / 严格 schema / json_patch 宽松方言三档用例并给出「完全可开 / 仅 JSON 模式 / 不可开」结论；探测通过后在控制台「运行设置」打开开关。开启后转换链与工具参数完全一致：`sanitize_for_gemini`（OpenAI 宽松方言 → Gemini 严格方言，空节点与 `type` 数组自动净化；位置式 `items` 仅在可证明等价时转换）→ Studio 私有 UI Schema。若探测报告 `QUERY_SIGNATURE_NOT_FOUND` 或未知字段错误，说明 Google 已改私有协议，保持开关关闭即可，其余功能不受影响。
+> **Cookie 通道结构化输出（`cookie_structured_output`，默认关）**：batchGraphql 私有协议对 `responseMimeType` / `responseSchema` 的接受度没有官方承诺，离线无法验证，因此默认对 `response_format` 显式 400 并提示改用 Express 通道。要启用：先在部署环境运行 `python scripts/probe_cookie_structured_output.py --model 模型名`（凭证取 `--cookie/--project-id`、环境变量或加 `--use-state` 读控制台记录），脚本直连上游跑 json_object / 严格 schema / json_patch 宽松方言三档用例并给出「完全可开 / 仅 JSON 模式 / 不可开」结论；探测通过后在控制台「运行设置」打开开关。开启后转换链与工具参数完全一致：`sanitize_for_gemini`（OpenAI 宽松方言 → Gemini 严格方言，空节点与 `type` 数组自动净化；位置式 `items` 仅在可证明等价时转换）→ Studio 私有 UI Schema。若探测报告 `QUERY_SIGNATURE_NOT_FOUND`，先检查通道查询签名。若上游拒绝结构化输出字段，请保持该开关关闭。
 
 函数参数和结构化输出只做等义转换：字符串 `const`（包括省略 `type` 的写法）转换成只含该值的 `enum`；显式数组的 `items:false` 在没有位置前缀且允许空数组时转换成 `maxItems:0`。两通道无法表示的 `not`、`oneOf`、非字符串枚举等约束会在调用上游前返回 400，错误指出具体字段，不会当作“任意值”。
 

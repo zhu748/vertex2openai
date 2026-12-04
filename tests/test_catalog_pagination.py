@@ -9,14 +9,15 @@ from google.genai import errors, types
 
 from main import app
 from model_catalog import native_catalog_ids
-from routes import claude_api, gemini_native, models_api
+import translated_catalog
+from routes import gemini_native, models_api
 from upstreams import native_passthrough
 
 
 class CatalogPagination(IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.raw = [f"gemini-fixture-{n:02}" for n in range(29)]
-        for module in (gemini_native, claude_api, models_api):
+        for module in (gemini_native, translated_catalog, models_api):
             self.enterContext(patch.object(module, "get_express_models", AsyncMock(side_effect=lambda: self.raw)))
         self.enterContext(patch.object(app.state.express_key_manager, "get_total_keys", return_value=1))
         self.queries = []
