@@ -75,6 +75,7 @@ class CookieDispatchRotationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_native_catalog_and_generation_agree_without_express_keys(self):
         model = "gemini-2.5-flash"
+        self.enterContext(patch.object(app_state, "get_catalog_routing_inputs", None))
         self.enterContext(patch.object(app.state.express_key_manager, "get_total_keys", return_value=0))
         self.enterContext(patch.object(gemini_native, "get_express_models", new=AsyncMock(return_value=[model])))
         seen = []

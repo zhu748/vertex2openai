@@ -15,6 +15,7 @@ class NativeCatalogMethodsTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(keys=keys, mode=mode), \
                  mock.patch.object(gemini_native, "get_express_models",
                                    mock.AsyncMock(return_value=["gemini-test"])), \
+                 mock.patch.object(gemini_native.app_state, "get_catalog_routing_inputs", None), \
                  mock.patch.object(gemini_native.app_state, "get_channel_mode", return_value=mode), \
                  mock.patch.object(gemini_native.app_state, "get_cookie_accounts", return_value=[{
                      "id": "cookie", "enabled": True, "project_id": "fixture", "cookie": "SAPISID=offline"}]):

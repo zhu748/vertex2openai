@@ -7,7 +7,7 @@ from claude_protocol import (
     CANONICAL_CLAUDE_MODELS, anthropic_models_payload, is_claude_catalog_alias_target, resolve_claude_model,
 )
 from model_capabilities import split_model_alias
-from model_catalog import catalog_variant_ids
+from model_catalog import catalog_id_needs_settings, catalog_variant_ids
 from model_loader import get_express_models
 from model_settings import ModelSettingsBase
 from runtime_state import app_state
@@ -34,7 +34,10 @@ def exact_translated_root(models: Iterable[str], availability: CatalogAvailabili
     possible = [root for root in models if model_id.startswith(root)]
     if not possible:
         return None
-    variants = translated_variants(possible, availability, get_settings())
+    # An empty policy still uses the same variant and route rules. Only
+    # settings-gated IDs (including explicit short/mixed-case aliases) need a snapshot.
+    settings = get_settings() if catalog_id_needs_settings(model_id) else {}
+    variants = translated_variants(possible, availability, settings)
     return next((root for root, variant in variants if variant == model_id), None)
 
 

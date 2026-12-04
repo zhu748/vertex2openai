@@ -133,3 +133,50 @@ class ScopedModelRetrievalTests(SchemaRouteHarness):
                 candidates.assert_not_called()
                 self.assertEqual([call.args[0] for call in expand.call_args_list], roots)
         self.assertEqual(self.sent, [])
+
+    async def test_ordinary_exact_ids_do_not_read_model_policies(self):
+        image = "Gemini-3-Pro-Image"
+        alias = MODEL + "-search"
+        foreign = SCOPED.replace("/fixture/", "/another-project/")
+        synthetic = MODEL + "-ANTITRUNCATION"
+        rows = [MODEL, alias, image, foreign, synthetic]
+        self.openai_catalog.return_value = self.anthropic_catalog.return_value = rows
+        self.channel = "web_proxy"
+        for headers in ({}, ANTHROPIC):
+            for wanted, status in ((MODEL, 200), (alias, 200), (image + "-2k", 200),
+                                   (foreign, 404), (MODEL + "-unknown", 404), (image + "-2K", 404),
+                                   (synthetic + "-search", 404)):
+                with (self.subTest(headers=headers, wanted=wanted),
+                      patch.object(models_api.app_state, "get_settings", wraps=models_api.app_state.get_settings) as read):
+                    response = await self.client.get("/v1/models/" + quote(wanted, safe=""), headers=headers)
+                    self.assertEqual(response.status_code, status, response.text)
+                    if status == 200:
+                        self.assertEqual(response.json()["id"], wanted)
+                    read.assert_not_called()
+        self.assertEqual(self.sent, [])
+
+    async def test_exact_settings_gated_ids_keep_first_owner_and_read_current_policy_once(self):
+        dynamic = MODEL + "-antitruncation-stream"
+        explicit = MODEL + "-ANTITruncation"
+        for ordered in ([MODEL, dynamic, explicit], [explicit, dynamic, MODEL]):
+            self.openai_catalog.return_value = self.anthropic_catalog.return_value = ordered
+            self.settings["anti_truncation_mode"] = "both"  # A global mode cannot advertise an alias.
+            for row, visible in ((None, False), ({}, False), ({"anti_truncation_mode": None}, False),
+                                 ({"anti_truncation_mode": "both"}, True),
+                                 ({"anti_truncation_mode": "nonstream"}, False),
+                                 ({"anti_truncation_mode": "stream"}, True)):
+                self.settings["model_overrides"] = {} if row is None else {MODEL: row}
+                for headers in ({}, ANTHROPIC):
+                    for wanted in (dynamic, explicit):
+                        with (self.subTest(order=ordered, row=row, headers=headers, wanted=wanted),
+                              patch.object(models_api.app_state, "get_settings", wraps=models_api.app_state.get_settings) as read):
+                            response = await self.client.get("/v1/models/" + wanted, headers=headers)
+                            self.assertEqual(response.status_code, 200 if visible else 404, response.text)
+                            if visible:
+                                row = response.json()
+                                self.assertEqual(row["id"], wanted)
+                                if not headers:
+                                    owner = next(r for r in ordered if r == wanted or (wanted == dynamic and r == MODEL))
+                                    self.assertEqual(row["root"], owner)
+                            read.assert_called_once_with()
+        self.assertEqual(self.sent, [])

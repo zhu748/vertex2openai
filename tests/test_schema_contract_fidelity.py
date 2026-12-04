@@ -84,6 +84,7 @@ class SchemaRouteHarness(Round15Harness):
             yield studio
         record = {"id": "fixture", "cookie": "SAPISID=offline", "project_id": "fixture", "enabled": True}
         for patch in (
+            mock.patch.object(app_state, "get_catalog_routing_inputs", None),
             mock.patch.object(app_state, "get_channel_mode", side_effect=lambda: self.channel),
             mock.patch.object(main.app.state, "express_key_manager", self.key_manager),
             mock.patch.object(express_sdk, "get_pooled_express_client", return_value=sdk),

@@ -420,6 +420,20 @@ class AppState:
         with self._lock:
             return self._stored_channel_mode(self._committed if committed else self._state)
 
+    def get_catalog_routing_inputs(self) -> tuple[str, object, frozenset[str], str | None]:
+        """Project catalog routing fields from one publication; never return a credential."""
+        with self._lock:
+            state = self._committed
+            mode = self._stored_channel_mode(state)
+            fallback = self._setting_from(state, "cross_channel_fallback", False)
+            # Same detached, normalized records as get_cookie_accounts; reduce
+            # them after releasing the lock, never returning rows or secrets.
+            rows = self._credentials._cookie_records(state)
+            legacy = state.get("google_project_id", app_config.GOOGLE_PROJECT_ID or "")
+            legacy = legacy if isinstance(legacy, str) else None
+        projects = frozenset(row["project_id"] for row in rows if row["enabled"])
+        return mode, fallback, projects, legacy if projects == {""} else None
+
     def configured_channel_label(self) -> str:
         """Display the configured mode, not the provider selected for an attempt."""
         mode = self.get_channel_mode()

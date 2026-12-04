@@ -38,15 +38,18 @@ class CatalogAvailability:
     def read(cls, state, key_manager):
         get_total = getattr(key_manager, "get_total_keys", None)
         has_key = callable(get_total) and get_total() > 0
-        mode = state.get_channel_mode()
-        fallback = state.get_setting("cross_channel_fallback", False)
-        enabled = frozenset(r["project_id"] for r in state.get_cookie_accounts(committed=True) if r["enabled"])
+        snapshot = getattr(state, "get_catalog_routing_inputs", None)
+        if callable(snapshot):
+            mode, fallback, enabled, legacy = snapshot()
+        else:  # Adapters without a shared committed state retain their getter contract.
+            mode = state.get_channel_mode()
+            fallback = state.get_setting("cross_channel_fallback", False)
+            enabled = frozenset(r["project_id"] for r in state.get_cookie_accounts(committed=True) if r["enabled"])
+            legacy = state.get_project_id() if enabled == {""} else None
         complete = enabled - {""}
         native_projects = complete
-        if enabled and not complete:
-            legacy = state.get_project_id()
-            if isinstance(legacy, str) and (legacy := legacy.strip()):
-                native_projects = frozenset({legacy})
+        if enabled and not complete and isinstance(legacy, str) and (legacy := legacy.strip()):
+            native_projects = frozenset({legacy})
 
         return cls(
             # Cookie-only translated routes can reach Express after the

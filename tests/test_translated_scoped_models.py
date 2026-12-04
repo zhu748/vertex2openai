@@ -97,6 +97,7 @@ class TranslatedScopedModelRoutes(Round15Harness):
                 AppState.get_model_settings(app_state, model, base=self.settings if base is None else base)),
             patch.object(app_state, "get_model_settings_with_owner", side_effect=lambda model, base=None:
                 AppState.get_model_settings_with_owner(app_state, model, base=self.settings if base is None else base)),
+            patch.object(app_state, "get_catalog_routing_inputs", None),
             patch.object(app_state, "get_channel_mode", side_effect=lambda: self.channel),
             patch.object(app.state, "express_key_manager", self.key_manager),
             patch.object(app_state, "get_cookie_accounts", return_value=self.cookie_rows),

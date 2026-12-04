@@ -38,6 +38,11 @@ def search_variant_available(model_id: str) -> bool:
     return not get_profile(lowered)["is_image"]
 
 
+def catalog_id_needs_settings(model_id: str) -> bool:
+    """Only synthetic IDs can change membership or ownership with per-model policy."""
+    return split_model_alias(model_id)[1] is not None
+
+
 def catalog_variant_ids(model_id: str, settings: dict) -> list[str]:
     """Expand OpenAI/Anthropic IDs using the model's effective settings.
 

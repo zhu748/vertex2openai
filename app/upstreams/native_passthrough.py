@@ -779,7 +779,7 @@ class _NativeStreamState:
                 index = candidate.get("index", index)
                 if index is None:
                     index = self._null_candidate_index()
-                if type(index) is not int or index < 0:
+                if type(index) is not int or not 0 <= index <= 0x7fffffff:
                     raise IncompleteResponseError("上游候选 index 格式错误。")
                 if index != 0:
                     self._exclude_null_index()
