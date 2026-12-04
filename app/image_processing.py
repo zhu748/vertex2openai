@@ -60,22 +60,26 @@ def optimize_image_bytes(
     if pixel_count is None:
         return image_data, original_mime
 
-    # 逐键读取（无深拷贝）：旧实现每张图都 get_settings() 锁内深拷贝整个
-    # 设置树（含全部 model_overrides），多图消息按图数放大（2026-10 优化）。
-    if not app_state.get_setting("img_compress_enabled", True):
+    # One committed policy per image. Never copy the whole model settings tree;
+    # an explicit caller limit does not consult the saved size threshold.
+    keys = ("img_compress_max_dim", "img_compress_quality")
+    if max_size_bytes is None:
+        keys += ("img_compress_max_mb",)
+    settings = app_state.get_committed_settings(*keys, when_enabled="img_compress_enabled")
+    if not settings:
         return image_data, original_mime
 
     if max_size_bytes is None:
         try:
-            max_size_bytes = int(float(app_state.get_setting("img_compress_max_mb", 1.5)) * 1024 * 1024)
+            max_size_bytes = int(float(settings["img_compress_max_mb"]) * 1024 * 1024)
         except (TypeError, ValueError, OverflowError):
             max_size_bytes = int(1.5 * 1024 * 1024)
     try:
-        max_dim = int(app_state.get_setting("img_compress_max_dim", 1536) or 1536)
+        max_dim = int(settings["img_compress_max_dim"] or 1536)
     except (TypeError, ValueError, OverflowError):
         max_dim = 1536
     try:
-        quality = int(app_state.get_setting("img_compress_quality", 85) or 85)
+        quality = int(settings["img_compress_quality"] or 85)
     except (TypeError, ValueError, OverflowError):
         quality = 85
 

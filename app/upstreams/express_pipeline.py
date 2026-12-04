@@ -29,6 +29,7 @@ from first_reply import (
     timeout_seconds,
 )
 from google.genai import types
+from google.genai.errors import APIError
 
 # 引入报错重试统计器
 from logger import stats
@@ -118,8 +119,14 @@ async def _cancel_attribution(request: Any) -> str:
 
 
 def _can_immediately_unpin(error: Exception) -> bool:
-    # This compatibility fallback is a second generation, not part of setup.
-    return is_location_pin_failure(error) and not response_requests_delay(getattr(error, "response", None))
+    # Like native REST, only a 403/404 can identify a rejected region.
+    # The SDK also raises APIError for a non-200 success or redirect, which
+    # is not an error status for the shared classifier. Keep text-only adapters.
+    code = error_status(error)
+    if code is None and isinstance(error, APIError) and type(error.code) is int and 100 <= error.code < 400:
+        code = error.code
+    return (code in (None, 403, 404) and is_location_pin_failure(error)
+            and not response_requests_delay(getattr(error, "response", None)))
 
 
 def _pin_failure_fallback(fallback_model: str, error: Exception, get_fallback_client: Optional[Callable]):

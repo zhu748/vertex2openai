@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 
+from settings_fixture import saved_settings
 from PIL import Image, ImageOps
 import image_processing
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -26,8 +27,7 @@ class ImageOrientationMemoryTests(unittest.TestCase):
     def settings(self):
         values = {"img_compress_enabled": True, "img_compress_max_mb": 0,
                   "img_compress_max_dim": 64, "img_compress_quality": 85}
-        return mock.patch.object(image_processing.app_state, "get_setting",
-                                 side_effect=lambda key, default=None: values.get(key, default))
+        return saved_settings(image_processing.app_state, values)
 
     def test_orientation_correction_does_not_copy_an_unrotated_pixel_buffer(self):
         output = io.BytesIO()

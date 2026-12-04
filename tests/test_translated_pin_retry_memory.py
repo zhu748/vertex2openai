@@ -185,6 +185,44 @@ class TranslatedPinRetryMemoryTests(NativeSDKHarness):
                             self.assertIn(hint, reply.headers.get("retry-after", "") + reply.text)
                             self.assert_requests(calls, [(A, True)])
 
+    async def test_typed_errors_only_use_the_unbudgeted_pin_fallback_for_403_or_404(self):
+        for protocol in PATHS:
+            for mode in (("json", "buffered") if protocol == "responses" else MODES):
+                for code, status, budget in ((429, "RESOURCE_EXHAUSTED", 0), (503, "UNAVAILABLE", 1),
+                                             (400, "INVALID_ARGUMENT", 0), (404, "NOT_FOUND", 0),
+                                             (403, "PERMISSION_DENIED", 0)):
+                    with self.subTest(protocol=protocol, mode=mode, code=code):
+                        self.settings["retry_max"] = budget
+                        replies = iter((
+                            (code, {"error": {"code": code, "status": status,
+                                              "message": "Publisher model was not found at this endpoint."}}, {}),
+                            (200, GOOD, {}),
+                        ))
+                        async with self.local_express(records(A), lambda *_: next(replies)) as calls:
+                            reply, trace = await self.generate(protocol, mode)
+                        if budget or code in (403, 404):
+                            self.assert_delivery(protocol, mode, reply, trace, 2, budget, calls=calls)
+                            self.assert_requests(calls, [(A, True), (A, bool(budget))])
+                        else:
+                            self.assertEqual((trace["outcome"], trace["error_code"], trace["retries"]),
+                                             ("error", code, 0))
+                            self.assert_requests(calls, [(A, True)])
+
+    async def test_sdk_redirect_or_unexpected_success_never_unpins_on_its_message(self):
+        self.settings["retry_max"] = 0
+        for mode in MODES:
+            for code in (201, 307):
+                with self.subTest(mode=mode, code=code):
+                    replies = iter((
+                        (code, {"message": "Publisher model was not found."}, {}),
+                        (200, GOOD, {}),
+                    ))
+                    async with self.local_express(records(A), lambda *_: next(replies)) as calls:
+                        _, trace = await self.generate("chat", mode)
+                    self.assertEqual((trace["outcome"], trace["attempts"], trace["retries"]),
+                                     ("error", 1, 0))
+                    self.assert_requests(calls, [(A, True)])
+
     async def test_rotated_key_gets_its_own_attempt_at_an_identical_pin_in_every_translation(self):
         def respond(key, pinned, _request):
             if not pinned:

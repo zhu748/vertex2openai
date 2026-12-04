@@ -33,6 +33,28 @@ def frame(text="answer", reasoning=None, finish=None):
 
 
 class DiagnosticTests(unittest.TestCase):
+    def test_explicit_error_message_does_not_format_unrelated_details(self):
+        class UnusedDetails(list):
+            def __repr__(self):
+                raise AssertionError("error details were formatted despite an explicit message")
+
+        for message in ("offline Bearer fixture-token", "", None, False, 0, {"context": "sample"}):
+            with self.subTest(message=message):
+                trace = tracking.RequestTrace("/v1/chat/completions")
+                trace.inspect_payload({"error": {"message": message, "code": 429, "details": UnusedDetails()}})
+                expected = tracking.redact(str(message))
+                self.assertEqual((trace.data["error_code"], trace.data["last_error"]), (429, expected))
+                self.assertEqual(trace.events[-1]["message"], "请求失败：" + expected)
+
+    def test_error_without_message_preserves_existing_diagnostic_fallback(self):
+        for error in ({"code": 503, "details": ["offline Bearer fixture-token"]}, "ordinary fixture"):
+            with self.subTest(error=error):
+                trace = tracking.RequestTrace("/v1/responses")
+                trace.inspect_payload({"error": error}, sent=True)
+                self.assertEqual(trace.data.get("error_code"), 503 if isinstance(error, dict) else None)
+                self.assertEqual(trace.data["last_error"], tracking.redact(str(error)))
+                self.assertEqual(trace.events[-1]["message"], "请求失败：" + tracking.redact(str(error)))
+
     def test_anthropic_control_frames_are_not_replies_and_tool_only_replies_are(self):
         control = [
             {"type": "message_start", "message": {"content": [], "usage": {"output_tokens": 1}}},

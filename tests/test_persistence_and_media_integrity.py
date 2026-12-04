@@ -22,6 +22,7 @@ from models import OpenAIMessage
 from response_validation import IncompleteResponseError
 from routes import gemini_native
 import runtime_state
+from settings_fixture import saved_settings
 from upstreams import cookie_request
 
 
@@ -132,9 +133,8 @@ class MediaIntegrityTests(unittest.TestCase):
     def test_oversized_headers_are_rejected_with_compression_on_or_off(self):
         for enabled in (True, False):
             for dimension in (9000, 20000):
-                with self.subTest(compression=enabled, dimension=dimension), mock.patch.object(
-                        image_processing.app_state, "get_setting",
-                        side_effect=lambda key, default=None: enabled if key == "img_compress_enabled" else default):
+                with self.subTest(compression=enabled, dimension=dimension), saved_settings(
+                        image_processing.app_state, {"img_compress_enabled": enabled}):
                     with self.assertRaises(ValueError):
                         image_processing.optimize_image_bytes(self.png(dimension, dimension), "image/png")
 
@@ -149,7 +149,7 @@ class MediaIntegrityTests(unittest.TestCase):
 
     def test_small_images_keep_the_original_bytes(self):
         raw = self.png(1, 1)
-        with mock.patch.object(image_processing.app_state, "get_setting", side_effect=lambda k, d=None: d):
+        with saved_settings(image_processing.app_state, {}):
             self.assertEqual(image_processing.optimize_image_bytes(raw, "image/png"), (raw, "image/png"))
 
     def test_invalid_inline_base64_is_rejected_and_folded_base64_still_works(self):

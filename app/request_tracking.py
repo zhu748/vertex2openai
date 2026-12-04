@@ -344,8 +344,11 @@ class RequestTrace:
             return
         error = payload.get("error")
         if error:
-            self.fail(error.get("message", str(error)) if isinstance(error, dict) else error,
-                      error.get("code") if isinstance(error, dict) else None)
+            if isinstance(error, dict):
+                # Formatting all details is the fallback only when the message is absent.
+                self.fail(error["message"] if "message" in error else str(error), error.get("code"))
+            else:
+                self.fail(error)
             return
         # Generation observes the internal Chat/Gemini reply. Responses wire
         # output has its own typed items and must not count repeated snapshots.

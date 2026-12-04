@@ -594,9 +594,11 @@ class AppState:
         with self._lock:
             return self._setting_from(self._committed, key, default)
 
-    def get_committed_settings(self, *keys: str) -> dict:
-        """Read a consistent group of last-durable settings without waiting on disk I/O."""
+    def get_committed_settings(self, *keys: str, when_enabled: str | None = None) -> dict:
+        """Read one durable view; a disabled feature need not copy its other fields."""
         with self._lock:
+            if when_enabled is not None and not self._setting_from(self._committed, when_enabled):
+                return {}
             return {key: self._setting_from(self._committed, key) for key in keys}
 
     def get_raw_stored_setting(self, key: str, default=None, *, fallback_key: str | None = None):

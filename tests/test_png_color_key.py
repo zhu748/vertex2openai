@@ -2,7 +2,7 @@
 import base64
 import io
 import unittest
-from unittest.mock import patch
+from settings_fixture import saved_settings
 
 import image_processing
 from message_processing import _sdk_image_part, _wire_image_part
@@ -21,8 +21,7 @@ class PngColorKeyTests(unittest.TestCase):
                 self.assertEqual(image_processing.optimize_image_bytes(raw, "image/png", len(raw)),
                                  (raw, "image/png"))  # Below threshold: no decode/re-encode.
                 url = "data:image/png;base64," + base64.b64encode(raw).decode()
-                with patch.object(image_processing.app_state, "get_setting",
-                                  side_effect=lambda k, d=None: 0 if k == "img_compress_max_mb" else d):
+                with saved_settings(image_processing.app_state, {"img_compress_max_mb": 0}):
                     sdk = _sdk_image_part(url).inline_data
                     cookie = _wire_image_part(url)["inlineData"]
                 expected_fill = fill if mode == "RGB" else (fill,) * 3
