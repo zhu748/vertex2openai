@@ -454,11 +454,11 @@ for _prefix in ("/v1beta", "/v1"):
     )
 
 
-async def _catalog_methods(request: Request) -> dict[str, NativeMethods]:
+async def _catalog_methods(request: Request, *, exact_id: str | None = None) -> dict[str, NativeMethods]:
     availability = CatalogAvailability.read(app_state, request.app.state.express_key_manager)
     if not (availability.native_count_tokens or availability.native_cookie_projects):
         return {}
-    return {model: methods for model in _native_catalog_ids(await get_express_models())
+    return {model: methods for model in _native_catalog_ids(await get_express_models(), exact_id=exact_id)
             if (methods := availability.native_methods(model))}
 
 
@@ -493,7 +493,7 @@ async def native_get_model(model_action: str, fastapi_request: Request,
     action = suffix.strip()
     if action:
         return _native_error(400, f"GET 不支持 :{action}，请用 POST。")
-    methods_by_id = await _catalog_methods(fastapi_request)
+    methods_by_id = await _catalog_methods(fastapi_request, exact_id=model_action)
     if methods := methods_by_id.get(model_action):
         return _native_model_entry(model_action, methods=methods)
     return _native_error(404, f"Model {model_action} not found.", status_detail="NOT_FOUND")

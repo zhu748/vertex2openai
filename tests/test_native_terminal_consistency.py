@@ -104,6 +104,20 @@ class NativeTerminalConsistencyTests(SchemaRouteHarness):
                     self.assertEqual(data[1]["error"]["code"], 502)
                     self.assertEqual(len(data), 2)
 
+    async def test_empty_containers_keep_their_wire_form_but_false_wrong_types_do_not_commit_a_group(self):
+        for sse in (False, True):
+            for fields in ({}, {"content": None}, {"content": {}}, {"content": {"parts": None}},
+                           {"content": {"parts": []}}, {"content": False}, {"content": {"parts": {}}}):
+                with self.subTest(sse=sse, fields=fields):
+                    group = sample(candidate(0, "STOP", "signed fixture"), {"index": 1, "finishReason": "STOP", **fields})
+                    status, body, trace = await self.relay([group], sse=sse)
+                    if fields in ({"content": False}, {"content": {"parts": {}}}):
+                        self.assertEqual((status, json.loads(body)["error"]["code"], trace["outcome"]), (502, 502, "error"))
+                        self.assertNotIn(b"signed fixture", body)
+                        self.assertNotIn("first_reply", trace["timings"])
+                    else:
+                        self.assertEqual((status, body[-len(self.chunks[0]):], trace["outcome"]), (200, self.chunks[0], "succeeded"))
+
     async def test_repeat_of_identical_known_or_future_reason_sibling_and_usage_remain_byte_exact(self):
         for reason in ("MAX_TOKENS", "FUTURE_PROVIDER_REASON"):
             chunks = [sample(candidate(0, "FINISH_REASON_UNSPECIFIED", "first"), candidate(1, text="second")),

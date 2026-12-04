@@ -14,7 +14,6 @@ from console_auth import require_auth
 from keepalive import keepalive_service
 from model_loader import get_express_models
 from model_resource import parse_google_model_resource
-from credential_config import mask_cookie
 from model_settings import ModelSettingsBase, model_override_lookup_keys, model_override_receipt
 from runtime_state import app_state, SettingsConflictError
 from request_connection import BodyTooLargeError
@@ -71,23 +70,7 @@ class ModeSetting(BaseModel):
 
 @router.get("/api/settings/runtime")
 async def get_runtime_settings(_auth: bool = Depends(require_auth)):
-    accounts = app_state.get_cookie_accounts()
-    active = next((r for r in accounts if r["enabled"]), None)
-    cookie = active["cookie"] if active else ""
-    mode = app_state.get_channel_mode(committed=True)
-    return JSONResponse(
-        content={
-            "use_web_proxy": mode == "web_proxy",
-            "mode": mode,
-            "cookie_accounts": {"total": len(accounts), "enabled": sum(r["enabled"] for r in accounts)},
-            # S-1：只回显掩码。完整 Cookie 等价于该 Google 账号的完整访问权，
-            # 没有任何理由让它出现在前端 JS / 浏览器缓存 / 截图里。
-            "google_cookie": mask_cookie(cookie),
-            "google_cookie_configured": bool(cookie),
-            "google_project_id": active["project_id"] if active else app_state.get_project_id(),
-        },
-        headers={"Cache-Control": "no-store"},
-    )
+    return JSONResponse(content=app_state.get_runtime_panel_summary(), headers={"Cache-Control": "no-store"})
 
 
 @router.post("/api/settings/mode")

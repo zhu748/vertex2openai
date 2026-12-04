@@ -26,6 +26,10 @@ _SSE = tuple(encoded(item, studio=False) for item in (HEAD, TAIL))
 _BUSY = b'{"error":{"code":429,"message":"fixture quota","status":"RESOURCE_EXHAUSTED"}}'
 
 
+def _type_headers(media):
+    return [] if media is None else [(b"content-type", media)]
+
+
 class CountedBody(PhysicalBody):
     def __init__(self, data, *, gated=False):
         super().__init__(data, gated=gated)
@@ -42,22 +46,23 @@ class NativeStreamMediaSelection(NativeSDKHarness):
         for window in (0, 2):
             self.settings["first_reply_timeout_seconds"] = window
             for path, media, chunks, frames in (
-                (PATH, _JSON, _ARRAY, 0), (PATH, _ADVERTISED, _ARRAY, 0),
+                (PATH, None, _ARRAY, 0), (PATH + "?alt=json", None, _ARRAY, 0),
+                (PATH, b"", _ARRAY, 0), (PATH, _JSON, _ARRAY, 0), (PATH, _ADVERTISED, _ARRAY, 0),
                 (PATH + "?alt=json", b"application/vnd.fixture+json" + _PROFILE, _ARRAY, 0),
                 (PATH, b"text/event-stream; charset=UTF-8", _SSE, 2), (PATH, _MIXED, _SSE, 2),
                 (PATH + "?alt=sse", _MIXED, _SSE, 2),
-                (_WHOLE_PATH, _ADVERTISED, (_WHOLE,), 0),
+                (_WHOLE_PATH, None, (_WHOLE,), 0), (_WHOLE_PATH, _ADVERTISED, (_WHOLE,), 0),
             ):
                 with self.subTest(path=path, media=media, window=window):
                     source = CountedBody(chunks)
-                    provider = httpx.Response(200, headers=[(b"content-type", media)], stream=source)
+                    provider = httpx.Response(200, headers=_type_headers(media), stream=source)
                     async with self.provider(lambda *_: provider) as calls:
                         out = await self.client.post(path, json={"contents": PROMPT})
                     trace = request_registry.get(out.headers["x-trace-id"]).snapshot()
                     wire = (PADDING if path.endswith("?alt=sse") else b"") + b"".join(chunks)
                     self.assertEqual((out.status_code, out.content, len(calls), source.reads, source.close_count),
                                      (200, wire, 1, len(chunks), 1))
-                    self.assertIn((b"content-type", media), out.headers.raw)
+                    self.assertIn((b"content-type", _JSON if media is None else media), out.headers.raw)
                     self.assertEqual((trace["generated_frames"], trace["sent_frames"]), (frames, frames))
                     self.assertEqual((trace["content_chars"], trace["sent_content_chars"], trace["usage"]),
                                      (len(PART["text"]), len(PART["text"]), TAIL["usageMetadata"]))
@@ -65,10 +70,10 @@ class NativeStreamMediaSelection(NativeSDKHarness):
     async def test_explicit_sse_rejects_other_media_before_consuming_even_sse_looking_bytes(self):
         for window in (0, 2):
             self.settings["first_reply_timeout_seconds"] = window
-            for media in (_JSON, _ADVERTISED, _NEAR, b'Application/Json ; alternate="TEXT/EVENT-STREAM"'):
+            for media in (None, b"", _JSON, _ADVERTISED, _NEAR, b'Application/Json ; alternate="TEXT/EVENT-STREAM"'):
                 with self.subTest(window=window, media=media):
                     source = CountedBody(_SSE)
-                    provider = httpx.Response(200, headers=[(b"content-type", media)], stream=source)
+                    provider = httpx.Response(200, headers=_type_headers(media), stream=source)
                     async with self.provider(lambda *_: provider, retries=(1, 0, 0)) as calls:
                         out = await self.client.post(PATH + "?alt=sse", json={"contents": PROMPT})
                     self.assertEqual((out.status_code, len(calls), source.reads, source.close_count), (502, 1, 0, 1))

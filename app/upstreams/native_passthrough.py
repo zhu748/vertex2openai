@@ -770,11 +770,11 @@ class _NativeStreamState:
             for index, candidate in enumerate(candidates):
                 if not isinstance(candidate, dict):
                     raise IncompleteResponseError("上游候选格式错误。")
-                content = candidate.get("content") or {}
-                if not isinstance(content, dict):
+                content = candidate.get("content")
+                if content is not None and not isinstance(content, dict):
                     raise IncompleteResponseError("上游候选内容格式错误。")
-                parts = content.get("parts") or []
-                if not isinstance(parts, list) or any(not isinstance(part, dict) for part in parts):
+                parts = content.get("parts") if content is not None else None
+                if parts is not None and (not isinstance(parts, list) or any(not isinstance(part, dict) for part in parts)):
                     raise IncompleteResponseError("上游候选 parts 格式错误。")
                 index = candidate.get("index", index)
                 if index is None:
@@ -1107,7 +1107,8 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
         finally:
             await _close_upstream(upstream)
 
-    media_type = _asgi_media_type(upstream, "text/event-stream")
+    # With no upstream field, the non-SSE request uses the JSON reader above.
+    media_type = _asgi_media_type(upstream, "text/event-stream" if keepalive else "application/json")
     passthrough = _asgi_retry_after(upstream.headers)
     if keepalive:
         passthrough.update(SSE_NO_BUFFER_HEADERS)

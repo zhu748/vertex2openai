@@ -59,6 +59,17 @@ class NativeAccountingTrailer(NativeSDKHarness):
             with self.subTest(retained=retained, wrong_role=True):
                 await self.sdk_turn(retained, [head, WRONG_STOP, REPORT], 502, False)
 
+    async def test_wrong_container_after_signed_calls_gets_a_typed_error_not_a_local_sdk_parse_failure(self):
+        head = candidate(PARTS)
+        for retained in (False, True):
+            for content in (False, 0, "", [], {"parts": False}, {"parts": 0}, {"parts": ""}, {"parts": {}}):
+                with self.subTest(retained=retained, content=content):
+                    stop = {"candidates": [{"index": 0, "content": content, "finishReason": "STOP"}]}
+                    await self.sdk_turn(retained, [head, stop], 502, False)
+            with self.subTest(retained=retained, real_provider_error=True):
+                # A typed root error has precedence over malformed candidate siblings.
+                await self.sdk_turn(retained, [head, {**BUSY, "candidates": [{"content": False}]}], 429, False)
+
     async def sdk_turn(self, retained, records, status, saw_report):
         calls, bodies, emitted, sources = [], [], [], []
 

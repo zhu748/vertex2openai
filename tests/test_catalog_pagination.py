@@ -7,7 +7,9 @@ import httpx
 from google import genai
 from google.genai import errors, types
 
+from catalog_availability import CatalogAvailability
 from main import app
+import model_catalog
 from model_catalog import native_catalog_ids
 import translated_catalog
 from routes import gemini_native, models_api
@@ -95,6 +97,56 @@ class CatalogPagination(IsolatedAsyncioTestCase):
         self.assertEqual((bad_key.status_code, bad_key.json()["error"]["status"]), (401, "UNAUTHENTICATED"))
         action = await self.client.get(path + ":generateContent")
         self.assertEqual((action.status_code, action.json()["error"]["status"]), (400, "INVALID_ARGUMENT"))
+
+    async def test_native_exact_get_expands_only_possible_roots_and_checks_only_requested_methods(self):
+        base = "gemini-fixture"
+        image = "Gemini-3-Pro-Image"
+        explicit = base + "-ANTITRUNCATION"
+        native_alias = base + "-search"
+        unrelated = [f"other-{i}" for i in range(32)]
+        for owners in ([base, native_alias], [native_alias, base]):
+            self.raw[:] = [*unrelated, *owners, *owners, explicit, image, "claude-opus-4-1"]
+            listing = await self.gemini(pageSize=1000)
+            listed = {r["displayName"]: r for r in listing.json()["models"]}
+            for wanted, status in ((base, 200), (native_alias, 200), (native_alias + "-search", 404),
+                                   (explicit, 200), (base + "-antitruncation-stream", 404), (image + "-2k", 200),
+                                   (image + "-2K", 404), ("claude-opus-4-1", 200), ("claude-sonnet-4-5", 404)):
+                with (self.subTest(owners=owners, wanted=wanted),
+                      patch.object(model_catalog, "standard_variant_ids", wraps=model_catalog.standard_variant_ids) as expand,
+                      patch.object(CatalogAvailability, "native_methods", autospec=True,
+                                   side_effect=CatalogAvailability.native_methods) as classify):
+                    result = await self.client.get("/v1beta/models/" + quote(wanted, safe=""))
+                    self.assertEqual(result.status_code, status, result.text)
+                    if status == 200:
+                        self.assertEqual(result.json(), listed[wanted])
+                    self.assertTrue(all(wanted.startswith(call.args[0]) for call in expand.call_args_list))
+                    self.assertEqual([call.args[1] for call in classify.call_args_list],
+                                     [wanted] if status == 200 else [])
+
+    async def test_native_scoped_search_checks_methods_on_the_full_variant_not_its_root(self):
+        prefix = "projects/fixture/locations/global/publishers/google/models/"
+        generate = ["generateContent", "streamGenerateContent"]
+        for keys in (0, 1):
+            with (patch.object(app.state.express_key_manager, "get_total_keys", return_value=keys),
+                  patch.object(gemini_native.app_state, "get_catalog_routing_inputs",
+                               return_value=("web_proxy", False, frozenset({"fixture"}), None))):
+                for leaf_length in (249, 250):
+                    root = prefix + "gemini-".ljust(leaf_length, "x")
+                    search = root + "-search"
+                    self.raw[:] = [root]
+                    counts = ["countTokens"] if keys else []
+                    listing = await self.gemini()
+                    rows = {r["displayName"]: r for r in listing.json()["models"]}
+                    for wanted, methods in ((root, generate + counts),
+                                            (search, generate + counts if leaf_length == 249 else counts)):
+                        with self.subTest(keys=keys, leaf_length=leaf_length, wanted=wanted):
+                            result = await self.client.get("/v1beta/models/" + quote(wanted, safe=""))
+                            self.assertEqual(result.status_code, 200 if methods else 404, result.text)
+                            if methods:
+                                self.assertEqual(result.json(), rows[wanted])
+                                self.assertEqual(result.json()["supportedGenerationMethods"], methods)
+                            else:
+                                self.assertNotIn(wanted, rows)
 
     async def test_real_google_sdk_scoped_post_still_uses_the_full_resource(self):
         scoped = "projects/fixture/locations/global/publishers/google/models/gemini-fixture"

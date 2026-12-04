@@ -66,8 +66,13 @@ def standard_variant_ids(model_id: str) -> list[str]:
     return ids
 
 
-def native_catalog_ids(raw_models: list[str]) -> list[str]:
-    """Native requests support standard aliases; synthetic transports are separate."""
+def native_catalog_ids(raw_models: list[str], *, exact_id: str | None = None) -> list[str]:
+    """Native requests publish configured roots and their standard variants."""
+    if exact_id is not None:
+        # Variants only append to a root. A prefix alone is not membership;
+        # unlike translated catalogs, native entries have no first-owner field.
+        return [exact_id] if any(exact_id.startswith(root) and exact_id in standard_variant_ids(root)
+                                 for root in raw_models) else []
     return list(dict.fromkeys(
         candidate for model_id in sorted(raw_models)
         for candidate in standard_variant_ids(model_id)

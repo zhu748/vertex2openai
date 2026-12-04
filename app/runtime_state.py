@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import config as app_config
 from config import state_dir as _state_dir_env  # QUA-P2-7：STATE_DIR 单点定义
 import state_crypto
+from credential_config import mask_cookie
 from credential_repository import (
     CookieAccountConflictError as CookieAccountConflictError,
     CredentialRevisionConflictError as CredentialRevisionConflictError,
@@ -419,6 +420,27 @@ class AppState:
     def get_channel_mode(self, *, committed=True) -> str:
         with self._lock:
             return self._stored_channel_mode(self._committed if committed else self._state)
+
+    def get_runtime_panel_summary(self) -> dict:
+        """Masked console fields from one committed publication, never a pending edit."""
+        with self._lock:
+            state = self._committed
+            mode = self._stored_channel_mode(state)
+            accounts = self._credentials._cookie_records(state)
+            active = next((r for r in accounts if r["enabled"]), None)
+            # Empty project on an active row is authoritative. Only an absent
+            # active row uses the legacy project (even for old, non-string JSON).
+            project = active["project_id"] if active else copy.deepcopy(
+                state.get("google_project_id", app_config.GOOGLE_PROJECT_ID or ""))
+        cookie = active["cookie"] if active else ""
+        return {
+            "use_web_proxy": mode == "web_proxy",
+            "mode": mode,
+            "cookie_accounts": {"total": len(accounts), "enabled": sum(r["enabled"] for r in accounts)},
+            "google_cookie": mask_cookie(cookie),
+            "google_cookie_configured": bool(cookie),
+            "google_project_id": project,
+        }
 
     def get_catalog_routing_inputs(self) -> tuple[str, object, frozenset[str], str | None]:
         """Project catalog routing fields from one publication; never return a credential."""
