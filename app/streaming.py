@@ -233,6 +233,19 @@ def sse_separator(buffer: bytes | bytearray, start: int, *, final: bool = False)
     return match
 
 
+def _first_sse_line_end(buffer: bytes | bytearray, start: int) -> int:
+    """Skip field data, once per large read, without assuming LF-only framing."""
+    while start < len(buffer):
+        # Bound lookahead even if a packed CR-only chunk has no LF anywhere.
+        stop = start + 64 * 1024
+        lf = buffer.find(b"\n", start, stop)
+        cr = buffer.find(b"\r", start, stop if lf < 0 else lf)
+        if cr >= 0 or lf >= 0:
+            return cr if cr >= 0 else lf
+        start = stop
+    return len(buffer)
+
+
 def _frame_bytes(buffer: bytearray, start: int, end: int) -> bytes:
     """Return owned bytes so the producer can immediately resize its buffer."""
     if not start and end == len(buffer):
@@ -311,7 +324,8 @@ async def sse_frames(source: AsyncIterable, max_frame_bytes: int=64 * 1024 * 102
             # trailing CR is intentionally excluded: it may acquire an LF.
             if (not buffer and type(chunk) is bytes and chunk.endswith(b"\n")
                     and not (stream_start and chunk.startswith(codecs.BOM_UTF8))):
-                first = sse_separator(chunk, 0)
+                scan = _first_sse_line_end(chunk, 0) if len(chunk) >= 4096 else 0
+                first = sse_separator(chunk, scan)
                 if first is not None and first.end() == len(chunk):
                     del first
                     try:
@@ -337,6 +351,10 @@ async def sse_frames(source: AsyncIterable, max_frame_bytes: int=64 * 1024 * 102
                 if buffer.startswith(codecs.BOM_UTF8):
                     start = scan = len(codecs.BOM_UTF8)
                 stream_start = False
+            if len(buffer) - scan >= 4096:
+                # Probe only on entry, not per frame: packed CR-only events must
+                # not repeatedly search the entire remaining buffer for an LF.
+                scan = _first_sse_line_end(buffer, scan)
             while True:
                 match = sse_separator(buffer, scan)
                 if match is None:

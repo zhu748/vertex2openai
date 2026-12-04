@@ -149,6 +149,18 @@ class CookieSearchTests(unittest.IsolatedAsyncioTestCase):
                                  for call in choice.get("message", choice.get("delta", {})).get("tool_calls", [])]
                         self.assertEqual([call["id"] for call in calls if call.get("id")], ["upstream-tool-1"])
 
+    async def test_active_declarations_classify_each_tool_once(self):
+        request = self.request(MODEL, tools=[CUSTOM, {"type": "web_search"},
+                                            {"type": "function", "function": {"name": "search"}}])
+        with mock.patch.object(cookie_request, "is_builtin_search_tool",
+                               wraps=cookie_request.is_builtin_search_tool) as classify:
+            variables = cookie_request.build_request_body("test-project", MODEL, request)["variables"]
+        self.assertEqual([call.args[0] for call in classify.call_args_list], request.tools)
+        declarations = variables["tools"][0]["functionDeclarations"]
+        self.assertEqual([decl["name"] for decl in declarations], ["get_time_info", "search"])
+        self.assertEqual(variables["toolConfig"], {"functionCallingConfig": {"mode": "AUTO"}})
+        self.assertIn("忽略搜索", self.log_text())
+
     async def test_plain_model_does_not_enable_search(self):
         self.assertNotIn("tools", self.variables(self.request(MODEL)))
 

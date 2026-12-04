@@ -706,13 +706,13 @@ def build_request_body(
     forced_search = is_forced_builtin_search(request)
     tools_disabled = isinstance(request.tool_choice, str) and request.tool_choice.lower() == "none"
     prefer_search = forced_search or search_suffix_has_priority(request)
-    declared_search = any(is_builtin_search_tool(tool)
-                          for tool in request.tools or [])
-    declarations = []
     # Skip recursive Studio Schema conversion for functions that cannot be
     # sent. Search declarations remain available during function degradation.
     if native_tools and not (tools_disabled or profile["is_image"] or prefer_search):
-        declarations, _ = _build_function_declarations(request.tools)
+        declarations, declared_search = _build_function_declarations(request.tools)
+    else:
+        declarations = []
+        declared_search = any(is_builtin_search_tool(tool) for tool in request.tools or [])
     _wants_search = (
         force_search
         or declared_search

@@ -16,6 +16,7 @@
 - REQ-P3-10：usage 数值字段统一清洗（溢出 / NaN / bool 一律视为缺失）。
 """
 from settings_fixture import saved_settings
+from sse_payloads import chunks, content
 import asyncio
 import json
 import time
@@ -56,16 +57,6 @@ def response(*parts, finish="STOP", usage=False):
         candidates=[types.Candidate(content=types.Content(role="model", parts=list(parts)), finish_reason=finish)],
         usage_metadata=(types.GenerateContentResponseUsageMetadata(
             prompt_token_count=10, candidates_token_count=5, total_token_count=15) if usage else None))
-
-
-def chunks(body):
-    return [json.loads(line[6:]) for line in body.splitlines()
-            if line.startswith("data: ") and line != "data: [DONE]"]
-
-
-def content(body):
-    return "".join(c.get("delta", {}).get("content") or ""
-                   for chunk in chunks(body) for c in chunk.get("choices", []))
 
 
 SAFETY_RATINGS = [{"category": "HARM_CATEGORY_HARASSMENT",

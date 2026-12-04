@@ -111,6 +111,29 @@ class ResponsesTextTests(unittest.TestCase):
                 else:
                     check.search.assert_not_called()
 
+    def test_only_exact_ascii_skips_the_outbound_surrogate_scan(self):
+        class Text(str):
+            def isascii(self):
+                raise AssertionError("do not call a subclass override")
+
+        for field in ("content", "reasoning_content", "refusal"):
+            for value, scanned in ((None, False), ("meeting notes" * 1024, False), ("会议纪要。🌱", True),
+                                   (Text("ordinary subclass"), True)):
+                with self.subTest(field=field, kind=type(value).__name__), patch.object(
+                    responses_protocol, "SURROGATE_RE", wraps=responses_protocol.SURROGATE_RE
+                ) as check:
+                    message = {"role": "assistant", field: value}
+                    self.assertIs(responses_protocol._completion_message(message), message)
+                    if scanned:
+                        check.search.assert_called_once_with(value)
+                    else:
+                        check.search.assert_not_called()
+            for bad in ("broken\ud800", Text("\udfff"), 123, []):
+                with self.subTest(field=field, kind=type(bad).__name__), self.assertRaisesRegex(
+                    responses_protocol.IncompleteResponseError, "unsupported assistant content"
+                ):
+                    responses_protocol._completion_message({"role": "assistant", field: bad})
+
     def test_length_and_required_text_checks_still_precede_surrogate_check(self):
         with patch.object(responses_protocol, "SURROGATE_RE", wraps=responses_protocol.SURROGATE_RE) as check:
             with self.assertRaisesRegex(responses_protocol.ResponsesRequestError, "must be a valid string"):

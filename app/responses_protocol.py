@@ -61,11 +61,15 @@ def _fields(obj, allowed, param):
     return obj
 
 
-def _text(value, param, *, nonempty=False, maximum=None):
+def _has_surrogate(text: str) -> bool:
     # Exact built-in ASCII strings cannot contain surrogate code points.
+    return not (type(text) is str and text.isascii()) and SURROGATE_RE.search(text) is not None
+
+
+def _text(value, param, *, nonempty=False, maximum=None):
     if (not isinstance(value, str) or (nonempty and not value)
             or (maximum is not None and len(value) > maximum)
-            or (not (type(value) is str and value.isascii()) and SURROGATE_RE.search(value))):
+            or _has_surrogate(value)):
         _field_error(param, "must be a valid string" + (" and must not be empty" if nonempty else ""))
     return value
 
@@ -511,7 +515,7 @@ def _completion_message(message):
         raise IncompleteResponseError("Upstream completion lacks an assistant message.")
     for field in ("content", "reasoning_content", "refusal"):
         value = message.get(field)
-        if value is not None and (not isinstance(value, str) or SURROGATE_RE.search(value)):
+        if value is not None and (not isinstance(value, str) or _has_surrogate(value)):
             raise IncompleteResponseError("Upstream completion contains unsupported assistant content.")
     return message
 

@@ -1,5 +1,6 @@
 """Offline transport tests: native incremental delivery, real tools, both channels."""
 from settings_fixture import saved_settings
+from sse_payloads import chunks, content
 import asyncio
 from contextlib import asynccontextmanager
 import json
@@ -54,16 +55,6 @@ def response(*parts, finish="STOP", usage=False):
 
 def function(name, args=None, **kwargs):
     return types.Part(function_call=types.FunctionCall(name=name, args=args, **kwargs))
-
-
-def chunks(body):
-    return [json.loads(line[6:]) for line in body.splitlines()
-            if line.startswith("data: ") and line != "data: [DONE]"]
-
-
-def content(body):
-    return "".join(c.get("delta", {}).get("content") or ""
-                   for chunk in chunks(body) for c in chunk.get("choices", []))
 
 
 class AutoTransportChoiceRoutes(SchemaRouteHarness):
