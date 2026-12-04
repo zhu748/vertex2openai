@@ -1,6 +1,6 @@
 """Model discovery for the OpenAI and Anthropic compatibility interfaces."""
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 
 from catalog_availability import CatalogAvailability
 from claude_protocol import (
@@ -59,10 +59,11 @@ def _alias_targets(aliases: Iterable[str], models: list[str], availability: Cata
     return {alias: resolve_claude_model(alias, candidates)[1] for alias in aliases} if candidates else {}
 
 
-async def anthropic_models_data(express_key_manager, *, model_id: str | None = None) -> dict:
+async def anthropic_models_data(express_key_manager, *, model_id: str | None = None,
+                                page_query: Mapping[str, str] | None = None) -> dict:
     availability = CatalogAvailability.read(app_state, express_key_manager)
     if not availability.has_translated_route:
-        return anthropic_models_payload([], [], alias_targets={})
+        return anthropic_models_payload([], [], alias_targets={}, page_query=page_query)
     models = await available_models()
     if model_id is None:
         targets = _alias_targets(CANONICAL_CLAUDE_MODELS, models, availability)
@@ -76,4 +77,4 @@ async def anthropic_models_data(express_key_manager, *, model_id: str | None = N
         targets = {}
         root = exact_translated_root(models, availability, model_id, app_state.get_settings)
         variants = [model_id] if root is not None else []
-    return anthropic_models_payload(models, variants, alias_targets=targets)
+    return anthropic_models_payload(models, variants, alias_targets=targets, page_query=page_query)

@@ -1,6 +1,7 @@
 """共享重试配置、可重试性判断、等待与断连检测。"""
 
 import asyncio
+from datetime import UTC
 from email.utils import parsedate_to_datetime
 import math
 import random
@@ -168,6 +169,18 @@ def is_auth_or_billing_error(error: object) -> bool:
     return any(marker in low for marker in AUTH_OR_BILLING_MARKERS)
 
 
+def _retry_date_delay(value: str) -> float:
+    date = parsedate_to_datetime(value)
+    if date.tzinfo is None:
+        # RFC 9110 §5.6.7: asctime-date is UTC. Match its English ctime
+        # spelling (space- or zero-padded day), not every permissive email date.
+        canonical = date.ctime()
+        field = value.strip(" ")
+        if field == canonical or (date.day < 10 and field == canonical[:8] + "0" + canonical[9:]):
+            date = date.replace(tzinfo=UTC)
+    return date.timestamp() - time.time()
+
+
 def retry_after_seconds(value: Optional[str]) -> Optional[float]:
     """A valid Retry-After is a minimum, including HTTP dates (past = zero)."""
     if not isinstance(value, str) or not value or not value.isascii() or not value.isprintable():
@@ -176,7 +189,7 @@ def retry_after_seconds(value: Optional[str]) -> Optional[float]:
         delay = float(value)
     except (ValueError, OverflowError):
         try:
-            return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
+            return max(0.0, _retry_date_delay(value))
         except (TypeError, ValueError, OverflowError, OSError):
             return None
     # An outsize nonnegative integer is a real advisory, never an invitation
@@ -282,7 +295,7 @@ def _retry_delay_value(retry_after: Optional[str], default: float, attempt: int 
         delay = float(retry_after)
     except (TypeError, ValueError):
         try:
-            delay = parsedate_to_datetime(retry_after).timestamp() - time.time()
+            delay = _retry_date_delay(retry_after)
         except (TypeError, ValueError, OverflowError):
             return fallback()
         return max(0.0, min(delay, hint_cap(max(0.0, delay))))

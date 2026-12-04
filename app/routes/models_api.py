@@ -5,7 +5,7 @@ from fastapi.responses import JSONResponse
 
 from auth import extract_candidate_key, is_anthropic_client, validate_api_key
 from catalog_availability import CatalogAvailability
-from catalog_pagination import CatalogPageError, anthropic_model_page
+from catalog_pagination import CatalogPageError
 from model_loader import get_express_models
 from protocol_errors import ClaudeAPIError, claude_error
 from runtime_state import app_state
@@ -52,9 +52,8 @@ async def list_models(fastapi_request: Request, api_key: str = Depends(get_model
 
     # Anthropic 客户端：返回 Anthropic List Models 格式（claude 别名 + Gemini 模型）
     if is_anthropic_client(fastapi_request):
-        data = await anthropic_models_data(express_key_manager_instance)
         try:
-            page = anthropic_model_page(data["data"], fastapi_request.query_params)
+            page = await anthropic_models_data(express_key_manager_instance, page_query=fastapi_request.query_params)
         except CatalogPageError as exc:
             return claude_error(400, "invalid_request_error", str(exc))
         return JSONResponse(content=page)

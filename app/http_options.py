@@ -22,6 +22,8 @@ async def _async_request_timeout(request):
 def get_http_options(
     base_url: Optional[str] = None,
     proxy_url: Optional[str] = None,
+    *,
+    sdk_labels: tuple[str, str] | None = None,
 ) -> Optional[types.HttpOptions]:
     """构造 google-genai HTTP 选项：代理、自定义证书、base_url 与请求头。
 
@@ -78,7 +80,7 @@ def get_http_options(
             event_hooks={"request": [_async_request_timeout], "response": [capture_sdk_response]},
         )
 
-    headers_override = build_sdk_channel_overrides()
+    headers_override = build_sdk_channel_overrides(sdk_labels)
     if headers_override:
         options["headers"] = headers_override
 

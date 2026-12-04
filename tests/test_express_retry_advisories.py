@@ -2,6 +2,8 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
+import os
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -12,6 +14,7 @@ from google.genai import types
 import channel_dispatch
 from main import app
 from models import OpenAIRequest
+import retry_policy
 import translated_catalog
 from upstreams import express_pipeline as sdk, native_passthrough as native
 
@@ -26,8 +29,10 @@ class ExpressRetryAdvisories(unittest.IsolatedAsyncioTestCase):
             base_url="http://local", headers={"authorization": "Bearer test-key", "x-resumable": "false"}))
 
     async def test_native_honors_numeric_and_date_advisories_or_returns_the_original_http_response(self):
-        future = format_datetime(datetime.now(UTC) + timedelta(seconds=45), usegmt=True)
-        for hint, budget, should_wait in (("45", 90, True), (future, 90, True),
+        instant = datetime.now(UTC) + timedelta(seconds=45)
+        future = format_datetime(instant, usegmt=True)
+        for hint, budget, should_wait in (("45", 90, True), (future, 90, True), (instant.ctime(), 90, True),
+                                          (instant.ctime(), 10, False),
                                           ("121", 300, False), ("45", 10, False)):
             with self.subTest(hint=hint, budget=budget):
                 send = Mock(side_effect=[httpx.Response(429, headers={"retry-after": hint},
@@ -48,6 +53,25 @@ class ExpressRetryAdvisories(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(res.headers["retry-after"], hint)
                     self.assertEqual(res.json()["error"]["message"], "original quota window")
                     wait.assert_not_awaited()
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "POSIX timezone control")
+    async def test_asctime_uses_utc_without_reinterpreting_other_zone_less_inputs(self):
+        self.addCleanup(time.tzset)  # Restore after patch.dict puts TZ back.
+        self.enterContext(patch.dict(os.environ, TZ="JST-9"))
+        time.tzset()
+        instant = datetime(2026, 12, 4, 12, 0, 30, tzinfo=UTC)
+        self.enterContext(patch.object(retry_policy.time, "time", return_value=instant.timestamp() - 30))
+        for field, delay in (
+            ("Fri Dec  4 12:00:30 2026", 30), ("Fri Dec 04 12:00:30 2026", 30),
+            ("Fri, 04 Dec 2026 12:00:30 GMT", 30), ("Friday, 04-Dec-26 12:00:30 GMT", 30),
+            ("Fri, 04 Dec 2026 12:00:30", 0), ("Fri Dec 4 12:00:30 2026", 0),
+            ("Thu Dec  4 12:00:30 2026", 0),
+        ):
+            with self.subTest(field=field):
+                self.assertEqual(retry_policy.retry_after_seconds(field), delay)
+                for rotates, expected in ((False, delay), (True, min(delay, 5))):
+                    self.assertEqual(retry_policy._retry_delay_value(
+                        field, 5, jitter=0, identity_rotates=rotates), expected)
 
     async def test_sdk_direct_advisory_is_not_a_shorter_backoff_or_a_second_generation(self):
         self.enterContext(patch.object(sdk, "get_retry_settings", return_value=(1, 5, 0)))

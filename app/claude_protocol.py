@@ -35,9 +35,11 @@ import json
 import math
 import re
 import secrets
+from collections.abc import Mapping
 from datetime import date
 from typing import Any, Optional
 
+from catalog_pagination import anthropic_model_page
 from model_capabilities import split_model_alias
 from model_resource import model_id_for_policy
 from models import OpenAIMessage, OpenAIRequest
@@ -1560,7 +1562,8 @@ def estimate_request_tokens(body: dict) -> int:
 # ============================================================
 
 def anthropic_models_payload(available_models: list, catalog_variants: Optional[list] = None, *,
-                             alias_targets: Optional[dict[str, str]] = None) -> dict:
+                             alias_targets: Optional[dict[str, str]] = None,
+                             page_query: Mapping[str, str] | None = None) -> dict:
     """Anthropic List Models 响应：claude 别名 + 内部 Gemini 模型并列展示。
 
     生产调用传入可选路变体和已解析的 Claude 别名；空映射表示没有
@@ -1569,28 +1572,23 @@ def anthropic_models_payload(available_models: list, catalog_variants: Optional[
     from datetime import datetime
 
     now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    entries: list[dict] = []
-    seen: set[str] = set()
-
-    def add(model_id: str, display_name: str):
-        if not model_id or model_id in seen:
-            return
-        seen.add(model_id)
-        entries.append({"id": model_id, "display_name": display_name,
-                         "type": "model", "created_at": now})
+    labels: dict[str, str] = {}  # insertion order: aliases first, then first occurrence of every variant
 
     for alias in CANONICAL_CLAUDE_MODELS:
         target = (resolve_claude_model(alias, available_models)[1] if alias_targets is None
                   else alias_targets.get(alias))
         if target:
-            add(alias, f"Claude 别名 （映射 {target}）")
+            labels[alias] = f"Claude 别名 （映射 {target}）"
     for model in (catalog_variants if catalog_variants is not None else available_models):
-        if isinstance(model, str) and (alias_targets is None or model not in CANONICAL_CLAUDE_MODELS):
-            add(model, model)
+        if isinstance(model, str) and model and (alias_targets is None or model not in CANONICAL_CLAUDE_MODELS):
+            labels.setdefault(model, model)
 
-    return {
-        "data": entries,
-        "first_id": entries[0]["id"] if entries else None,
-        "has_more": False,
-        "last_id": entries[-1]["id"] if entries else None,
-    }
+    ids = list(labels)
+    if page_query is None:
+        page = {"data": ids, "first_id": ids[0] if ids else None, "has_more": False,
+                "last_id": ids[-1] if ids else None}
+    else:
+        page = anthropic_model_page(ids, page_query, key=lambda model_id: model_id)
+    page["data"] = [{"id": model_id, "display_name": labels[model_id], "type": "model", "created_at": now}
+                    for model_id in page["data"]]
+    return page

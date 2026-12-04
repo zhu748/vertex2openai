@@ -194,6 +194,40 @@ class CatalogPagination(IsolatedAsyncioTestCase):
         self.assertEqual(len(last["models"]), 2)
         self.assertNotIn("nextPageToken", last)
 
+    async def test_anthropic_list_builds_http_model_rows_only_for_its_selected_page(self):
+        self.raw[:] = ["gemini-fixture", "gemini-fixture-search", "gemini-fixture",
+                       *(f"gemini-report-{i:02}" for i in range(25))]
+        catalog = (await self.anthropic(limit=1000)).json()["data"]
+        ids = [row["id"] for row in catalog]
+        built = []
+        original = models_api.anthropic_models_data
+
+        async def record(*args, **kwargs):
+            result = await original(*args, **kwargs)
+            built.append([row["id"] for row in result["data"]])
+            return result
+
+        with patch.object(models_api, "anthropic_models_data", record):
+            for query, expected in (
+                ({}, ids[:20]),
+                ({"limit": 1}, ids[:1]),
+                ({"after_id": ids[6], "limit": 2}, ids[7:9]),
+                ({"before_id": ids[-1], "limit": 2}, ids[-3:-1]),
+                ({"after_id": ids[-1]}, []),
+            ):
+                with self.subTest(query=query):
+                    result = await self.anthropic(**query)
+                    self.assertEqual(result.status_code, 200)
+                    self.assertEqual([row["id"] for row in result.json()["data"]], expected)
+                    self.assertEqual(built[-1], expected)
+            for invalid in ({"limit": 0}, {"after_id": "absent"}, {"before_id": ids[0], "after_id": ids[1]}):
+                with self.subTest(invalid=invalid):
+                    built.clear()
+                    response = await self.anthropic(**invalid)
+                    self.assertEqual((response.status_code, response.json()["error"]["type"]),
+                                     (400, "invalid_request_error"))
+                    self.assertEqual(built, [])
+
     async def test_anthropic_forward_backward_and_empty_page_boundaries(self):
         all_items = (await self.anthropic(limit=1000)).json()["data"]
         ids = [e["id"] for e in all_items]

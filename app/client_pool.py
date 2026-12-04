@@ -29,7 +29,7 @@ from google import genai
 import config as app_config
 from runtime_state import app_state, get_effective_proxy_url
 from proxy_resolver import resolve_proxy_uri, current_proxy_usage
-from express_fingerprint import get_express_ua_profile, get_express_ua_custom
+from express_fingerprint import sdk_label_settings
 from http_options import get_http_options
 
 # SDK 主缓存的默认下限；未显式钉住时容量跟随控制台的 Key 数量。
@@ -75,7 +75,7 @@ def _resolve_proxy_for_signature(key_proxy: Optional[str]) -> str:
     return resolve_proxy_uri(raw)
 
 
-def _sdk_signature(key_proxy: Optional[str] = None) -> tuple:
+def _sdk_signature(key_proxy: Optional[str] = None, *, labels: tuple[str, str] | None = None) -> tuple:
     """影响 genai.Client 出站形态的全部设置（任一变化 = 必须重建）。
 
     与 http_options.get_http_options() 消费的输入一一对应：
@@ -87,8 +87,7 @@ def _sdk_signature(key_proxy: Optional[str] = None) -> tuple:
         _resolve_proxy_for_signature(key_proxy),
         app_config.SSL_CERT_FILE or "",
         app_config.VERTEX_BASE_URL or "",
-        get_express_ua_profile(),
-        get_express_ua_custom(),
+        *(sdk_label_settings() if labels is None else labels),
     )
 
 
@@ -246,7 +245,8 @@ class SdkClientPool:
         （签名变化 / LRU 淘汰时延迟统一回收）。
         """
         api_key = api_key or ""
-        sig = _sdk_signature(key_proxy)
+        labels = sdk_label_settings()
+        sig = _sdk_signature(key_proxy, labels=labels)
         with self._lock:
             if maxsize is not None:
                 self._maxsize = max(1, maxsize)
@@ -274,7 +274,7 @@ class SdkClientPool:
         if client is None:
             client = genai.Client(
                 vertexai=True, api_key=api_key,
-                http_options=get_http_options(proxy_url=key_proxy))
+                http_options=get_http_options(proxy_url=key_proxy, sdk_labels=labels))
 
         stale: list = []
         with self._lock:

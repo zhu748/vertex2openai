@@ -59,20 +59,38 @@ def node_label() -> str:
     return _NODE_LABEL
 
 
+def _normalize_profile(raw: object) -> str:
+    value = str(raw or "sdk").strip().lower()
+    return value if value in EXPRESS_UA_PROFILES else "sdk"
+
+
+def _normalize_custom(raw: object) -> str:
+    return str(raw or "").strip()
+
+
 def get_express_ua_profile() -> str:
     """读取当前档案（热生效）。非法值回退到 SDK 默认行为。"""
     try:
-        value = str(app_state.get_setting("express_ua_profile", "sdk") or "sdk").strip().lower()
+        return _normalize_profile(app_state.get_setting("express_ua_profile", "sdk"))
     except Exception:
-        value = "sdk"
-    return value if value in EXPRESS_UA_PROFILES else "sdk"
+        return "sdk"
 
 
 def get_express_ua_custom() -> str:
     try:
-        return str(app_state.get_setting("express_ua_custom", "") or "").strip()
+        return _normalize_custom(app_state.get_setting("express_ua_custom", ""))
     except Exception:
         return ""
+
+
+def sdk_label_settings() -> tuple[str, str]:
+    """Use one committed label pair for the SDK pool signature and its HTTP options."""
+    try:
+        values = app_state.get_committed_settings("express_ua_profile", "express_ua_custom")
+        return _normalize_profile(values.get("express_ua_profile")), _normalize_custom(values.get("express_ua_custom"))
+    except Exception:
+        # Preserve the existing per-field fallback for damaged legacy state.
+        return get_express_ua_profile(), get_express_ua_custom()
 
 
 def _ensure_sdk_labels(ua: str) -> str:
@@ -94,7 +112,7 @@ def _ensure_sdk_labels(ua: str) -> str:
     return ua
 
 
-def _build_ua(profile: str) -> str:
+def _build_ua(profile: str, custom: str | None = None) -> str:
     """按档案构造 UA 串（x-goog-api-client 与它同值，官方 SDK 本来就同值）。"""
     if profile == "node":
         # 仅供裸 REST 出站点的兼容标签；SDK 主通道不采用此覆盖。
@@ -104,7 +122,7 @@ def _build_ua(profile: str) -> str:
         # command/<子命令> + gccl/<ver> 是 GCP 官方 CLI 的合法标签组合。
         return f"{sdk_label()} {python_label()} {_GCLOUD_LABEL} {_GCLOUD_COMMAND} {_GCCL_LABEL}"
     if profile == "custom":
-        raw = get_express_ua_custom()
+        raw = get_express_ua_custom() if custom is None else custom
         if not raw:
             return f"{sdk_label()} {python_label()}"   # 空自定义 = 退回官方形态
         ua = raw
@@ -116,12 +134,12 @@ def _build_ua(profile: str) -> str:
     return f"{sdk_label()} {python_label()}"
 
 
-def build_sdk_channel_overrides() -> Dict[str, str]:
+def build_sdk_channel_overrides(labels: tuple[str, str] | None = None) -> Dict[str, str]:
     """Leave SDK identity alone by default; custom labels preserve its version tags."""
-    profile = get_express_ua_profile()
+    profile, custom = labels if labels is not None else (get_express_ua_profile(), None)
     if profile in ("sdk", "node"):
         return {}
-    ua = _build_ua(profile)
+    ua = _build_ua(profile, custom)
     return {"user-agent": ua, "x-goog-api-client": ua}
 
 

@@ -510,7 +510,7 @@ class ProxyAndProtocolTests(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(pr, 'singbox_manager', manager), mock.patch.object(pr, 'ensure_reaper'), \
                  mock.patch.object(manager, '_launch', side_effect=launch), \
                  mock.patch.object(client_pool.genai, 'Client', return_value=client), \
-                 mock.patch.object(client_pool, 'get_http_options', side_effect=lambda proxy_url: pr.resolve_proxy_uri(proxy_url)):
+                 mock.patch.object(client_pool, 'get_http_options', side_effect=lambda proxy_url, **_: pr.resolve_proxy_uri(proxy_url)):
                 result = await ProxyChain(candidates=[uri]).prepare(lambda raw, resolved: pool.get('test', raw))
                 self.assertIs(result, client)
                 self.assertEqual(threads, [])

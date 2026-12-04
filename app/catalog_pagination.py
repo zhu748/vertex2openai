@@ -1,7 +1,8 @@
 """Protocol-specific page boundaries over the already-authorized model directory."""
 import base64
+from collections.abc import Callable, Mapping
 from hashlib import blake2s
-from collections.abc import Mapping
+from operator import itemgetter
 
 
 class CatalogPageError(ValueError):
@@ -71,7 +72,8 @@ def gemini_model_page(methods_by_id: Mapping[str, int], query) -> tuple[list[str
     return ids[start:end], cursor(end) if end < len(ids) else None
 
 
-def anthropic_model_page(entries: list[dict], query) -> dict:
+def anthropic_model_page(entries: list, query: Mapping[str, str], *, key: Callable = itemgetter("id")) -> dict:
+    """Page ordered rows or compact IDs using the same cursor and response rules."""
     size = _size(_param(query, "limit"), google=False)
     before, after = _param(query, "before_id"), _param(query, "after_id")
     if before is not None and after is not None:
@@ -79,7 +81,7 @@ def anthropic_model_page(entries: list[dict], query) -> dict:
     cursor = before if before is not None else after
     start, end = 0, len(entries)
     if cursor is not None:
-        index = next((i for i, entry in enumerate(entries) if entry["id"] == cursor), None)
+        index = next((i for i, entry in enumerate(entries) if key(entry) == cursor), None)
         if index is None:
             raise CatalogPageError("分页游标不在当前模型目录中。")
         if before is None:
@@ -93,5 +95,5 @@ def anthropic_model_page(entries: list[dict], query) -> dict:
         start = max(0, end - size)
         more = start > 0
     page = entries[start:end]
-    return {"data": page, "first_id": page[0]["id"] if page else None,
-            "last_id": page[-1]["id"] if page else None, "has_more": more}
+    return {"data": page, "first_id": key(page[0]) if page else None,
+            "last_id": key(page[-1]) if page else None, "has_more": more}
