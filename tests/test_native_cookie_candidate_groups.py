@@ -13,7 +13,7 @@ from test_native_sdk_sse_keepalive import (
     encoded,
     mime,
 )
-from upstreams import cookie_native, cookie_transport
+from upstreams import cookie_native, cookie_response, cookie_transport
 
 MODEL = "gemini-4-neon"
 PATH = f"/v1beta/models/{MODEL}:streamGenerateContent"
@@ -62,6 +62,36 @@ class NativeCookieCandidateGroups(NativeSDKHarness):
                                        ("web_proxy", False, PARTS)):
             with self.subTest(channel=channel, stream=stream, parts=len(parts)):
                 await self._assert_sdk_parallel_followup(channel, stream, parts)
+
+    def test_group_discovery_stops_at_second_validated_call_and_borrows_whole_list(self):
+        # These are *projected* Parts. Discovery must not inspect the entire
+        # validated suffix just to tell one call from multiple calls.
+        probes = []
+
+        class ObservedPart(dict):
+            def __contains__(self, key):
+                probes.append(key)
+                return super().__contains__(key)
+
+        parts = [ObservedPart(part) for part in (EMPTY, LEADER, FOLLOWER, EMPTY, LEADER)]
+        event, = cookie_response._native_candidate_part_events(parts)
+        self.assertEqual(event[0], "native_parts")
+        self.assertIs(event[1], parts)
+        self.assertEqual(probes, ["functionCall"] * 3)
+
+    async def test_late_malformed_part_after_parallel_calls_fails_without_emitting_the_group(self):
+        for alt in ("sse", "json"):
+            for bad in ({"thoughtSignature": "!"}, {"functionCall": {"id": "incomplete"}}):
+                with self.subTest(alt=alt, bad=bad):
+                    prior = [{"text": "prior record"}]
+                    records = [candidate(prior), candidate([LEADER, FOLLOWER, EMPTY, bad]), TAIL]
+                    async with self.provider(lambda *_: response(records)) as requests:
+                        got = frames(await self.client.post(f"{PATH}?alt={alt}", json={"contents": [USER]}), alt)
+                    self.assertEqual(len(requests), 1)
+                    self.assertEqual(len(got), 2)
+                    self.assertEqual(got[0]["candidates"][0]["content"], model(prior))
+                    self.assertEqual(got[1]["error"]["code"], 502)
+                    self.assertNotIn("candidates", got[1])
 
     async def test_empty_nullable_blob_projection_does_not_discard_a_signed_tool_group(self):
         for stream in (False, True):

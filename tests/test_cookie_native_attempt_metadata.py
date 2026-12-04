@@ -165,6 +165,28 @@ class GroundedMetadata(unittest.IsolatedAsyncioTestCase):
         _, frames = await request([[block({"finishReason": "STOP", "citationMetadata": ml})]], MODES[0])
         assert frames[-1]["candidates"][0]["citationMetadata"] == {"citationSources": CITES["citations"]}
 
+    def test_official_citations_validate_the_original_budget_once_without_renaming_data(self):
+        from response_validation import IncompleteResponseError
+        from upstreams import cookie_candidate_metadata as metadata
+
+        source = {"title": 'Literal {"citationSources": [1]}', "uri": "urn:fixture:citationSources"}
+        raw = {"citationSources": [source], "extra": {"citationSources": [{"title": "private"}]}}
+        expected = {"citationMetadata": {"citationSources": [source]}}
+        original_size = len(metadata._bounded_wire(raw))
+        for limit in (original_size - 1, original_size):
+            with self.subTest(limit=limit), patch.object(metadata, "MAX_METADATA_BYTES", limit), \
+                    patch.object(metadata, "_bounded_wire", wraps=metadata._bounded_wire) as bounded:
+                if limit < original_size:
+                    # Normalizing the field name before charging would silently accept this object.
+                    with self.assertRaisesRegex(IncompleteResponseError, "大小限制"):
+                        metadata.native_candidate_metadata({"citationMetadata": raw})
+                else:
+                    self.assertEqual(metadata.native_candidate_metadata({"citationMetadata": raw}), expected)
+                bounded.assert_called_once_with(raw)
+        # A nested alias in the first field is not the top-level alias.
+        reordered = {"extra": raw["extra"], "citationSources": raw["citationSources"]}
+        self.assertEqual(metadata.native_candidate_metadata({"citationMetadata": reordered}), expected)
+
     async def test_metadata_budget_applies_after_combining_sparse_frames_to_all_modes(self):
         from upstreams import cookie_candidate_metadata
         uri = "https://example.org/" + "x" * 190

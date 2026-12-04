@@ -17,6 +17,7 @@ from models import OpenAIRequest
 from request_validation import validate_openai_request
 from response_validation import IncompleteResponseError
 import translated_catalog
+import tool_policy
 from routes import claude_api
 from schema_validation import SchemaValidationError
 from tool_arguments import parse_tool_arguments
@@ -66,6 +67,16 @@ class ToolSelectionTests(unittest.TestCase):
                     info = classify_tool_traffic(obj.messages, obj.tools)
                     self.assertEqual(info["custom_names"], [name])
                     self.assertFalse(info["builtin_search"])
+
+    def test_non_search_choices_do_not_revisit_declared_function_names(self):
+        tools = [tool("read_file"), tool("search")]
+        for choice in (None, "auto", "NONE", "Required", tool("read_file")):
+            with self.subTest(choice=choice):
+                obj = request(tools=tools, tool_choice=choice)
+                with mock.patch.object(tool_policy, "normalized_tool_name",
+                                       wraps=tool_policy.normalized_tool_name) as normalize:
+                    self.assertFalse(tool_policy.is_forced_builtin_search(obj))
+                self.assertTrue(all(call.args[0] is obj.tool_choice for call in normalize.call_args_list))
 
     def test_cookie_preflight_and_body_agree_about_custom_search(self):
         obj = request(tools=[tool("search")], tool_choice=tool("search"))

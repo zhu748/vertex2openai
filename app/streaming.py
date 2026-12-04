@@ -313,18 +313,21 @@ async def sse_frames(source: AsyncIterable, max_frame_bytes: int=64 * 1024 * 102
                     and not (stream_start and chunk.startswith(codecs.BOM_UTF8))):
                 first = sse_separator(chunk, 0)
                 if first is not None and first.end() == len(chunk):
-                    if len(chunk) > max_frame_bytes:
-                        raise IncompleteResponseError("上游 SSE 事件超过字节上限。")
-                    stream_start = False
                     del first
-                    yield chunk
-                    del chunk
+                    try:
+                        if len(chunk) > max_frame_bytes:
+                            raise IncompleteResponseError("上游 SSE 事件超过字节上限。")
+                        stream_start = False
+                        yield chunk
+                    finally:
+                        del chunk
                     continue
                 # The prefix has already been scanned on this source; the
                 # buffer fallback needs only the actual boundary or its overlap.
                 scan = first.start() if first is not None else max(0, len(chunk) - 3)
                 del first
             buffer.extend(chunk)
+            del chunk  # the staging buffer owns this fragment before the next read
             if stream_start:
                 # SSE ignores one leading UTF-8 BOM, including across reads.
                 # Strip it before inspecting fields or attaching a replay ID;
@@ -364,11 +367,14 @@ async def sse_frames(source: AsyncIterable, max_frame_bytes: int=64 * 1024 * 102
         # A terminal bare CR is unambiguous at EOF. All other complete
         # boundaries have already been delivered inside the loop.
         if match := sse_separator(buffer, scan, final=True):
-            yield _frame_bytes(buffer, start, match.end())
-            start = match.end()
-        if buffer[start:].strip():
+            yield _drain_frame(buffer, start, match.end())
+        elif start:
+            del buffer[:start]
+        if buffer and not buffer.isspace():
             raise IncompleteResponseError("上游 SSE 在事件完整结束前断开。")
     finally:
+        # A consumer can abandon any yield; a close can stall or retain an error traceback.
+        buffer = match = None
         close = getattr(source, "aclose", None)
         if close:
             await close()

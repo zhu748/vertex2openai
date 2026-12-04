@@ -101,7 +101,11 @@ def native_candidate_metadata(candidate: dict) -> dict:
         if mldev:
             if "citations" in raw:
                 raise IncompleteResponseError("上游 citationMetadata 同时包含两种引用列表。")
-            wire = _bounded_wire({("citations" if k == "citationSources" else k): v for k, v in raw.items()})
+            if type(raw) is dict and wire.startswith(b'{"citationSources":'):
+                # Only rename the first top-level key. Its shorter spelling already fits the original bounds.
+                wire = wire.replace(b'{"citationSources":', b'{"citations":', 1)
+            else:
+                wire = _bounded_wire({("citations" if k == "citationSources" else k): v for k, v in raw.items()})
         # No schema compilation/SDK initialization on ordinary ungrounded requests.
         from google.genai import types
         try:

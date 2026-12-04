@@ -71,9 +71,10 @@ def search_suffix_has_priority(request) -> bool:
 
 def is_forced_builtin_search(request) -> bool:
     name = normalized_tool_name(request.tool_choice) if isinstance(request.tool_choice, dict) else ""
-    declared_names = {normalized_tool_name(tool) for tool in request.tools or []
-                      if isinstance(tool.get("function"), dict)}
-    return bool(name and is_builtin_search_name(name) and name not in declared_names)
+    if not name or not is_builtin_search_name(name):
+        return False
+    return name not in {normalized_tool_name(tool) for tool in request.tools or []
+                        if isinstance(tool.get("function"), dict)}
 
 
 def requires_tool_call(choice: str | dict | None) -> bool:

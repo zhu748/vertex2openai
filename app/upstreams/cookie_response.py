@@ -473,10 +473,15 @@ def _native_candidate_part_events(parts: list[dict]) -> Iterator[tuple[str, Any]
     # first parallel call and its unsigned followers are one model step. Only
     # multiple complete calls in the same source record prove this boundary;
     # other native Parts keep their cadence.
-    if sum("functionCall" in part for part in parts) >= 2:
-        yield "native_parts", parts
-    else:
-        yield from (("native_part", part) for part in parts)
+    seen_call = False
+    for part in parts:
+        if "functionCall" in part:
+            if seen_call:
+                yield "native_parts", parts
+                return
+            seen_call = True
+    for part in parts:
+        yield "native_part", part
 
 
 def extract_events(obj: dict, *, preserve_parts: bool = False, strip_thoughts: bool = False,

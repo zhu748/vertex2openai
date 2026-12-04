@@ -2,7 +2,9 @@
 import asyncio
 import codecs
 import itertools
+import sys
 import unittest
+import weakref
 from unittest import mock
 
 import request_tracking as tracking
@@ -191,6 +193,94 @@ class WireFramingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await anext(events), large)
         with self.assertRaisesRegex(IncompleteResponseError, "超过字节上限"):
             await anext(events)
+
+    async def test_last_fragment_is_not_held_during_another_pull_or_owned_close(self):
+        raw = b"data: " + b"x" * (64 * 1024)
+        seen, refs = [], []
+
+        def fragment():
+            view = memoryview(raw)
+            refs.append(weakref.ref(view))
+            return view
+
+        class Source:
+            async def __aiter__(self):
+                yield fragment()
+                seen.append(refs[0]() is None)
+                yield b"\r\r"
+
+            async def aclose(self):
+                seen.append(refs[0]() is None)
+
+        self.assertEqual([frame async for frame in sse_frames(Source())], [raw + b"\r\r"])
+        self.assertEqual(seen, [True, True])
+
+    async def test_fast_immutable_input_is_not_kept_through_close_or_rejection(self):
+        frame = b"data: " + b"z" * (64 * 1024) + b"\n\n"
+        for valid in (False, True):
+            with self.subTest(valid=valid):
+                seen = []
+
+                class Source:
+                    def __aiter__(self):
+                        return self
+
+                    async def __anext__(self):
+                        return frame
+
+                    async def aclose(self):
+                        seen.append(sys.getrefcount(frame))
+
+                source = Source()
+                original = sys.getrefcount(frame)
+                events = sse_frames(source, max_frame_bytes=len(frame) - int(not valid))
+                if valid:
+                    self.assertIs(await anext(events), frame)
+                    await events.aclose()
+                else:
+                    with self.assertRaisesRegex(IncompleteResponseError, "超过字节上限"):
+                        await anext(events)
+                self.assertEqual(seen, [original])
+
+    async def test_final_event_and_discarded_tails_release_staging_before_close(self):
+        small = b": ready\n\n"
+        prefix = b"data: " + b"z" * (64 * 1024)
+        for tail, limit, result in ((prefix + b"\r\r", len(prefix) + 2, "ok"),
+                                    (prefix + b"\r\n\r", len(prefix) + 3, "ok"),
+                                    (prefix + b"\r", len(prefix) + 1, "incomplete"),
+                                    (prefix + b"\r\r", len(prefix) + 1, "oversize"),
+                                    (b" \t\x0b\x0c" * 16384, len(prefix), "empty")):
+            with self.subTest(result=result, ending=tail[-3:]):
+                refs, close_sizes = [], []
+
+                class Staging(bytearray):
+                    def __init__(self):
+                        super().__init__()
+                        refs.append(weakref.ref(self))
+
+                class Source:
+                    def __aiter__(self):
+                        return chunks((small + tail[:1024], tail[1024:]))
+
+                    async def aclose(self):
+                        close_sizes.append(len(refs[0]() or b""))
+
+                events = sse_frames(Source(), max_frame_bytes=limit)
+                with mock.patch.object(streaming, "bytearray", new=Staging, create=True):
+                    self.assertEqual(await anext(events), small)
+                    if result == "ok":
+                        self.assertEqual(await anext(events), tail)
+                        staged_at_delivery = len(refs[0]() or b"")
+                        await events.aclose()  # the client can pause/leave at this yield
+                        self.assertEqual(staged_at_delivery, 0)
+                    elif result == "empty":
+                        with self.assertRaises(StopAsyncIteration):
+                            await anext(events)
+                    else:
+                        message = "完整结束前断开" if result == "incomplete" else "超过字节上限"
+                        with self.assertRaisesRegex(IncompleteResponseError, message):
+                            await anext(events)
+                    self.assertEqual(close_sizes, [0])
 
     async def test_single_crlf_is_not_a_blank_line(self):
         with self.assertRaises(IncompleteResponseError):
