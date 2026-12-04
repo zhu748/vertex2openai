@@ -36,6 +36,8 @@ from cookie_auth import build_headers
 from upstreams.request_preparation import prepare_messages
 from retry_policy import get_retry_settings  # noqa: F401  # 交付路径 seam
 from upstreams.cookie_delivery import (  # noqa: F401
+    _NO_BODY_HINT,
+    _THINKING_RUNAWAY_HINT,
     _RequestBodyCache,
     _collect_full_response,
     deliver_buffered_frames,
@@ -46,16 +48,6 @@ from upstreams.cookie_delivery import (  # noqa: F401
 )
 from upstreams.cookie_transport import cookie_generation_client_options, stream_events  # noqa: F401  # 测试 seam
 from usage import estimate_usage, map_usage, messages_prompt_text, wants_usage  # noqa: F401
-
-_THINKING_RUNAWAY_HINT = (
-    "这通常是原生思考在高强度下跑飞或被截断（前端如 SillyTavern 常发 reasoning_effort=xhigh，"
-    "会覆盖控制台档位）。解决：控制台“模型参数→思考强度→原生思考控制”选“关闭原生思考”"
-    "（可用“保存为该模型专属”只对本模型生效），即忽略前端强度、压到 minimal 并剥离原生思考。"
-)
-
-
-_NO_BODY_HINT = "可能被安全策略拦截或接口行为变化；原始响应样本已写入运行日志，可到大盘“运行日志”页查看。"
-
 
 
 @dataclass(kw_only=True)

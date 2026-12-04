@@ -102,15 +102,10 @@ from usage import (
 )
 
 _THINKING_RUNAWAY_HINT = (
-    "这通常是原生思考在高强度下跑飞或被截断（前端如 SillyTavern 常发 reasoning_effort=xhigh，"
-    "会覆盖控制台档位）。解决：控制台“模型参数→思考强度→原生思考控制”选“关闭原生思考”"
-    "（可用“保存为该模型专属”只对本模型生效），即忽略前端强度、压到 minimal 并剥离原生思考。"
+    "仅凭没有正文无法判断思考档位是否过高。请核对请求详情里的结束原因和思考档位："
+    "“跟随请求”时才可能采用前端的 reasoning_effort；“强制用上方档位”会忽略它。"
 )
-
-
 _NO_BODY_HINT = "可能被安全策略拦截或接口行为变化；原始响应样本已写入运行日志，可到大盘“运行日志”页查看。"
-
-
 
 
 def _choice_frame(gen: "CookieGeneration", **delta: Any) -> str:
@@ -126,7 +121,7 @@ def _no_body_detail(finish_raw: Optional[str], blocked_msg: Optional[str]) -> st
 
 
 def _no_body_desc_hint(has_thought: bool, strip_thoughts: bool) -> tuple:
-    """无正文时的 (描述, 处置提示)：只有思考 → 跑飞提示，完全为空 → 通用提示。"""
+    """无正文时的 (描述, 处置提示)：只有思考 → 核对档位，完全为空 → 通用提示。"""
     desc = "只返回了思考、未返回正文" if has_thought else "未返回任何内容"
     return desc, (
         _THINKING_RUNAWAY_HINT

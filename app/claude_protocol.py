@@ -1211,7 +1211,8 @@ class ClaudeStreamState:
 
     def _reserve_tool_bytes(self, value):
         try:
-            size = len(value.encode("utf-8"))
+            # An ordinary ASCII fragment costs one byte per character; subclasses keep their encoder.
+            size = len(value) if type(value) is str and value.isascii() else len(value.encode("utf-8"))
         except UnicodeError:
             raise IncompleteResponseError("上游工具调用包含无效的 Unicode。") from None
         if self._tool_bytes + size > MAX_TOOL_STREAM_BYTES:

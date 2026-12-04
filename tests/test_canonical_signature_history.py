@@ -168,3 +168,33 @@ def test_tool_output_list_does_not_share_plain_text_prefix():
     list_prefix = prefix([{"type": "text", "text": "ok"}])
     string_prefix = prefix("ok")
     assert list_prefix and string_prefix and list_prefix != string_prefix
+
+
+def test_large_ascii_argument_proof_uses_original_string_and_exact_byte_budget():
+    raw = json.dumps({"z": ["source/item"] * 2048, "a": 9})
+    canonical = origin._encode(json.loads(raw))
+    budget = origin._Budget()
+    budget.remaining = len(raw)
+    with patch.object(origin.json, "loads", wraps=json.loads) as loads:
+        assert origin._argument_tag_bytes(raw, budget) == canonical
+        assert loads.call_args.args[0] is raw
+    assert budget.remaining == 0
+    for text, available in ((raw, len(raw) - 1), (raw.ljust(origin._MAX_ARGS_BYTES + 1), origin._MAX_TEXT)):
+        budget.remaining = available
+        with patch.object(origin.json, "loads") as loads, pytest.raises(origin._Unsupported):
+            origin._argument_tag_bytes(text, budget)
+        loads.assert_not_called()
+        assert budget.remaining == available
+
+
+def test_argument_proof_keeps_original_byte_decoder_for_alternate_encodings():
+    text = json.dumps({"city": "Paris", "notes": "x" * 8200})
+    # The old bytes decoder detects the ASCII/NUL spelling of UTF-16/32.
+    for value in (text.encode("utf-16-be").decode("ascii"), text.encode("utf-32-le").decode("ascii"),
+                  text.replace("Paris", "東京"), " " * 8200):
+        parsed = json.loads(value.encode()) if value.strip() else {}
+        budget = origin._Budget()
+        before = budget.remaining
+        expected = origin._encode(parsed)
+        assert origin._argument_tag_bytes(value, budget) == expected
+        assert before - budget.remaining == max(len(value.encode()), len(expected))

@@ -1,5 +1,6 @@
 """Tool declaration identity, history replay and Claude stream integrity."""
 import json
+import tracemalloc
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -218,6 +219,36 @@ class ClaudeStreamIntegrityTests(unittest.TestCase):
                       {"index": 0, "function": {"arguments": {}}}):
             with self.subTest(delta=delta), self.assertRaises(IncompleteResponseError):
                 cp.ClaudeStreamState("m").feed_openai_chunk(chunk([delta]))
+
+    def test_ascii_fragment_is_charged_without_allocating_an_encoded_copy(self):
+        state = cp.ClaudeStreamState("m")
+        args = json.dumps({"stock": "A" * (512 * 1024)})
+        frame = chunk([call(args)])
+        tracemalloc.start()
+        try:
+            state.feed_openai_chunk(frame)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(state._tool_bytes, len("call-1lookup") + len(args))
+        self.assertLess(peak, len(args) // 2)
+
+    def test_budget_counts_utf8_before_storing_the_fragment(self):
+        class CustomEncoded(str):
+            def encode(self, encoding="utf-8", errors="strict"):
+                return b"ABC"
+
+        for fragment in ("xyz", "雪", CustomEncoded("q")):
+            with self.subTest(kind=type(fragment), fragment=fragment):
+                state = cp.ClaudeStreamState("m")
+                with mock.patch.object(cp, "MAX_TOOL_STREAM_BYTES", 3):
+                    state._reserve_tool_bytes(fragment)
+                    self.assertEqual(state._tool_bytes, 3)
+                    with self.assertRaisesRegex(IncompleteResponseError, "缓冲限制"):
+                        state._reserve_tool_bytes("x")
+                    with self.assertRaisesRegex(IncompleteResponseError, "无效的 Unicode"):
+                        state._reserve_tool_bytes("\ud800")
+                    self.assertEqual(state._tool_bytes, 3)
 
     def test_argument_buffer_and_call_count_are_bounded(self):
         with mock.patch.object(cp, "MAX_TOOL_STREAM_BYTES", 8):

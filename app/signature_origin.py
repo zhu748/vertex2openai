@@ -125,6 +125,12 @@ def _argument_tag_bytes(raw, budget):
         parsed, raw_size = raw, 0
     elif raw is None:
         parsed, raw_size = {}, 0
+    elif type(raw) is str and 8192 <= len(raw) <= limit and raw.startswith('{"') and raw.isascii():
+        # For a known UTF-8 object prefix, the exact ASCII string is already
+        # its byte count. Preserve the byte decoder for BOM/UTF-16 and blanks.
+        raw_size = len(raw)
+        budget.consume(raw_size)
+        parsed = json.loads(raw)
     else:
         encoded = budget.encode(raw, _MAX_ARGS_BYTES)
         parsed, raw_size = json.loads(encoded if encoded.strip() else b"{}"), len(encoded)
