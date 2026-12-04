@@ -47,6 +47,9 @@ def partial_call(*fields):
 NULL_PART = partial_call({"jsonPath": "$.slot", "nullValue": None})
 SNAKE_NULL = {"function_call": {"partial_args": [{"json_path": "$['a.b'][0]", "null_value": None}]}}
 NULL_CONTROLS = (
+    (partial_call({"jsonPath": "$[\t'slot'\r\n][ 0 ]", "nullValue": None}), True),
+    (partial_call({"jsonPath": "$.x", "nullValue": None}, {"jsonPath": "$[ 'x' ]", "nullValue": None}), False),
+    (partial_call({"jsonPath": "$[\u00a0'x']", "nullValue": None}), False),
     (NULL_PART, True), (SNAKE_NULL, True), (partial_call({"jsonPath": "$.x", "nullValue": "NULL_VALUE"}), True),
     (partial_call({"jsonPath": "$.x", "nullValue": None}, {"jsonPath": "$.y", "nullValue": None}), True),
     (partial_call({"jsonPath": "$.x", "nullValue": None, "boolValue": None,

@@ -169,8 +169,8 @@ DEFAULT_SETTINGS = {
     # 那种情况下 smart 会跑题且丢格式（合成用例实测 0/3）。
     "prefill_mode": "smart",
     # 预填充触发时压制原生思考（“卡思维链”核心开关）：
-    # 3.x 压到最低档（minimal/低于则 low）并关闭思考回传；2.5-flash 预算设 0 全关、2.5-pro 降到最低 128。
-    # 此路径会忽略前端 effort（预填充时优先）。
+    # 转译：已识别预填充时，最低合法档优先于请求和控制台档位，并请求隐藏思考。
+    # 2.5 文本模型在转译路径不生成 thinkingConfig。
     "prefill_suppress_thinking": True,
     # 原生思考控制（酒馆预设“卡原生思维链”核心）：
     #   request = 跟随前端 reasoning_effort（默认）

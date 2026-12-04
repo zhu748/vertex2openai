@@ -59,7 +59,7 @@ class FragmentedSignedDelivery(SchemaRouteHarness):
         empty = {"text": "", "thought": True, "thoughtSignature": THOUGHT_SIGNATURE,
                  "functionCall": {"name": "", "id": "", "args": {}, "partialArgs": [], "willContinue": False}}
         tail = {"functionCall": {"id": CALL_ID, "willContinue": False,
-                "partialArgs": [{"jsonPath": "$.query", "stringValue": "is"}]}}
+                "partialArgs": [{"jsonPath": "$[\t'query'\r\n]", "stringValue": "is"}]}}
         paused, release, first_headers, follower_headers = (asyncio.Event() for _ in range(4))
         calls, closes = [], []
 

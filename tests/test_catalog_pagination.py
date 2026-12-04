@@ -265,17 +265,20 @@ class CatalogPagination(IsolatedAsyncioTestCase):
         with (patch.object(models_api.app_state, "get_catalog_routing_inputs",
                            return_value=("web_proxy", False, frozenset({"fixture"}), None)),
               patch.dict(claude_protocol._CLAUDE_MODEL_ALIASES, {aliases[3]: fixed}),
+              patch.object(translated_catalog, "canonical_claude_targets",
+                           wraps=translated_catalog.canonical_claude_targets) as bulk,
               patch.object(claude_protocol, "_pick_family_model", wraps=claude_protocol._pick_family_model) as rank):
             for first, second in ((a, b), (b, a)):
                 rank.reset_mock()
+                bulk.reset_mock()
                 self.raw[:] = [foreign, first, second, pro, lite, fixed]
                 result = await self.anthropic(limit=len(aliases))
                 self.assertEqual(result.status_code, 200, result.text)
                 targets = (pro, first, lite, fixed, first, lite)
                 self.assertEqual([(row["id"], row["display_name"]) for row in result.json()["data"]],
                                  [(alias, f"Claude 别名 （映射 {target}）") for alias, target in zip(aliases, targets, strict=True)])
-                self.assertEqual([call.args for call in rank.call_args_list],
-                                 [(family, self.raw[1:]) for family in ("opus", "sonnet", "haiku")])
+                bulk.assert_called_once_with(self.raw[1:])  # only reachable roots, in source order
+                self.assertEqual([call.args[0] for call in rank.call_args_list], ["opus", "sonnet", "haiku"])
 
     async def test_anthropic_forward_backward_and_empty_page_boundaries(self):
         all_items = (await self.anthropic(limit=1000)).json()["data"]

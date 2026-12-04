@@ -30,7 +30,12 @@ MAX_ARGUMENT_FIELDS = 65536
 # RFC 9535 §2.5.1.1: non-ASCII scalar values are allowed regardless of
 # Unicode category. Names are compared literally, without normalization.
 _NAME_FIRST = r"A-Za-z_\x80-\ud7ff\ue000-\U0010ffff"
-_PATH_TOKEN = re.compile(rf'''\.([{_NAME_FIRST}][{_NAME_FIRST}0-9]*)|\[(0|[1-9][0-9]*)\]|\[("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\]''')
+# For a bracketed child segment RFC 9535 §2.5.1.1 permits JSON
+# whitespace around the selector. Quoted names are still decoded verbatim.
+_PATH_TOKEN = re.compile(
+    rf"\.([{_NAME_FIRST}][{_NAME_FIRST}0-9]*)|"
+    r"""\[[ \t\r\n]*(?:(0|[1-9][0-9]*)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'))[ \t\r\n]*\]"""
+)
 
 
 def _decode_quoted_name(literal: str) -> str:

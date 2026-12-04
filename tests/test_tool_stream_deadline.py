@@ -108,6 +108,32 @@ class AssemblyTests(unittest.TestCase):
                 result = ToolStreamAssembler().restore_sdk(chunk(call(name="reply", partial_args=[fragment(path, "x")])))
                 self.assertEqual(parts(result)[0].function_call.args, {key: "x"})
 
+    def test_single_bracket_selector_padding_only_changes_syntax(self):
+        # An open string can resume under a different spelling of the same path.
+        for pad in (" ", "\t", "\r", "\n", " \t\r\n"):
+            with self.subTest(pad=repr(pad)):
+                path = f"""$[{pad}'rows'{pad}][{pad}0{pad}][{pad}" label "{pad}]"""
+                old = '$.rows[0][" label "]'
+                items = [fragment(old, "a", continuing=True), fragment(path, "b")]
+                out = ToolStreamAssembler().restore_sdk(chunk(call(name="reply", partial_args=items)))
+                self.assertEqual(parts(out)[0].function_call.args, {"rows": [{" label ": "ab"}]})
+                with self.assertRaisesRegex(IncompleteResponseError, "重复"):
+                    ToolStreamAssembler().restore_sdk(chunk(call(name="reply", partial_args=[
+                        fragment(old, "a"), fragment(path, "b")])))
+
+    def test_bracket_padding_does_not_relax_path_or_materialization_limits(self):
+        # Count padding in the complete path; selectors still cost one level each.
+        limit = "$[" + " " * (8192 - len('$["x"]')) + '"x"]'
+        ok = ToolStreamAssembler().restore_sdk(chunk(call(name="reply", partial_args=[fragment(limit, "ok")])))
+        self.assertEqual(parts(ok)[0].function_call.args, {"x": "ok"})
+        for path in (limit[:-1] + " ]", "$" + "[ 'x' ]" * 65, "$.x[ 65536 ]",
+                     "$.x[ 01 ]", "$.x[ -1 ]", "$.x[ +1 ]", "$.x[ 0, 1 ]",
+                     "$.x[ * ]", "$.x[ 0:1 ]", "$.x[ ?@ ]", "$ [0]", "$.x [0]",
+                     "$.x[ 0 ] ", "$.x[\v0]", "$.x[0\f]", "$.x[\u00a00]",
+                     "$.x[0\u2028]", '$[ "raw\tkey" ]', "$.x[ 1 ]"):
+            with self.subTest(path=repr(path)[:50]), self.assertRaises(IncompleteResponseError):
+                ToolStreamAssembler().restore_sdk(chunk(call(name="reply", partial_args=[fragment(path, "x")])))
+
     def test_escaped_and_literal_unicode_keys_merge_before_duplicate_check(self):
         stream = ToolStreamAssembler()
         continued = [fragment(r"$['\uD83D\uDE3A']", "one", continuing=True),

@@ -160,8 +160,7 @@ def is_claude_catalog_alias_target(model: str) -> bool:
             and split_model_alias(leaf)[1] is None)
 
 
-def _pick_family_model(family: str, models: list[str]) -> Optional[str]:
-    """从内部模型清单里按家族偏好选最合适的模型（版本号大者优先）。"""
+def _claude_family_groups(models: list[str]) -> dict[str, list[tuple[str, str]]]:
     # Classify the Google model ID, not project or location words. Keep the
     # original resource as the destination (an address, not a family marker).
     chat = []
@@ -169,29 +168,16 @@ def _pick_family_model(family: str, models: list[str]) -> Optional[str]:
         leaf = model_id_for_policy(model).lower()
         if _is_chat_model(leaf):
             chat.append((model, leaf))
-    if not chat:
-        return None
-
-    def best(ms):
-        return max(ms, key=lambda item: _model_version(item[1]))[0]
-
     lites = [item for item in chat if "flash-lite" in item[1]]
     flashes = [item for item in chat if "flash" in item[1] and "lite" not in item[1]]
     pros = [item for item in chat if "pro" in item[1]]
-    if family == "haiku":
-        if lites:
-            return best(lites)
-        return best(flashes or chat)
-    if family == "opus":
-        if pros:
-            return best(pros)
-        return best(flashes or chat)
-    # sonnet / 其它 claude-*：优先普通 Flash，其次 Flash-Lite，最后 Pro
-    if flashes:
-        return best(flashes)
-    if lites:
-        return best(lites)
-    return best(pros or chat)
+    return {"haiku": lites or flashes or chat, "opus": pros or flashes or chat,
+            "sonnet": flashes or lites or pros or chat}
+
+
+def _pick_family_model(family: str, groups: dict[str, list[tuple[str, str]]]) -> str | None:
+    group = groups[family]
+    return max(group, key=lambda item: _model_version(item[1]))[0] if group else None
 
 
 def _static_claude_target(name: str) -> Optional[str]:
@@ -227,10 +213,16 @@ def _claude_alias_target(lowered: str, available: list[str],
 
 
 def canonical_claude_targets(candidates: list[str]) -> dict[str, str]:
-    # Cache only the dynamic ranking over this catalog's ordered, reachable candidates.
+    # A fully static catalog needs no classification. On a miss, all families
+    # share one ordered grouping, but only the requested families are ranked.
+    groups = None
+
     @cache
     def pick(family: str) -> str | None:
-        return _pick_family_model(family, candidates)
+        nonlocal groups
+        if groups is None:
+            groups = _claude_family_groups(candidates)
+        return _pick_family_model(family, groups)
 
     return {alias: _claude_alias_target(alias, candidates, pick) for alias in CANONICAL_CLAUDE_MODELS}
 
@@ -251,7 +243,8 @@ def resolve_claude_model(raw_model: str, available: Optional[list] = None) -> tu
         return name, name  # 透传
 
     models = [m for m in (available or []) if isinstance(m, str)]
-    return name, _claude_alias_target(lowered, models, lambda family: _pick_family_model(family, models))
+    return name, _claude_alias_target(lowered, models,
+                                     lambda family: _pick_family_model(family, _claude_family_groups(models)))
 
 
 # ============================================================
