@@ -875,8 +875,10 @@ async function main() {
     await page.waitForFunction(()=>!document.querySelector('#proxy-dialog').open);
     assert.equal(await page.locator('.c-cookie').nth(1).inputValue(),'SAPISID=ui-cookie-two; SID=ui-sid-two');
     await page.locator('.c-fallback').first().uncheck();
+    const cookieSaveLabel='保存 Cookie 列表';
+    const saveCookieList=page.getByRole('button',{name:cookieSaveLabel,exact:true});
     pending=responseFor('/api/cookie-accounts');
-    await page.locator('button[onclick*="saveCookieAccounts"]').click();
+    await saveCookieList.click();
     response=await pending;
     assert.equal(response.status(),200);
     assert.ok(!(await response.text()).includes('ui-cookie-one'));
@@ -909,7 +911,7 @@ async function main() {
     await page.locator('.c-project').first().fill('changed-cookie-project');
     await page.locator('.c-enabled').nth(1).uncheck();
     pending=responseFor('/api/cookie-accounts');
-    await page.locator('button[onclick*="saveCookieAccounts"]').click();
+    await saveCookieList.click();
     response=await pending;
     assert.equal(response.status(),200);
     const savedCookies=await response.json();
@@ -1222,9 +1224,9 @@ async function main() {
     await page.bringToFront();
     // Two real editors share an initial snapshot; the stale editor must not
     // undo a newer enable/disable change or lose its unsaved note.
-    for(const [endpoint,field,kind,prefix,saveName] of [
-      ['express-keys','keys','key','k','saveExpressKeys'],
-      ['cookie-accounts','accounts','cookie','c','saveCookieAccounts']
+    for(const [endpoint,field,kind,prefix,saveLabel] of [
+      ['express-keys','keys','key','k','保存 Key 列表'],
+      ['cookie-accounts','accounts','cookie','c',cookieSaveLabel]
     ]){
       const initial=await (await page.request.get(origin+'/api/'+endpoint)).json();
       const editorA=await context.newPage(), editorB=await context.newPage();
@@ -1237,12 +1239,12 @@ async function main() {
       const enabled=await toggle.isChecked();
       await toggle.setChecked(!enabled);
       let save=editorA.waitForResponse(r=>new URL(r.url()).pathname==='/api/'+endpoint && r.request().method()==='POST');
-      await editorA.locator('button[onclick*="'+saveName+'"]').click();
+      await editorA.getByRole('button',{name:saveLabel,exact:true}).click();
       assert.equal((await save).status(),200);
       const note='stale editor draft '+kind;
       await editorB.locator('.'+prefix+'-note').first().fill(note);
       save=editorB.waitForResponse(r=>new URL(r.url()).pathname==='/api/'+endpoint && r.request().method()==='POST');
-      await editorB.locator('button[onclick*="'+saveName+'"]').click();
+      await editorB.getByRole('button',{name:saveLabel,exact:true}).click();
       assert.equal((await save).status(),409);
       await editorB.waitForFunction(()=>document.querySelector('#channel-load-error').textContent.includes('草稿已保留'));
       assert.equal(await editorB.locator('.'+prefix+'-note').first().inputValue(),note);
