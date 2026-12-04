@@ -401,7 +401,7 @@ class ImageCollectDisconnectTests(Round15Harness):
             project_id="p", request_obj=request(), record=None, account_id=None,
             retry_max=0, backoff_sec=0, jitter_sec=0, cookie_str="SAPISID=x",
             client_kwargs={}, prefill_active=False, force_builtin_search=False,
-            prefill_text="", strip_thoughts=False, want_usage=False,
+            prefill_text="", strip_thoughts=False, want_usage=False, resolved_thinking=None,
         )
         with mock.patch.object(cookie_delivery, "_collect_full_response", collect):
             frames = [f async for f in cookie_delivery.deliver_image_frames(gen)]

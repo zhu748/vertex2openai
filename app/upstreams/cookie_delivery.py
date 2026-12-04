@@ -163,10 +163,12 @@ class _RequestBodyCache:
         *,
         prefill_active: bool,
         force_search: bool,
+        resolved_thinking: dict | None = None,
     ):
         self._args = (project_id, base_model_name, request_obj)
         self._prefill_active = prefill_active
         self._force_search = force_search
+        self._resolved_thinking = resolved_thinking
         self._cache: Dict[str, dict] = {}
         self.native_latched = False
 
@@ -178,6 +180,7 @@ class _RequestBodyCache:
                 prefill_active=self._prefill_active,
                 force_search=self._force_search,
                 native_tools=native,
+                resolved_thinking=self._resolved_thinking,
             )
         return self._cache[key]
 
@@ -197,6 +200,7 @@ def _body_cache_for(gen: "CookieGeneration") -> _RequestBodyCache:
         gen.request_obj,
         prefill_active=gen.prefill_active,
         force_search=gen.force_builtin_search,
+        resolved_thinking=gen.resolved_thinking,
     )
 
 
@@ -347,6 +351,7 @@ async def _collect_full_response(
     prefill_active: bool=False,
     force_search: bool=False,
     strip_thoughts: bool=False,
+    resolved_thinking: dict | None = None,
     account_id: str | None = None,
     record: Optional[dict]=None,
 ) -> dict:
@@ -368,6 +373,7 @@ async def _collect_full_response(
         request_obj,
         prefill_active=prefill_active,
         force_search=force_search,
+        resolved_thinking=resolved_thinking,
     )
     backoff = _BackoffPolicy(fastapi_request, retry_max, backoff_sec, jitter_sec)
     for attempt in range(retry_max + 1):
@@ -573,6 +579,7 @@ async def deliver_image_frames(gen: "CookieGeneration") -> AsyncIterator[str]:
             prefill_active=gen.prefill_active,
             force_search=gen.force_builtin_search,
             strip_thoughts=gen.strip_thoughts,
+            resolved_thinking=gen.resolved_thinking,
             account_id=gen.account_id,
             record=gen.record,
         )

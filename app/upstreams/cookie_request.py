@@ -118,7 +118,8 @@ def build_graphql_body(project_id: str, variables: dict) -> dict:
 
 
 def _build_thinking_config(
-    model_name: str, request: OpenAIRequest, prefill_active: bool = False, *, settings: dict | None = None
+    model_name: str, request: OpenAIRequest, prefill_active: bool = False, *, settings: dict | None = None,
+    resolved: dict | None = None,
 ) -> Optional[dict]:
     """
     按模型能力档案 + 控制台设置 + 单次请求构建 thinkingConfig：
@@ -127,13 +128,14 @@ def _build_thinking_config(
     - 其它：None
     prefill_active=True 时按控制台开关压制思考（见 mc.resolve_thinking）。
     """
-    if settings is None:
-        settings = app_state.get_model_settings(model_name)
-    t = mc.resolve_thinking(model_name, request, settings, prefill_active=prefill_active)
-    if t.get("mode") == "level":
-        return {"thinkingLevel": t["level"].upper(), "includeThoughts": t.get("include_thoughts", True)}
-    if t.get("mode") == "budget":
-        return {"thinkingBudget": t["budget"], "includeThoughts": t.get("include_thoughts", True)}
+    if resolved is None:  # Standalone builders have no admission snapshot.
+        if settings is None:
+            settings = app_state.get_model_settings(model_name)
+        resolved = mc.resolve_thinking(model_name, request, settings, prefill_active=prefill_active)
+    if resolved.get("mode") == "level":
+        return {"thinkingLevel": resolved["level"].upper(), "includeThoughts": resolved.get("include_thoughts", True)}
+    if resolved.get("mode") == "budget":
+        return {"thinkingBudget": resolved["budget"], "includeThoughts": resolved.get("include_thoughts", True)}
     return None
 
 
@@ -560,10 +562,12 @@ async def build_request_body_async(
     prefill_active: bool = False,
     force_search: bool = False,
     native_tools: bool = True,
+    *, resolved_thinking: dict | None = None,
 ) -> dict:
     """在线程里构建请求体：内部有远程图片下载与 PIL 压缩，不能阻塞事件循环（P1-2）。"""
     return await run_media_task(
         build_request_body, project_id, model_name, request, prefill_active, force_search, native_tools,
+        resolved_thinking=resolved_thinking,
         heavy=bool(request.tools or request.response_format) or prompt_needs_media_pool(request.messages, plain_only=True),
     )
 
@@ -575,6 +579,7 @@ def build_request_body(
     prefill_active: bool = False,
     force_search: bool = False,
     native_tools: bool = True,
+    *, resolved_thinking: dict | None = None,
 ) -> dict:
     error = cookie_feature_error(request, structured_output=app_state.get_setting("cookie_structured_output", False))
     if error:
@@ -657,7 +662,7 @@ def build_request_body(
                 gen_config[target] = value
 
     thinking_config = _build_thinking_config(
-        model_name, request, prefill_active=prefill_active, settings=settings
+        model_name, request, prefill_active=prefill_active, settings=settings, resolved=resolved_thinking
     )
     if thinking_config:
         gen_config["thinkingConfig"] = thinking_config

@@ -2,6 +2,7 @@
 import base64
 from collections.abc import Callable, Mapping
 from hashlib import blake2s
+from itertools import islice
 from operator import itemgetter
 
 
@@ -30,11 +31,11 @@ def _size(raw: str | None, *, google: bool) -> int:
 
 
 def gemini_model_page(methods_by_id: Mapping[str, int], query) -> tuple[list[str], str | None]:
-    ids = list(methods_by_id)
+    count = len(methods_by_id)
     size = _size(_param(query, "pageSize", "page_size"), google=True)
     token = _param(query, "pageToken", "page_token")
-    if not token and len(ids) <= size:
-        return ids, None
+    if not token and count <= size:
+        return list(methods_by_id), None
 
     # Stateless across workers. Bind the offset to the same ordered catalog,
     # advertised capabilities and effective request settings. A hot reload must
@@ -66,10 +67,10 @@ def gemini_model_page(methods_by_id: Mapping[str, int], query) -> tuple[list[str
             except ValueError:
                 raw = b""
             start = int.from_bytes(raw[:4], "big")
-        if not (0 < start < len(ids) and start % size == 0 and token == cursor(start)):
+        if not (0 < start < count and start % size == 0 and token == cursor(start)):
             raise CatalogPageError("pageToken 无效、模型目录已变化或请求参数不匹配。")
     end = start + size
-    return ids[start:end], cursor(end) if end < len(ids) else None
+    return list(islice(methods_by_id, start, end)), cursor(end) if end < count else None
 
 
 def anthropic_model_page(entries: list, query: Mapping[str, str], *, key: Callable = itemgetter("id")) -> dict:

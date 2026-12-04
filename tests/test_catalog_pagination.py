@@ -194,6 +194,33 @@ class CatalogPagination(IsolatedAsyncioTestCase):
         self.assertEqual(len(last["models"]), 2)
         self.assertNotIn("nextPageToken", last)
 
+    async def test_native_small_pages_do_not_copy_the_full_catalog_but_bind_off_page_changes(self):
+        visits = []
+        original = gemini_native.gemini_model_page
+
+        class CountedIds(dict):
+            def __iter__(self):
+                for key in super().__iter__():
+                    visits.append(key)
+                    yield key
+
+        def observe(methods, query):
+            return original(CountedIds(methods), query)
+
+        with patch.object(gemini_native, "gemini_model_page", observe):
+            first = (await self.gemini(pageSize=2)).json()
+            self.assertEqual(len(first["models"]), 2)
+            self.assertLessEqual(len(visits), 2)
+            visits.clear()
+            token = first["nextPageToken"]
+            second = (await self.gemini(pageSize=2, pageToken=token)).json()
+            self.assertEqual(len(second["models"]), 2)
+            self.assertNotEqual(first["models"], second["models"])
+            self.assertLessEqual(len(visits), 4)
+            self.raw.append("zz-new-off-page-model")
+            stale = await self.gemini(pageSize=2, pageToken=token)
+            self.assertEqual((stale.status_code, stale.json()["error"]["status"]), (400, "INVALID_ARGUMENT"))
+
     async def test_anthropic_list_builds_http_model_rows_only_for_its_selected_page(self):
         self.raw[:] = ["gemini-fixture", "gemini-fixture-search", "gemini-fixture",
                        *(f"gemini-report-{i:02}" for i in range(25))]

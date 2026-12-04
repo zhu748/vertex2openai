@@ -1,11 +1,13 @@
 """Parsed SDK fragments must not be retained by a long-lived unfinished call."""
 import gc
 import json
+import tracemalloc
 import unittest
 import weakref
 
+from response_validation import ToolStreamError
 from test_tool_stream_deadline import call, chunk, fragment, parts
-from tool_stream import ToolStreamAssembler
+from tool_stream import ToolStreamAssembler, _Arguments
 
 
 class HeaderFragmentLifetime(unittest.TestCase):
@@ -71,3 +73,29 @@ class HeaderFragmentLifetime(unittest.TestCase):
         self.assertGreater(stream.bytes, charge_after_second)
         self.assertEqual(stream.calls, 2)
         stream.validate_end()
+
+
+class IncrementalArrayAssembly(unittest.TestCase):
+    def test_large_reverse_array_needs_only_its_ordered_output(self):
+        args = _Arguments()
+        n = 8192
+        for i in reversed(range(n)):
+            args.add(fragment(f"$.page[{i}]", bool(i % 2), kind="bool_value"))
+        tracemalloc.start()
+        try:
+            result = args.finish()
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(result, {"page": [bool(i % 2) for i in range(n)]})
+        # Includes the output list, but not sorted keys + a boxed range copy.
+        self.assertLess(peak, n * 24)
+
+    def test_reject_outer_gap_before_visiting_an_incomplete_nested_string(self):
+        for indexes in ((0, 2), (2, 1), (65535,)):
+            with self.subTest(indexes=indexes):
+                args = _Arguments()
+                for i in indexes:
+                    args.add(fragment(f"$.rows[{i}].value", "unfinished", continuing=True))
+                with self.assertRaisesRegex(ToolStreamError, "数组存在缺失元素"):
+                    args.finish()

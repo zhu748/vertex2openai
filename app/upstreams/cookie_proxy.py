@@ -82,6 +82,7 @@ class CookieGeneration:
     cookie_debug: bool
     is_stream: bool
     is_image: bool
+    resolved_thinking: dict | None = None
     response_created: int = field(init=False)
     signature_destination: bytes = field(init=False)
 
@@ -278,18 +279,14 @@ def _prepare_cookie_generation(
 
     # batchGraphql(Studio) 会忽略 includeThoughts=false（真机验证），因此当解析出的思考配置
     # 要求不回传思考时，由本通道在响应侧主动剥离思考块，生图同样适用。
-    # 复用 3. 段已取的 _inj_settings：同参数同模型，两次 get_effective_settings
-    # 之间无任何设置写入点，旧实现白做一次全量深拷贝+合并（热路径，2026-10 优化）。
-    _eff_settings = _inj_settings
-    _tk = mc.resolve_thinking(
-        base_model_name, request_obj, _eff_settings, prefill_active=prefill_active
-    )
+    # Bind only the resolved decision: the body may be built after a console edit.
+    thinking = mc.resolve_thinking(base_model_name, request_obj, _inj_settings, prefill_active=prefill_active)
     # The Claude translator is the final filter for an explicit disabled
     # request. Keep the original internal Part topology until that stage:
     # stripping a signed thinking Part here would leave an opaque slot and
     # prevent the translator from proving an otherwise valid tool batch.
     strip_thoughts = bool(
-        _tk.get("mode") and not _tk.get("include_thoughts", True) and not request_obj._claude_disable_thinking
+        thinking.get("mode") and not thinking.get("include_thoughts", True) and not request_obj._claude_disable_thinking
     )
     if strip_thoughts and cookie_debug:
         print(
@@ -309,7 +306,7 @@ def _prepare_cookie_generation(
         else "stream"
         if request_obj.stream
         else "json",
-        thinking_level=_tk.get("level"),
+        thinking_level=thinking.get("level"),
     )
 
     return CookieGeneration(
@@ -333,6 +330,7 @@ def _prepare_cookie_generation(
         native_custom_tools=native_custom_tools,
         text_transport=text_transport,
         strip_thoughts=strip_thoughts,
+        resolved_thinking=thinking,
         want_usage=want_usage,
         cookie_debug=cookie_debug,
         is_stream=is_stream,

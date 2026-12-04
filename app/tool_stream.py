@@ -137,7 +137,9 @@ class _Arguments:
                 return _normalize_string("".join(value.parts))
             if isinstance(value, dict):
                 if value and isinstance(next(iter(value)), int):
-                    if sorted(value) != list(range(len(value))):
+                    # JSONPath admits only nonnegative integer indexes. For n
+                    # distinct indexes, max == n-1 proves there are no holes.
+                    if max(value) != len(value) - 1:
                         _fail("数组存在缺失元素。")
                     return [materialize(value[i]) for i in range(len(value))]
                 return {key: materialize(item) for key, item in value.items()}
