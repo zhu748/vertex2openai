@@ -67,7 +67,8 @@ def _private_proxy_denied_response(target: str) -> JSONResponse:
 
 
 def _healthz_payload() -> dict:
-    proxy_url = get_effective_proxy_url()
+    proxy_urls = get_effective_proxy_urls()
+    proxy_url = proxy_urls[0] if proxy_urls else ""
     express_keys = app_state.get_express_keys()
     # healthz 是被监控高频轮询的公开端点：Cookie 账号列表取一次复用，
     # 不再每条各取一遍（每次调用都做全量记录归一化，全程持锁）。
@@ -75,11 +76,11 @@ def _healthz_payload() -> dict:
     # 其内部又做一遍 get_cookie_accounts() 全量归一化——秒级轮询下每次
     # healthz 白做 2 次归一化 + 1 次 Key 归一化的锁竞争（2026-10 优化）。
     accounts = app_state.get_cookie_accounts()
+    mode = app_state.get_channel_mode()
     return {
         "status": "ok",
         "service": "agentplatform2api",
-        "mode": "mixed" if app_state.get_channel_mode() == "mixed" else
-                "cookie" if app_state.is_web_proxy_enabled() else "express",
+        "mode": "mixed" if mode == "mixed" else "cookie" if mode == "web_proxy" else "express",
         "express_keys": {
             "total": len(express_keys),
             "enabled": sum(1 for r in express_keys if r.get("enabled", True)),
@@ -90,7 +91,7 @@ def _healthz_payload() -> dict:
         "proxy": {
             "enabled": classify_proxy_uri(proxy_url) != "direct",
             "url": mask_proxy_url(proxy_url),  # 脱敏：绝不回传认证凭据
-            "urls": [mask_proxy_url(uri) for uri in get_effective_proxy_urls()],
+            "urls": [mask_proxy_url(uri) for uri in proxy_urls],
         },
         "time": int(time.time()),
     }

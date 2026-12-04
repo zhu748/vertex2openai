@@ -35,6 +35,7 @@ import json
 import math
 import re
 import secrets
+from datetime import date
 from typing import Any, Optional
 
 from model_capabilities import split_model_alias
@@ -190,6 +191,29 @@ def _pick_family_model(family: str, models: list[str]) -> Optional[str]:
     return best(pros or chat)
 
 
+def _static_claude_target(name: str) -> Optional[str]:
+    if (target := _CLAUDE_MODEL_ALIASES.get(name)) is not None:
+        return target  # An explicitly published ID outranks every suffix rule.
+
+    match = re.search(r"-(\d{6}|[0-9]{8})$", name)
+    if match:
+        name = name[:match.start()]
+        target = _CLAUDE_MODEL_ALIASES.get(name)
+        if len(match[1]) == 8:
+            # Only a real YYYYMMDD on a known version base, never stacked modifiers.
+            if target is None or re.search(r"-(?:latest|\d{6}|\d{8})$", name):
+                return None
+            try:
+                date.fromisoformat(match[1])
+            except ValueError:
+                return None
+            return target
+        if target is not None:
+            return target
+        # The legacy six-digit spelling also tries the base without "-latest".
+    return _CLAUDE_MODEL_ALIASES.get(name[:-7]) if name.endswith("-latest") else None
+
+
 def resolve_claude_model(raw_model: str, available: Optional[list] = None) -> tuple[str, str]:
     """解析请求模型名 → (display_model, internal_model)。
 
@@ -205,19 +229,7 @@ def resolve_claude_model(raw_model: str, available: Optional[list] = None) -> tu
     if not lowered.startswith("claude"):
         return name, name  # 透传
 
-    candidates = [lowered]
-    stripped = re.sub(r"-\d{6}$", "", lowered)  # 形如 -20250929 的日期后缀
-    if stripped != lowered:
-        candidates.append(stripped)
-    if stripped.endswith("-latest"):
-        candidates.append(stripped[: -len("-latest")])
-
-    static_hit = None
-    for cand in candidates:
-        if cand in _CLAUDE_MODEL_ALIASES:
-            static_hit = _CLAUDE_MODEL_ALIASES[cand]
-            break
-
+    static_hit = _static_claude_target(lowered)
     available = [m for m in (available or []) if isinstance(m, str)]
     if static_hit and (not available or static_hit in available):
         return name, static_hit

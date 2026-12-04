@@ -14,6 +14,7 @@ MAX_JSON_DEPTH = 64
 MAX_JSON_ITEMS = 100_000
 _UTF8_BLOCK_BYTES = 64 * 1024
 _SPECIAL = re.compile(rb'["\\{}\[\],:]')
+_QUOTE = re.compile(rb'"')
 _STRING_SPECIAL = re.compile(rb'["\\]')
 
 
@@ -73,6 +74,10 @@ class JSONPreflight:
 
     def feed(self, data, final=False):
         before = self.items
+        # On large, backslash-free wire chunks, the quote is the only possible
+        # string delimiter. Use a literal search without changing parser states.
+        string_special = (_QUOTE if type(data) is bytes and len(data) >= 16 * 1024 and b"\\" not in data
+                          else _STRING_SPECIAL)
         pos = 0
         while pos < len(data):
             if self.unicode_left:
@@ -107,7 +112,7 @@ class JSONPreflight:
                 elif self.high_surrogate:
                     raise IngressError(400, "JSON 包含未配对的 Unicode 代理项。")
                 continue
-            match = (_STRING_SPECIAL if self.string else _SPECIAL).search(data, pos)
+            match = (string_special if self.string else _SPECIAL).search(data, pos)
             if self.high_surrogate and (match is None or match.start() != pos or match[0] != b'\\'):
                 raise IngressError(400, "JSON 包含未配对的 Unicode 代理项。")
             if match is None:

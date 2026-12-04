@@ -8,6 +8,7 @@ from unittest import mock
 
 
 import httpx
+from fastapi import FastAPI
 
 import config
 import proxy_resolver
@@ -28,7 +29,7 @@ class SystemRoutesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_health_head_preserves_representation_headers_without_a_body(self):
         request = SimpleNamespace(cookies={})
-        with mock.patch.object(system_api, "get_effective_proxy_url", return_value="direct"), \
+        with mock.patch.object(system_api, "get_effective_proxy_urls", return_value=["direct"]), \
              mock.patch.object(system_api, "is_authenticated", return_value=True):
             get_response = await system_api.healthz_get(request)
             head_response = await system_api.healthz_head(request)
@@ -42,6 +43,64 @@ class SystemRoutesTests(unittest.IsolatedAsyncioTestCase):
         await head_response({"type": "http", "method": "HEAD"}, None, send)
         self.assertEqual(sent[-1], {"type": "http.response.body", "body": b""})
         self.assertFalse(json.loads(get_response.body)["proxy"]["enabled"])
+
+    async def test_healthz_samples_each_authenticated_view_once(self):
+        app = FastAPI()
+        app.include_router(system_api.router)
+        state = system_api.app_state
+        proxy = "http://fixture:unused@first.invalid:8080"
+        masked = "http://***@first.invalid:8080"
+        other = "socks5://second.invalid:1080"
+        # Each second read sees the next committed value, as during a console edit.
+        cases = (
+            ("web_proxy", "mixed", [proxy, other], [], "cookie", True, [masked, other]),
+            ("api_key", "web_proxy", [], [proxy], "express", False, []),
+            ("mixed", "api_key", ["direct", proxy], [other], "mixed", False, ["direct（强制直连）", masked]),
+        )
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+            for before, after, proxies, following, label, enabled, urls in cases:
+                for method in ("GET", "HEAD"):
+                    with (
+                        self.subTest(mode=before, method=method),
+                        mock.patch.object(system_api, "is_authenticated", return_value=True),
+                        mock.patch.object(state, "get_channel_mode", side_effect=(before, after)) as channel,
+                        mock.patch.object(state, "get_raw_stored_setting", side_effect=(proxies, following)) as raw,
+                    ):
+                        response = await client.request(method, "/healthz")
+                        self.assertEqual(response.status_code, 200)
+                        if method == "GET":
+                            payload = response.json()
+                            self.assertEqual(payload["mode"], label)
+                            self.assertEqual(payload["proxy"], {
+                                "enabled": enabled, "url": urls[0] if urls else "", "urls": urls,
+                            })
+                        else:
+                            self.assertEqual(response.content, b"")
+                        raw.assert_called_once_with("proxy_urls")
+                        channel.assert_called_once()
+                        self.assertTrue(channel.call_args.kwargs.get("committed", True))
+
+    async def test_public_healthz_get_and_head_do_not_read_deployment_state(self):
+        app = FastAPI()
+        app.include_router(system_api.router)
+        state = system_api.app_state
+        with (
+            mock.patch.object(system_api, "is_authenticated", return_value=False),
+            mock.patch.object(state, "get_raw_stored_setting") as raw,
+            mock.patch.object(state, "get_channel_mode") as channel,
+            mock.patch.object(state, "get_express_keys") as keys,
+            mock.patch.object(state, "get_cookie_accounts") as accounts,
+        ):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+                get = await client.get("/healthz")
+                head = await client.head("/healthz")
+            for reader in (raw, channel, keys, accounts):
+                reader.assert_not_called()
+        self.assertEqual(get.status_code, 200)
+        self.assertEqual(get.json(), {"status": "ok"})
+        self.assertEqual(head.status_code, get.status_code)
+        self.assertEqual(head.headers, get.headers)
+        self.assertEqual(head.content, b"")
 
     async def probe(self, candidate, *, effective="", cert="", failure=False):
         options = []
