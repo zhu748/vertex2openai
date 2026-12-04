@@ -10,6 +10,7 @@ import time
 from typing import Optional, TypeVar
 
 import httpx
+from google.genai.errors import APIError
 from curl_cffi.requests.exceptions import ConnectionError as CurlConnectionError, Timeout as CurlTimeout
 
 import config as app_config
@@ -115,10 +116,35 @@ def is_retryable_message(error_msg: str) -> bool:
     return any(marker in lower for marker in RETRYABLE_MARKERS)
 
 
+def _retry_status(error: object) -> int | None:
+    """Distinguish an SDK-rejected HTTP success/redirect from an untyped adapter failure."""
+    code = error_status(error)
+    if (code is not None or not isinstance(error, APIError) or not isinstance(error.response, httpx.Response)
+            or type(error.code) is not int or not 200 < error.code < 400
+            or error.response.status_code != error.code):
+        return code
+    # Only a plain diagnostic can be overruled by its physical status. Preserve
+    # legacy handling of separately declared errors, RPC details and mixed envelopes.
+    status = error.details
+    if isinstance(status, dict) and status.keys() == {"error"}:
+        status = status["error"]
+    if (not isinstance(status, dict) or not isinstance(status.get("message"), str)
+            or not status.keys() <= {"code", "message", "status"}):
+        return None
+    declared = status.get("code", error.code)
+    if type(declared) is not int or declared != error.code:
+        return None
+    if "status" in status:
+        phrase = httpx.codes.get_reason_phrase(declared)
+        if not phrase or status["status"] not in (phrase, phrase.upper().replace(" ", "_")):
+            return None
+    return declared
+
+
 def is_retryable_exception(e: Exception) -> bool:
     if isinstance(e, (AntiTruncationError, IncompleteResponseError)):
         return False
-    code = error_status(e)
+    code = _retry_status(e)
     if code is not None:
         return is_retryable_status(code)
     if isinstance(
@@ -157,11 +183,11 @@ def is_auth_or_billing_error(error: object) -> bool:
     if isinstance(error, (ValueError, TypeError)):
         # 本地参数构造错误与凭证无关（对齐上游：ValueError 直接排除）。
         return False
-    code = error_status(error)
+    code = _retry_status(error)
     if code in (401, 403):
         return True
-    if code is not None and is_retryable_status(code):
-        # A transient status does not implicate a credential just because the
+    if code is not None and (code < 400 or is_retryable_status(code)):
+        # Neither a non-error HTTP status nor a transient failure implicates a key because the
         # explanatory message mentions authentication or billing.
         return False
     low = str(error).lower()

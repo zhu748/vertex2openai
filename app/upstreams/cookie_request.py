@@ -63,8 +63,7 @@ NATIVE_GENERATION_KEYS = frozenset({
 
 
 def _native_default_safety_settings() -> list:
-    """客户端未带 safetySettings 时的默认全 OFF 集合（与 OpenAI 兼容通道同口径：
-    safety_score 开关决定 OFF / BLOCK_NONE——OFF 上游不回传 safetyRatings）。"""
+    """Studio 两种请求构造器共用的文本分类；每次返回新列表，允许调用方追加图像分类。"""
     want_scores = bool(app_state.get_setting("safety_score", app_config.SAFETY_SCORE))
     threshold = "BLOCK_NONE" if want_scores else "OFF"
     return [
@@ -667,18 +666,7 @@ def build_request_body(
     if thinking_config:
         gen_config["thinkingConfig"] = thinking_config
 
-    # OFF = 分类器整个关掉，上游**不会回传** safetyRatings；BLOCK_NONE = 照常评分但从不拦截。
-    # 想看安全分就必须用后者，因此跟着「输出附加安全分」开关走（默认仍是 OFF，行为不变）。
-    _want_scores = bool(app_state.get_setting("safety_score", app_config.SAFETY_SCORE))
-    _threshold = "BLOCK_NONE" if _want_scores else "OFF"
-    safety_settings = [
-        {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": _threshold},
-        {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": _threshold},
-        {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": _threshold},
-        {"category": "HARM_CATEGORY_HARASSMENT", "threshold": _threshold},
-        # 显式列出该分类，阈值与其余文本分类统一由 safety_score 设置。
-        {"category": "HARM_CATEGORY_JAILBREAK", "threshold": _threshold},
-    ]
+    safety_settings = _native_default_safety_settings()
     # Nano Banana 家族生图：追加 4 个图像安全分类，阈值全 OFF（官方示例基准）；
     # 旧生图模型维持 5 个文本分类不变（用户决策 2026-10-13）。
     if profile["is_image"] and "nano-banana" in (model_name or "").lower():

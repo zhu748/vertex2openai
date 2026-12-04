@@ -44,7 +44,8 @@ def _complete_arguments(call: Any):
 
 
 def _normalize_string(value: str):
-    if not _SURROGATES.search(value):
+    # Exact ASCII cannot contain a UTF-16 surrogate; avoid walking long tool arguments.
+    if (type(value) is str and value.isascii()) or not _SURROGATES.search(value):
         return value
     try:
         return value.encode("utf-16-le", errors="surrogatepass").decode("utf-16-le")

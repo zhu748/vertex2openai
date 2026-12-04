@@ -4,6 +4,9 @@ import json
 import tracemalloc
 import unittest
 import weakref
+from unittest.mock import patch
+
+import tool_stream
 
 from response_validation import ToolStreamError
 from test_tool_stream_deadline import call, chunk, fragment, parts
@@ -99,3 +102,23 @@ class IncrementalArrayAssembly(unittest.TestCase):
                     args.add(fragment(f"$.rows[{i}].value", "unfinished", continuing=True))
                 with self.assertRaisesRegex(ToolStreamError, "数组存在缺失元素"):
                     args.finish()
+
+
+class IncrementalStringAssembly(unittest.TestCase):
+    def test_only_exact_ascii_skips_the_surrogate_scan(self):
+        class Text(str):
+            def isascii(self):
+                raise AssertionError("subclass cannot opt out of validation")
+
+        ascii_value = "line\n\x00\x7f" * 2048
+        with patch.object(tool_stream, "_SURROGATES", wraps=tool_stream._SURROGATES) as regex:
+            self.assertIs(tool_stream._normalize_string(ascii_value), ascii_value)
+            regex.search.assert_not_called()
+            for value in ("文", Text("ascii"), "\ud83d\ude3a", Text("\ud800")):
+                if value == "\ud800":
+                    with self.assertRaisesRegex(ToolStreamError, "未配对"):
+                        tool_stream._normalize_string(value)
+                else:
+                    self.assertEqual(tool_stream._normalize_string(value),
+                                     "😺" if value == "\ud83d\ude3a" else value)
+                regex.search.assert_called_with(value)

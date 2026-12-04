@@ -7,6 +7,33 @@ from upstreams import cookie_delivery, cookie_native, cookie_proxy
 
 
 class CookieGenerationOptions(SchemaRouteHarness):
+    async def test_studio_defaults_stay_request_local_and_preserve_native_client_settings(self):
+        self.channel = "web_proxy"
+        native_path = f"/v1beta/models/{MODEL}:generateContent"
+        contents = [{"role": "user", "parts": [{"text": "hello"}]}]
+        explicit = [{"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_LOW_AND_ABOVE"}]
+
+        async def settings_for(path, payload):
+            reply = await self.client.post(path, json=payload)
+            self.assertEqual(reply.status_code, 200, reply.text)
+            self.assertEqual(len(self.sent), 1)
+            return self.sent.pop()["variables"]["safetySettings"]
+
+        for scores in (True, False):
+            self.settings["safety_score"] = scores
+            defaults = await settings_for(native_path, {"contents": contents})
+            self.assertEqual(len({r["category"] for r in defaults}), 5)
+            self.assertEqual({r["threshold"] for r in defaults}, {"BLOCK_NONE" if scores else "OFF"})
+            for supplied in (None, [], explicit):
+                self.assertEqual(await settings_for(native_path, {"contents": contents, "safetySettings": supplied}),
+                                 supplied or defaults)
+            for model, extra in (("gemini-nano-banana-2.1", 4), ("gemini-3.1-flash-image", 0), (MODEL, 0)):
+                rows = await settings_for("/v1/chat/completions", {"model": model, "messages": MESSAGES})
+                self.assertEqual(rows[:5], defaults)
+                self.assertEqual(len(rows), 5 + extra)
+                self.assertTrue(all(r["category"].startswith("HARM_CATEGORY_IMAGE_") and r["threshold"] == "OFF"
+                                    for r in rows[5:]))
+
     async def test_both_routes_bind_once_and_keep_options_through_a_retry(self):
         self.channel = "web_proxy"
         self.status_by_provider = Mock()

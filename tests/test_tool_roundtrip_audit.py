@@ -1,8 +1,10 @@
 """Offline tool round trips across OpenAI, Claude and both Gemini transports."""
 
 import copy
+import hashlib
 import json
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest import mock
 
@@ -81,6 +83,33 @@ class CookieCallIdentityTests(unittest.TestCase):
         for invalid in (7, [], {"secret": "value"}):
             with self.subTest(invalid=invalid), self.assertRaises(IncompleteResponseError):
                 list(extract_events(wire_response([{"functionCall": {**call, "id": invalid}}])))
+
+    def test_fallback_id_hashes_exact_frame_without_holding_the_argument_rendering(self):
+        args = {"entries": ['"说明"\\\n📎'] * 2000, "flags": [False, None]}
+        name = "lookup"
+        call = {"name": name, "args": args}
+        dumps, hash_frame = json.dumps, hashlib.sha256
+        frame = b"resp-id\x002\x00lookup\x00" + dumps(args, separators=(",", ":"), ensure_ascii=False).encode()
+        expected = "call_" + hash_frame(frame).hexdigest()[:20]
+        rendered = []
+
+        class ObservedArguments(str):
+            pass
+
+        def observe_json(*values, **kwargs):
+            result = ObservedArguments(dumps(*values, **kwargs))
+            rendered.append(weakref.ref(result))
+            return result
+
+        def hash_released_frame(payload):
+            self.assertEqual(payload, frame)
+            self.assertEqual(len(rendered), 1)
+            self.assertTrue(rendered[0]() is None, "a second complete arguments string is still live")
+            return hash_frame(payload)
+
+        with mock.patch.object(json, "dumps", observe_json), mock.patch.object(hashlib, "sha256", hash_released_frame):
+            self.assertEqual(openai_tool_call("resp-id", 2, call, include_arguments=False,
+                                              register_signature=False)["id"], expected)
 
     def test_legacy_signature_id_is_removed_from_calls_and_results(self):
         legacy_id = "real-call__thought__c2ln"

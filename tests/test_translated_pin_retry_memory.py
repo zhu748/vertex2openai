@@ -18,6 +18,7 @@ from google.genai.errors import APIError
 from http_options import get_http_options
 from main import app
 from request_tracking import current_trace, request_registry
+from retry_policy import is_auth_or_billing_error, is_retryable_exception
 from runtime_state import app_state
 from test_native_sdk_sse_keepalive import MODEL, NativeSDKHarness, encoded
 from upstream_errors import extract_upstream_error, sdk_error_message
@@ -250,6 +251,38 @@ class TranslatedPinRetryMemoryTests(NativeSDKHarness):
                             self.assertEqual((trace["outcome"], trace["error_code"], trace["retries"]),
                                              ("error", code, 0))
                             self.assert_requests(calls, [(A, True)])
+
+    async def test_sdk_rejected_http_receipt_does_not_retry_or_accuse_a_key_based_on_prose(self):
+        for protocol in PATHS:
+            for mode in (("json", "buffered") if protocol == "responses" else MODES):
+                for code in (201, 307):
+                    for message in ("The report includes quota history.", "The guide mentions API_KEY_INVALID."):
+                        with self.subTest(protocol=protocol, mode=mode, code=code, message=message):
+                            status = {"code": code, "status": httpx.codes.get_reason_phrase(code).upper().replace(" ", "_"),
+                                      "message": message}
+                            payload = {"chat": {"message": message}, "claude": {"error": status}, "responses": status}[protocol]
+                            replies = iter(((code, payload, {}), (200, GOOD, {})))
+                            with redirect_stdout(StringIO()) as log:
+                                async with self.local_express(records(A, B), lambda *_: next(replies)) as calls:
+                                    _, trace = await self.generate(protocol, mode)
+                            self.assertEqual((trace["outcome"], trace["attempts"], trace["retries"]), ("error", 1, 0))
+                            self.assertNotIn("密钥失效提醒", log.getvalue())
+                            self.assert_requests(calls, [(A, True)])
+
+    def test_retry_words_remain_a_fallback_without_an_agreeing_sdk_http_receipt(self):
+        message = "The guide mentions quota and API_KEY_INVALID."
+        body = {"message": message}
+        for exc in (RuntimeError(message), APIError(307, body), APIError(307, body, httpx.Response(200)),
+                    APIError(200, body, httpx.Response(200)), APIError(307.0, body, httpx.Response(307)),
+                    APIError(307, {"error": {"code": 429, **body}}, httpx.Response(307)),
+                    APIError(307, {"code": 403, **body}, httpx.Response(307)),
+                    APIError(307, {"error": {"status": "UNAVAILABLE", **body}}, httpx.Response(307)),
+                    APIError(307, {"error": {"details": [{"reason": "API_KEY_INVALID"}], **body}}, httpx.Response(307)),
+                    APIError(307, {"error": body, "code": 429}, httpx.Response(307)),
+                    APIError(307, [body, body], httpx.Response(307))):
+            with self.subTest(error=exc):
+                self.assertTrue(is_retryable_exception(exc))
+                self.assertTrue(is_auth_or_billing_error(exc))
 
     async def test_sdk_redirect_or_unexpected_success_never_unpins_on_its_message(self):
         self.settings["retry_max"] = 0

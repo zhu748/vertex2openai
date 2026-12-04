@@ -59,8 +59,10 @@ def _stable_cookie_tool_call_id(response_id: str, call_index: int, name: str, ar
     # PRF-P3-3：去掉 sort_keys——确定性只需「同一响应字节流重解析得到
     # 同一顺序」（上游 JSON 解析顺序稳定），跨响应本就有 response_id
     # 区分；sort_keys 的全量键排序对长参数是无谓开销。
-    canonical = json.dumps(args or {}, ensure_ascii=False, separators=(",", ":"))
-    digest = hashlib.sha256(f"{response_id}\0{call_index}\0{name}\0{canonical}".encode()).hexdigest()[:20]
+    material = json.dumps(args or {}, ensure_ascii=False, separators=(",", ":"))
+    # Do not hold the separate arguments string while encoding the framed UTF-8.
+    material = f"{response_id}\0{call_index}\0{name}\0{material}"
+    digest = hashlib.sha256(material.encode()).hexdigest()[:20]
     return f"call_{digest}"
 
 
