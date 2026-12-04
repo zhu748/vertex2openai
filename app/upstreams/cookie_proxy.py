@@ -31,6 +31,7 @@ from upstreams.cookie_request import (
     classify_tool_traffic,
     is_forced_builtin_search,
     search_suffix_has_priority,
+    text_sampling_settings,
 )
 from cookie_auth import build_headers
 from upstreams.request_preparation import prepare_messages
@@ -83,6 +84,7 @@ class CookieGeneration:
     is_stream: bool
     is_image: bool
     resolved_thinking: dict | None = None
+    sampling_settings: dict | None = None
     response_created: int = field(init=False)
     signature_destination: bytes = field(init=False)
 
@@ -331,6 +333,7 @@ def _prepare_cookie_generation(
         text_transport=text_transport,
         strip_thoughts=strip_thoughts,
         resolved_thinking=thinking,
+        sampling_settings=None if is_image else text_sampling_settings(_inj_settings),
         want_usage=want_usage,
         cookie_debug=cookie_debug,
         is_stream=is_stream,

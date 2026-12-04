@@ -279,9 +279,13 @@ class TextDecoder:
     # event parser; buffered Responses validates the unmodified source first.
     _sdk_private_id: str | bytes | None = None
 
-    def _check_sdk_fragment(self, call: types.FunctionCall) -> None:
+    def _check_sdk_fragment(self, call: types.FunctionCall, role: str | None) -> None:
         active = self.seen  # Called only before the private call is closed.
         owned = call.name == self.tool_name or (active and not call.name)
+        # Check the original candidate, before restore_sdk builds a model
+        # Content. Some SDK chunks omit the role; that is not a contradiction.
+        if owned and role and role != "model":
+            raise AntiTruncationError("抗截断：正文传输调用来自非模型角色。")
         key = self._sdk_private_id
         if call.id and key is not None:
             # A public sibling cannot claim the private ID; an unrelated
@@ -324,9 +328,9 @@ class TextDecoder:
                 if call is not None:
                     partial = getattr(call, "partial_args", None)
                     continuing = getattr(call, "will_continue", None)
-                    if (self.response_owner is None and not self.closed and (self.seen or partial or continuing)
-                            and isinstance(call, types.FunctionCall)):
-                        self._check_sdk_fragment(call)
+                    if (self.response_owner is None and not self.closed and isinstance(call, types.FunctionCall)
+                            and (self.seen or partial or continuing or call.name == self.tool_name)):
+                        self._check_sdk_fragment(call, getattr(candidate.content, "role", None))
                     text = self.call(call.name, call.args, partial, continuing)
                     if text is None:
                         out.append(part)

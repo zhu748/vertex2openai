@@ -5,10 +5,13 @@ import unittest
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
 import channel_dispatch
 import httpx
+import runtime_state
 from fastapi.responses import JSONResponse
 from http_io import BoundedAsyncClient
 from test_parallel_tool_controls import MODES, _arguments, _request
@@ -38,7 +41,7 @@ class CookieToolFallbackRoutes(SchemaRouteHarness):
         def scripted(request):
             self.sent.append(json.loads(request.content)["variables"])
             if len(self.sent) == 1:
-                return self.first
+                return self.first() if callable(self.first) else self.first
             return httpx.Response(200, json=success({"text": SECOND}))
 
         studio = BoundedAsyncClient(transport=httpx.MockTransport(scripted))
@@ -98,6 +101,62 @@ class CookieToolFallbackRoutes(SchemaRouteHarness):
                     self.assertNotIn("toolConfig", self.sent[1])
                     self.assertIn(SECOND, response.text)
 
+
+    async def test_generation_sampling_survives_a_save_before_body_or_before_tool_fallback(self):
+        directory = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.object(runtime_state, "STATE_FILE", str(Path(directory) / "state.json")))
+        state = runtime_state.AppState()
+        self.enterContext(patch.object(runtime_state.app_state, "get_model_settings", state.get_model_settings))
+        before = {"default_temperature": 0.2, "default_top_p": 0.3, "default_max_tokens": 128,
+                  "sampling_policy": "allowed"}
+        later = {"default_temperature": 0.8, "default_top_p": 0.9, "default_max_tokens": 1024,
+                 "sampling_policy": "allowed"}
+        build = cookie_delivery.build_request_body_async
+
+        for protocol in ("openai", "claude"):
+            for stream, fake in MODES:
+                for case in ("defaults", "explicit", "policy"):
+                    with self.subTest(protocol=protocol, stream=stream, fake=fake, case=case):
+                        path, body = _request(protocol, "auto", stream=stream)
+                        self.settings["fake_streaming"] = fake
+                        self.sent.clear()
+                        model = "projects/fixture/locations/global/publishers/google/models/" + body["model"]
+                        body["model"] = model
+                        state.set_model_override(model, before)
+                        newest = {**later, "sampling_policy": "deprecated"} if case == "policy" else later
+                        body["top_k"] = 7
+                        if case == "explicit":
+                            body.update(temperature=0, top_p=0.5, max_tokens=256)
+
+                        def rejected():
+                            if case != "policy":
+                                state.set_model_override(model, newest)
+                            return httpx.Response(400, json={"error": {"message": REJECTION}})
+
+                        async def build_after_admission(*args, **kwargs):
+                            if case == "policy" and not self.sent:
+                                state.set_model_override(model, newest)
+                            return await build(*args, **kwargs)
+
+                        self.first = rejected
+                        with patch.object(cookie_delivery, "build_request_body_async", build_after_admission):
+                            current = await self.client.post(path, json=body)
+                        fresh = await self.client.post(path, json=body)
+                        for response in (current, fresh):
+                            self.assertEqual(response.status_code, 200, response.text)
+                            self.assertIn(SECOND, response.text)
+                        native, degraded, next_native = self.sent
+                        self.assertTrue("tools" in native and "tools" not in degraded and "tools" in next_native)
+                        self.assertEqual(native["generationConfig"], degraded["generationConfig"])
+                        keys = ("temperature", "topP", "maxOutputTokens", "topK")
+                        observed = [tuple(item["generationConfig"].get(k) for k in keys) for item in self.sent]
+                        admitted = (0.2, 0.3, 128 if protocol == "openai" else 48, 7)
+                        updated = (0.8, 0.9, 1024 if protocol == "openai" else 48, 7)
+                        if case == "explicit":
+                            admitted = updated = (0, 0.5, 256, 7)
+                        elif case == "policy":
+                            updated = (None, None, updated[2], None)
+                        self.assertEqual(observed, [admitted, admitted, updated])
 
     async def test_http_200_hint_applies_to_authoritative_provider_error_only(self):
         self.settings.update(retry_max=1, retry_backoff_seconds=0, retry_jitter_seconds=0)

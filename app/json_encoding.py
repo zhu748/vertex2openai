@@ -201,6 +201,9 @@ def iter_json_bytes(value, *, compact=False, allow_nan=True, sort_keys=False):
             yield b"true"
         elif node is False:
             yield b"false"
+        elif type(node) is int:
+            # Exact ints use the same decimal conversion (including its digit limit).
+            yield str(node).encode("ascii")
         else:
             yield json.dumps(node, ensure_ascii=False, allow_nan=allow_nan).encode("utf-8")
 

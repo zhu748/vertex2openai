@@ -554,6 +554,12 @@ def _convert_messages_to_contents(messages: list, model_name: str = "", native_t
     return _merge_cookie_turns(contents), system_text
 
 
+def text_sampling_settings(settings: dict) -> dict:
+    """Only these model settings enter a text body after thinking has been resolved."""
+    return {key: settings.get(key) for key in
+            ("sampling_policy", "default_temperature", "default_top_p", "default_max_tokens")}
+
+
 async def build_request_body_async(
     project_id: str,
     model_name: str,
@@ -561,12 +567,12 @@ async def build_request_body_async(
     prefill_active: bool = False,
     force_search: bool = False,
     native_tools: bool = True,
-    *, resolved_thinking: dict | None = None,
+    *, resolved_thinking: dict | None = None, settings: dict | None = None,
 ) -> dict:
     """在线程里构建请求体：内部有远程图片下载与 PIL 压缩，不能阻塞事件循环（P1-2）。"""
     return await run_media_task(
         build_request_body, project_id, model_name, request, prefill_active, force_search, native_tools,
-        resolved_thinking=resolved_thinking,
+        resolved_thinking=resolved_thinking, settings=settings,
         heavy=bool(request.tools or request.response_format) or prompt_needs_media_pool(request.messages, plain_only=True),
     )
 
@@ -578,7 +584,7 @@ def build_request_body(
     prefill_active: bool = False,
     force_search: bool = False,
     native_tools: bool = True,
-    *, resolved_thinking: dict | None = None,
+    *, resolved_thinking: dict | None = None, settings: dict | None = None,
 ) -> dict:
     error = cookie_feature_error(request, structured_output=app_state.get_setting("cookie_structured_output", False))
     if error:
@@ -593,7 +599,8 @@ def build_request_body(
         destination=publisher_destination(model_path), literal_text=request._completion_target == "responses",
     )
 
-    settings = app_state.get_model_settings(cookie_settings_model(request.model, project_id, model_name))
+    if settings is None:  # Standalone and image builders use their existing model policy.
+        settings = app_state.get_model_settings(cookie_settings_model(request.model, project_id, model_name))
     profile = mc.apply_sampling_policy(mc.get_profile(model_name), settings)
     allowed = profile["allowed_sampling"]
 
