@@ -1039,7 +1039,10 @@ async def _relay_stream(upstream: httpx.Response, *, keepalive: bool=False, dead
                         # Preserve a transport write even for control-only events.
                         item = escape_sdk_json(data_only_frame(item)) or GEMINI_HEARTBEAT_FRAME.encode()
                     total += len(item)
-                    yield item
+                    try:
+                        yield item
+                    finally:
+                        del item
             completed = True
         except Exception as exc:
             if not keepalive:
@@ -1292,8 +1295,8 @@ async def _resumable_native(request: Request, api_key: str, model: str, action: 
                         error = event.error() if offer is None else None
                 finally:
                     # The accepted numbered receipt is separate. Neither the
-                    # next read nor cleanup needs this temporary parsing view.
-                    del event
+                    # next read nor cleanup needs the temporary parsing view or raw source.
+                    del event, frame
                 if error:
                     code = error.get("code") if isinstance(error, dict) else None
                     if offer is None:

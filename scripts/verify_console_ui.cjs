@@ -21,13 +21,16 @@ const fixtureConsolePassword = fixtureAdminPassword || fixtureAPIKey;
 const modelLeaf = 'gemini-3.5-flash-lite';
 const bareAlias = modelLeaf + '-search';
 const scopedModel = `projects/fixture-project/locations/global/publishers/google/models/${modelLeaf}`;
+const opaqueModel = 'projects/fixture-project/locations/global/endpoints/example';
+const opaqueAlias = opaqueModel + '-search';
+const strippedModel = opaqueModel + '-other';
 const fixture = `
 import time
 from main import app
 import model_loader
 model_loader._next_refresh_allowed = float('inf')  # use only the packaged model catalog
 model_loader._model_cache = model_loader._load_local_models_config()
-model_loader._model_cache['models'].extend(['${scopedModel}', '${bareAlias}'])
+model_loader._model_cache['models'].extend(['${scopedModel}', '${bareAlias}', '${opaqueModel}', '${opaqueAlias}', '${strippedModel}'])
 from logger import stats, rt_logger
 from request_tracking import request_registry
 from runtime_state import app_state
@@ -35,6 +38,8 @@ import uvicorn, os
 app_state.set_express_keys([{'key':'ui-fixture-key','project_id':'fixture-project','project_source':'auto','enabled':True}])
 app_state.set_cookie_accounts([])
 app_state.set_model_override('${modelLeaf}', {'default_max_tokens':321,'first_reply_timeout_seconds':23})
+app_state.set_model_override('${opaqueModel}', {'default_max_tokens':321,'sampling_policy':'allowed'})
+app_state.set_model_override('${strippedModel}', {'sampling_policy':'deprecated'})
 # Start disabled so checking the guard below makes a real model-specific edit.
 # Its production default is already enabled; an unchanged value is not posted.
 app_state.update_settings({'default_max_tokens':41,'image_aspect_ratio':'16:9','express_location':'us-west2','express_ua_profile':'custom','express_ua_custom':'fixture-gateway/'+'x'*360,
@@ -227,6 +232,62 @@ async function main() {
     assert.deepEqual(await savedModel('#btn-scope-clear', 'DELETE', bareAlias), {expected_override:{default_max_tokens:321}});
     assert.equal(await page.inputValue(firstReply), '23');
     check('带路径的模型与裸别名均按完整 ID 保存；固定和重置只影响所选记录，继承显示与基础模型一致');
+
+    // An opaque resource is a real model, but not a writable settings scope.
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({width, height: 900});
+      for (const [model, sampling] of [[opaqueAlias, '可传'], [strippedModel, '不传']]) {
+        await page.selectOption('#model-sel', model);
+        assert.equal(await page.locator('.scope-readonly-note').isVisible(), true);
+        assert.match(await page.locator('#caps-summary').innerText(), new RegExp('采样：' + sampling));
+        for (const selector of [tokens, '#btn-scope-save', '#btn-scope-clear', '.model-save-footer button'])
+          assert.equal(await page.locator(selector).isVisible(), false, model + ' ' + selector);
+      }
+      await page.selectOption('#model-sel', '__global__');
+      assert.equal(await page.locator(tokens).isVisible(), true);
+      assert.equal(await page.locator('#btn-scope-save').isVisible(), true);
+      if (width === 390) assert.equal(await page.locator('.model-save-footer button').isVisible(), true);
+    }
+
+    // An older capability read must not reopen a now read-only scope or discard its earlier draft.
+    let legacy = true, holdNext = false, announce, release;
+    const paused = new Promise(resolve => { announce = resolve; });
+    const resume = new Promise(resolve => { release = resolve; });
+    const scopeMetadata = async route => {
+      const old = legacy, wait = holdNext;
+      holdNext = false;
+      const res = await route.fetch(), data = await res.json();
+      if (old) delete data.capabilities[opaqueAlias].settings_read_only;
+      if (wait) {announce(); await resume;}
+      await route.fulfill({response: res, json: data});
+    };
+    await page.route('**/api/capabilities', scopeMetadata);
+    await page.evaluate(() => loadParams());
+    await page.selectOption('#model-sel', opaqueAlias);
+    await page.fill('#inject_prefill', 'keep the prior draft');
+    holdNext = true;
+    const older = page.evaluate(() => loadParams());
+    await paused; legacy = false;
+    try { await page.evaluate(() => loadParams()); } finally { release(); }
+    await older;
+    assert.equal(await page.locator('.scope-readonly-note').isVisible(), true);
+    let writes = 0;
+    const countScopeWrite = r => {if (r.method() !== 'GET' && r.url().includes('/api/model-overrides/')) writes++;};
+    page.on('request', countScopeWrite);
+    await page.evaluate(async () => {
+      await saveModelOverride(); await clearModelOverride();
+      setFieldInheritance('default_max_tokens', false); discardModelDraft();
+    });
+    assert.equal(writes, 0);
+    assert.ok((await page.locator('#orphaned-model-draft-list').innerText()).includes(opaqueAlias));
+    legacy = true; await page.evaluate(() => loadParams());
+    assert.equal(await page.inputValue('#inject_prefill'), 'keep the prior draft');
+    await page.evaluate(() => discardModelDraft());
+    page.off('request', countScopeWrite);
+    await page.unroute('**/api/capabilities', scopeMetadata);
+    await page.evaluate(() => loadParams());
+    await page.setViewportSize({width:1440,height:1000});
+    check('只读模型仍展示真实采样能力，旧刷新不会重开表单，隐藏操作不写入或丢草稿');
 
     await page.selectOption('#model-sel', 'gemini-4-argon');
     await page.fill('#first_reply_timeout_seconds', '28.5');

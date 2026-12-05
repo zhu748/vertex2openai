@@ -127,6 +127,31 @@ class ScopedConsoleModelEditorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(effective["default_max_tokens"], max_tokens)
             self.assertEqual(effective["first_reply_timeout_seconds"], 0)
 
+    async def test_capability_flag_marks_only_unwritable_ids_and_preserves_sampling(self):
+        alias = OPAQUE + "-search"
+        literal = quote(OPAQUE, safe="")
+        self.catalog.return_value += [alias, literal]
+        self.state.update_settings({"sampling_policy": "deprecated"})
+        self.state.set_model_override(OPAQUE, {"sampling_policy": "allowed", "default_max_tokens": 321})
+        before = self.state.get_saved_model_overrides()
+        response = await self.client.get("/api/capabilities")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["models"], self.catalog.return_value)
+        flagged = [name for name, cap in data["capabilities"].items() if cap.get("settings_read_only")]
+        self.assertEqual(set(flagged), {OPAQUE, alias})
+        for name in (OPAQUE, alias):
+            self.assertIs(data["capabilities"][name]["settings_read_only"], True)
+            self.assertIn("temperature", data["capabilities"][name]["sampling"])
+            self.assertNotIn(name, data["override_fallbacks"])
+            self.assertEqual((await self.client.post(model_url(name), json=BASE)).status_code, 404)
+            self.assertEqual((await self.client.delete(model_url(name))).status_code, 404)
+        self.assertEqual(self.state.get_saved_model_overrides(), before)
+        for name in (LEAF, PROJECT, PUBLISHER, RELATIVE, literal):
+            self.assertNotIn("settings_read_only", data["capabilities"][name])
+            self.assertEqual((await self.client.post(model_url(name), json=BASE)).status_code, 200)
+        self.assertNotIn("temperature", data["capabilities"][literal]["sampling"])
+
     async def test_capabilities_only_project_settings_used_to_render_each_model(self):
         self.state.update_settings({"sampling_policy": "deprecated"})
         self.state.set_model_override(LEAF, {"sampling_policy": "allowed"})

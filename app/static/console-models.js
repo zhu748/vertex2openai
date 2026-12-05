@@ -236,13 +236,21 @@ function modelFieldEdit(key) {
 function modelScopeAvailable(model) {
   return model === '__global__' || MODEL_CATALOG.has(model);
 }
+function modelScopeEditable(model) {
+  return (
+    modelScopeAvailable(model) &&
+    (model === '__global__' || CAPS[model]?.settings_read_only !== true)
+  );
+}
 function renderOrphanedModelDrafts() {
   const notice = $('orphaned-model-drafts');
   if (!notice) return;
-  const models = [...MODEL_DRAFTS.keys()].filter((model) => !modelScopeAvailable(model));
+  const models = [...MODEL_DRAFTS.keys()].filter((model) => !modelScopeEditable(model));
   const list = $('orphaned-model-draft-list');
   notice.hidden = !models.length;
-  $('orphaned-model-draft-status').textContent = `${models.length} 个暂不在模型列表中的草稿`;
+  $('orphaned-model-draft-status').textContent = models.some(modelScopeAvailable)
+    ? `${models.length} 个暂不可编辑的模型草稿`
+    : `${models.length} 个暂不在模型列表中的草稿`;
   list.replaceChildren(
     ...models.map((model) => {
       const item = document.createElement('li');
@@ -273,7 +281,7 @@ $('orphaned-model-drafts')?.addEventListener('click', async (event) => {
     return;
   }
   const model = button?.dataset.discardOrphanModel;
-  if (!model || modelScopeAvailable(model) || !MODEL_DRAFTS.delete(model)) return;
+  if (!model || modelScopeEditable(model) || !MODEL_DRAFTS.delete(model)) return;
   MODEL_WRITES.get(model)?.later.clear();
   renderOrphanedModelDrafts();
   ($('orphaned-model-draft-list').querySelector('button') || $('model-sel')).focus();
@@ -305,6 +313,7 @@ function recordModelField(key, kind = 'edit') {
   else MODEL_DRAFTS.delete(renderedModel);
 }
 function refreshModelDraft() {
+  if (!modelSnapshot) return;
   const draft = MODEL_DRAFTS.get(renderedModel);
   if (draft && Object.hasOwn(MODEL_OVERRIDE_FALLBACKS, renderedModel)) {
     // Removing the last exact field can reveal the fallback record for all
@@ -377,6 +386,7 @@ function finishModelRender(model) {
 }
 function discardModelDraft() {
   const model = $('model-sel').value;
+  if (!modelScopeEditable(model)) return;
   MODEL_WRITES.get(model)?.later.clear();
   MODEL_DRAFTS.delete(model);
   renderCaps(false);
@@ -411,7 +421,7 @@ function inheritedModelValue(model, key) {
   return inheritedModelSetting(model, key, true).value;
 }
 function setFieldInheritance(key, inherit) {
-  if (!PER_MODEL_KEYS.includes(key) || renderedModel === '__global__') return;
+  if (!modelSnapshot || !PER_MODEL_KEYS.includes(key) || renderedModel === '__global__') return;
   if (inherit) setV(key, inheritedModelValue(renderedModel, key));
   else if ($(key).disabled) return;
   recordModelField(key, inherit ? 'inherit' : 'pin');
@@ -763,6 +773,8 @@ function fillARFor(cap) {
 function renderCaps(capture = true) {
   if (capture) captureModelDraft();
   const m = $('model-sel').value;
+  const readOnly = m !== '__global__' && CAPS[m]?.settings_read_only === true;
+  $('view-params').classList.toggle('model-read-only', readOnly);
   if (m === '__global__') {
     applyModelParamFields(m);
     $('anti_truncation_mode').disabled = true;
@@ -785,11 +797,6 @@ function renderCaps(capture = true) {
   }
   if (!modelScopeAvailable(m)) return;
   const cap = CAPS[m];
-  applyModelParamFields(m); // 按模型填入专属/全局参数值（含 curAR）
-  $('anti_truncation_mode').disabled = !cap.supports_anti_truncation;
-  $('anti-truncation-note').textContent = cap.supports_anti_truncation
-    ? '保存为该模型专属后刷新客户端列表；仅选择已开启的抗截断后缀才使用抗截断，普通名称不启用。'
-    : '该模型不支持文本函数传输，不提供抗截断版本。';
   const th = cap.thinking || {};
   let sum = [chip('家族 ' + cap.family, true)];
   if (th.kind === 'level') sum.push(chip('思考档位 ' + (th.levels || []).join(' / ')));
@@ -799,12 +806,33 @@ function renderCaps(capture = true) {
     sum.push(chip('比例 ' + cap.image_aspect_ratios.length + ' 种'));
     sum.push(chip('不支持函数调用'));
   } else {
-    sum.push(chip('采样', false, true));
+    if (!readOnly) sum.push(chip('采样', false, true));
+    else if (Array.isArray(cap.sampling)) {
+      const fields = ['temperature', 'top_p', 'top_k'].filter((k) => cap.sampling.includes(k));
+      sum.push(
+        chip(
+          '采样：' +
+            (fields.length ? '可传 ' + fields.join(' / ') : '不传 temperature / top_p / top_k')
+        )
+      );
+    }
     sum.push(chip('支持函数调用'));
   }
   if (cap.supports_search) sum.push(chip('支持搜索'));
   $('caps-summary').innerHTML = sum.join('');
 
+  if (readOnly) {
+    // 不把不可编辑的资源当作参数表单，也不显示可能失真的继承值。
+    renderedModel = null;
+    modelSnapshot = null;
+    refreshModelSelStars();
+    return;
+  }
+  applyModelParamFields(m); // 按模型填入专属/全局参数值（含 curAR）
+  $('anti_truncation_mode').disabled = !cap.supports_anti_truncation;
+  $('anti-truncation-note').textContent = cap.supports_anti_truncation
+    ? '保存为该模型专属后刷新客户端列表；仅选择已开启的抗截断后缀才使用抗截断，普通名称不启用。'
+    : '该模型不支持文本函数传输，不提供抗截断版本。';
   const isLevel = th.kind === 'level';
   $('thinking_g3_level').disabled = !isLevel;
   $('wrap-g3level').style.opacity = isLevel ? '1' : '.4';

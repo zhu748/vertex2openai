@@ -551,6 +551,8 @@ body:has(#request-dialog[open]) { overflow: hidden; }
 .scope-description { font-size: 13px; }
 .scope-card { position: static; }
 .model-scope-section { position: relative; }
+#view-params:not(.model-read-only) .scope-readonly-note,
+#view-params.model-read-only :is(.settings-jump, .scope-description, .scope-actions, .settings-divider, .model-settings-grid, .model-save-footer, #ov-badge, #scope-draft-state) { display: none; }
 .settings-card[id] { scroll-margin-top: calc(var(--console-nav-height, 66px) + var(--model-scope-height, 0px) + 28px); }
 .settings-card .inp, .settings-card .switch { scroll-margin-block: calc(var(--console-nav-height, 66px) + var(--model-scope-height, 0px) + 28px) 110px; }
 .scope-card, .settings-divider { scroll-margin-top: calc(var(--console-nav-height, 66px) + 16px); }

@@ -513,7 +513,7 @@
      <section aria-label="暂不可用的模型草稿" class="inline-notice orphaned-model-drafts" id="orphaned-model-drafts" hidden>
       <div>
        <strong id="orphaned-model-draft-status" role="status"></strong>
-       <p>这些草稿只保留在本页，暂不能保存。模型重新出现在列表后，可重新选择并继续编辑。</p>
+       <p>这些草稿只保留在本页，暂不能保存。模型重新可编辑后，可重新选择并继续编辑。</p>
       </div>
       <button type="button" class="btn-ghost" data-reload-model-list>重新加载模型列表</button>
       <ul id="orphaned-model-draft-list"></ul>
@@ -541,6 +541,7 @@
         <div class="text-xs text-neutral-600 flex flex-wrap gap-2 max-w-xl" id="caps-summary">
         </div>
        </div>
+       <p class="scope-readonly-note" role="status">该模型仅可查看能力，不能在这里编辑或清除专属参数。</p>
        <p class="scope-description">选择「全局默认」设置模型通用值，或选择模型设置专属值。修改字段后将成为专属值；点击“恢复继承”可跟随默认。切换模型保留本页草稿。</p>
        <div class="scope-actions"><button type="button" class="btn-ghost" onclick="discardModelDraft()">撤销本模型修改</button>
         <button class="btn px-4 py-2 text-sm" id="btn-scope-save" onclick="runAction(this,()=&gt;saveModelOverride())">保存模型默认值</button>

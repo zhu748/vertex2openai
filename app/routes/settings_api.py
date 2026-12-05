@@ -34,14 +34,18 @@ class _ConsoleModelIDConvertor(PathConvertor):
 register_url_convertor("console_model_id", _ConsoleModelIDConvertor())
 
 
+def _model_scope_editable(name: str) -> bool:
+    # 已配置的普通名称和 Google 模型资源可编辑；其他斜线标识仅查看能力。
+    return "/" not in name or parse_google_model_resource(name) is not None
+
+
 async def _require_editable_model(model_name: str) -> None:
     # ASGI has already decoded the request path. Never unquote again or use
     # the leaf as a write key. Keep arbitrary bare IDs for legacy clients;
     # a literal %2F spelling is allowed only if configured as its own ID.
-    if "/" in model_name:
-        if parse_google_model_resource(model_name) is None:
-            raise HTTPException(404, "Not Found")
-    elif "%2f" not in model_name.lower():
+    if not _model_scope_editable(model_name):
+        raise HTTPException(404, "Not Found")
+    if "/" not in model_name and "%2f" not in model_name.lower():
         return
     if model_name not in await get_express_models():
         raise HTTPException(404, "Not Found")
@@ -143,11 +147,12 @@ async def get_capabilities_api(_auth: bool = Depends(require_auth)):
     # Fallback keys are presentation metadata, not owned override records.
     # The browser can recompute the effective display after saves/reset using
     # the same first-existing-record order, without changing CAS baselines.
-    override_fallbacks = {
-        m: fallbacks for m in models
-        if ("/" not in m or parse_google_model_resource(m) is not None)
-        and (fallbacks := list(model_override_lookup_keys(m))[1:])
-    }
+    override_fallbacks = {}
+    for m, capability in caps.items():
+        if not _model_scope_editable(m):
+            capability["settings_read_only"] = True
+        elif fallbacks := list(model_override_lookup_keys(m))[1:]:
+            override_fallbacks[m] = fallbacks
     return JSONResponse(content={"models": models, "capabilities": caps, "overrides": overrides,
                                  "saved_overrides": saved_overrides,
                                  "override_fallbacks": override_fallbacks,
