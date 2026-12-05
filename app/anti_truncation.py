@@ -26,6 +26,7 @@ from response_validation import (
     has_native_tool_payload,
     sdk_function_call,
 )
+from tool_arguments import partial_argument_path
 
 
 # 后缀表与别名拆分自 2026-11 P3-2 起住在 model_capabilities（能力档案层，
@@ -160,6 +161,15 @@ def _sdk_call_id_key(ident: str) -> str | bytes:
     return digest.digest()
 
 
+def _content_argument_path(path: str) -> bool:
+    if path == "$.content":
+        return True
+    try:
+        return partial_argument_path(path) == ("content",)
+    except ValueError:
+        return False
+
+
 class TextDecoder:
     """One attempt, one synthetic call; bounded state for native partialArgs.
 
@@ -233,7 +243,7 @@ class TextDecoder:
         for item in partial or []:
             path = getattr(item, "json_path", None)
             value = getattr(item, "string_value", None)
-            if self.string_closed or path != "$.content" or not isinstance(value, str):
+            if self.string_closed or not _content_argument_path(path) or not isinstance(value, str):
                 raise AntiTruncationError("抗截断：上游增量函数参数的路径或类型不正确。")
             out.append(self._unicode(value))
             if getattr(item, "will_continue", None) is not True:

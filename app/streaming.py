@@ -411,6 +411,16 @@ async def disconnected(request: Optional[Any]) -> bool:
         return False
 
 
+async def _discard_heartbeat_pull(pending: asyncio.Future) -> None:
+    # An abandoned transport may still return a last, large chunk.
+    try:
+        with suppress(asyncio.CancelledError, Exception):
+            await pending
+    finally:
+        # A failed read retains this frame through its traceback; break the task cycle.
+        del pending
+
+
 async def with_heartbeats(source: AsyncIterable, request: Optional[Any]=None, interval: Optional[float]=None,
                           *, read_deadline: StreamReadDeadline | None = None) -> AsyncIterator:
     """Keep exactly one pending read; closing the consumer closes the producer.
@@ -472,10 +482,17 @@ async def with_heartbeats(source: AsyncIterable, request: Optional[Any]=None, in
                     deadline = loop.time() + interval
     finally:
         if pending is not None:
-            if not pending.done() and not (read_deadline is not None and read_deadline.cancel_requested):
-                pending.cancel()
+            if pending.done():
+                join = pending
+            else:
+                if not (read_deadline is not None and read_deadline.cancel_requested):
+                    pending.cancel()
+                # An independent join must not forward a second cancellation
+                # through the same physical read or supersede this owner's exit.
+                join = await_owned_close(_discard_heartbeat_pull(pending))
             with suppress(asyncio.CancelledError, Exception):
-                await pending
+                await join
+            del join
             pending = None  # don't retain a late result through a slow close
         if read_deadline is not None:
             read_deadline.pending = None

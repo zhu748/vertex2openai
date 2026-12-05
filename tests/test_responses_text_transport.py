@@ -160,8 +160,8 @@ class ResponsesTextTransport(SchemaRouteHarness):
         visible = "Unrelated provider thought."
         sibling = assistant("real-call", b"real call signature")
 
-        def fragment(value, *, name=None, ident="owned", continuing=False, **fields):
-            part = {"jsonPath": "$.content", "stringValue": value, "willContinue": continuing, **fields}
+        def fragment(value, *, name=None, ident="owned", continuing=False, path="$.content", **fields):
+            part = {"jsonPath": path, "stringValue": value, "willContinue": continuing, **fields}
             call = {"id": ident, "partialArgs": [part], "willContinue": continuing}
             if name is not None:
                 call["name"] = name
@@ -172,6 +172,8 @@ class ResponsesTextTransport(SchemaRouteHarness):
         closed_string["functionCall"]["partialArgs"][0]["willContinue"] = False
         cases = (
             ("matching", first, fragment("answer"), True),
+            ("matching bracketed key", first, fragment("answer", path="$[ 'content' ]"), True),
+            ("nested key", first, fragment("withheld", path="$['content'][0]"), False),
             ("inactive nulls", first, fragment("answer", boolValue=None, numberValue=None), True),
             ("unmatched continuation", first, fragment("withheld", ident="other"), False),
             ("conflicting named call", first, fragment("withheld", name=private, ident="other"), False),

@@ -38,6 +38,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 import model_capabilities as mc
 from json_encoding import LargeJSONResponse, estimate_json_chars, iter_json_bytes
+from wire_size import serialized_utf8_size
 from admission import GenerationCapacityError, limit_generation, run_with_image_limit
 from channel_capabilities import CookieModelScopeError, cookie_model_id, cookie_model_scope
 from cookie_auth import build_headers
@@ -641,12 +642,6 @@ def _image_part(markdown: str) -> dict:
     return {"text": markdown}
 
 
-def _native_json_size(serialized: str) -> int:
-    # Accept the serialized text, not its original slice: it need not coexist
-    # with the temporary UTF-8 bytes when a non-ASCII chunk is charged.
-    return len(serialized) if serialized.isascii() else len(serialized.encode("utf-8"))
-
-
 def _part_json_size(part: dict) -> int:
     """Measure the existing JSON wire format without copying giant string values.
 
@@ -668,7 +663,7 @@ def _part_json_size(part: dict) -> int:
                     extra += len(value)
                     return ""
                 for start in range(0, len(value), chunk_chars):
-                    extra += _native_json_size(json.dumps(value[start:start + chunk_chars], ensure_ascii=False)) - 2
+                    extra += serialized_utf8_size(json.dumps(value[start:start + chunk_chars], ensure_ascii=False)) - 2
                 return ""
             if type(value) is str:
                 return value  # A short tool-argument leaf cannot be a container.
@@ -679,7 +674,7 @@ def _part_json_size(part: dict) -> int:
         return value
 
     skeleton = shrink(part)
-    return _native_json_size(json.dumps(skeleton, ensure_ascii=False)) + extra
+    return serialized_utf8_size(json.dumps(skeleton, ensure_ascii=False)) + extra
 
 
 class NativeAssembler:

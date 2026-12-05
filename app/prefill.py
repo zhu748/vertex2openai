@@ -85,15 +85,17 @@ def apply_console_injection(
     if not system_text and not prefill_text:
         return messages, notes
 
-    new_msgs = list(messages or [])
+    # 只有写入才复制：跳过服务端预填充时也不必复制整个请求。
+    new_msgs = messages if isinstance(messages, list) and not system_text else list(messages or [])
 
     if system_text:
-        # 追加在客户端 system 之后：越靠后越不容易被前面的内容淹没，
-        # 也保证前端自己的系统提示仍然在场。
+        # 两种角色都进入上游系统指令。空 developer 不能挡住末尾的客户端预填充。
         insert_at = 0
-        for i, m in enumerate(new_msgs):
-            if m.role == "system":
+        for i in range(len(new_msgs) - 1, -1, -1):
+            m = new_msgs[i]
+            if m.role == "system" or (m.role == "developer" and not _is_empty_message(m)):
                 insert_at = i + 1
+                break
         new_msgs.insert(insert_at, OpenAIMessage(role="system", content=system_text))
         notes.append(f"💉 [控制台注入] 已追加 system 指令（{len(system_text)} 字）。")
 

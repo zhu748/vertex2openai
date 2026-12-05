@@ -34,6 +34,7 @@ from google.genai.errors import APIError
 # 引入报错重试统计器
 from logger import stats
 from json_encoding import LargeJSONResponse, StructuredCompletion
+from wire_size import serialized_utf8_size
 from media_tasks import prompt_needs_media_pool, run_media_task
 from message_processing import (
     GIANT_CONTENT_THRESHOLD,
@@ -1189,9 +1190,7 @@ class SDKGeneration:
                     # 成 256KiB 增量帧再落缓冲，避免单帧三份全量拷贝。
                     for _sub in iter_giant_chunk_payload(payload):
                         frame_text = json.dumps(_sub, ensure_ascii=False)
-                        pending_metadata.add(
-                            frame_text, len(frame_text.encode("utf-8"))
-                        )
+                        pending_metadata.add(frame_text, serialized_utf8_size(frame_text))
                     continue
                 for metadata in pending_metadata.drain():
                     yield f"data: {metadata}\n\n"
