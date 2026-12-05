@@ -138,7 +138,7 @@ def prepare_transport(request, base_model: str, settings: dict, *,
     transport = TextTransport(name, mode, incremental, frozenset(names),
                               preserve_exact_empty_thought=preserve_exact_empty_thought)
     print(f"🛡️ [抗截断] {base_model} | {mode} | "
-          f"{'原生增量参数流' if incremental else '完整函数参数还原'}。")
+          f"{'真流式支持原生增量参数' if incremental else '完整函数参数还原'}。")
     return request.model_copy(update={"messages": messages,
                                       "tools": [*(request.tools or []), tool],
                                       "tool_choice": choice}), transport

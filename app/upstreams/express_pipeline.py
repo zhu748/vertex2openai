@@ -861,12 +861,12 @@ class SDKGeneration:
             # Ask for real generation progress even when a preset puts the
             # entire reply in a required tool call. Keep the first-reply window:
             # silent queueing still times out, native tool fragments do not.
-            if (
-                self.text_transport is None
-                and supports_argument_stream(self.model_to_call)
+            stream_arguments = self.text_transport.native_stream if self.text_transport is not None else (
+                supports_argument_stream(self.model_to_call)
                 and any(tool.get("function_declarations") for tool in self.gen_config_dict.get("tools", []))
                 and self.gen_config_dict.get("tool_config", {}).get("function_calling_config", {}).get("mode") != "NONE"
-            ):
+            )
+            if stream_arguments:
                 fcc = self.gen_config_dict.setdefault("tool_config", {}).setdefault("function_calling_config", {})
                 fcc["stream_function_call_arguments"] = True
                 print("🔧 [工具参数流] 已启用原生参数分片；真实工具输出算首回复，完整调用合并后交付。")

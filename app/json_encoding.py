@@ -3,6 +3,7 @@ import asyncio
 from functools import partial
 import io
 import json
+import math
 from json.encoder import encode_basestring
 import threading
 
@@ -204,6 +205,10 @@ def iter_json_bytes(value, *, compact=False, allow_nan=True, sort_keys=False):
         elif type(node) is int:
             # Exact ints use the same decimal conversion (including its digit limit).
             yield str(node).encode("ascii")
+        elif type(node) is float and type(allow_nan) is bool and math.isfinite(node):
+            # Numeric leaves have no strings to escape. For a finite built-in
+            # float either boolean NaN policy permits the stock cached encoder.
+            yield json.dumps(node).encode("ascii")
         else:
             yield json.dumps(node, ensure_ascii=False, allow_nan=allow_nan).encode("utf-8")
 

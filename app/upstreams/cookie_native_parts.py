@@ -26,6 +26,15 @@ _TRANSCRIPTION_WORD = {"word": str, "startOffset": str, "endOffset": str}
 _MEDIA_PROCESSING_MODES = ("STATIC", "AGENTIC")
 
 
+class UserFunctionCallPart(dict):
+    """A validated upstream Part with an explicit user owner. Never render it as model output.
+
+    Keep the original structure for the normal first-reply, retry and byte-budget checks.
+    The marker is internal, not a key that could collide with provider/application JSON.
+    """
+    __slots__ = ()
+
+
 def _public_object(raw: Any, label: str, fields: dict, *, strict: bool = True) -> dict:
     """Only the named public fields; arguments/results remain opaque JSON maps."""
     if raw is None:

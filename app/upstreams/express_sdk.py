@@ -251,7 +251,9 @@ class ExpressSDKUpstream(BaseUpstream):
             base_model_name,
             _inj_settings,
             search=is_grounded_search,
-            native_stream=not app_state.get_setting("fake_streaming", False),
+            # Record request/model eligibility; the actual SDK method is chosen
+            # after prompt preparation, which may span a Console settings save.
+            native_stream=True,
             prefill=prefill_active or bool(prefill_text),
             preserve_exact_empty_thought=getattr(matched_route, "path", None) == "/v1/chat/completions",
         )
@@ -262,8 +264,6 @@ class ExpressSDKUpstream(BaseUpstream):
         # The translated endpoint owns this terminal and output budget. Do not
         # let the SDK consume CONTINUATION by issuing a second generation.
         gen_config_dict["automatic_continuation"] = False
-        if text_transport and text_transport.native_stream:
-            gen_config_dict["tool_config"]["function_calling_config"]["stream_function_call_arguments"] = True
         thinking_config = _build_thinking_config(
             base_model_name, request_obj, prefill_active=prefill_active, settings=generation_policy
         )

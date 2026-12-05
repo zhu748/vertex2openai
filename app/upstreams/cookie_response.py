@@ -21,7 +21,7 @@ from response_validation import (IncompleteResponseError, KNOWN_PROMPT_BLOCK_REA
 from json_stream import MAX_JSON_OBJECT_BYTES, JsonObjects as _JsonObjects
 from signature_store import signature_store
 from upstreams.cookie_candidate_metadata import native_candidate_metadata, native_prompt_feedback
-from upstreams.cookie_native_parts import extend_native_metadata, extend_native_payload
+from upstreams.cookie_native_parts import UserFunctionCallPart, extend_native_metadata, extend_native_payload
 from thought_signatures import (
     attach_signature_extra,
     encode_thought_signature,
@@ -636,6 +636,8 @@ def extract_events(obj: dict, *, preserve_parts: bool = False, strip_thoughts: b
                     _finish_native_part(native_part, signature, empty_text=part.get("text") == "", thought=thought)
                     extend_native_metadata(part, native_part)
                     if native_part:
+                        if function_call is not None and content_obj.get("role") == "user":
+                            native_part = UserFunctionCallPart(native_part)
                         native_parts.append(native_part)
 
             yield from _native_candidate_part_events(native_parts)

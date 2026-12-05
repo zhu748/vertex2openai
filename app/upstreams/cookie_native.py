@@ -68,6 +68,7 @@ from tool_policy import has_search_suffix
 from usage import merge_usage_metadata
 from protocol_errors import google_error_body as _google_error_body, native_error as _native_error
 from upstreams.cookie_candidate_metadata import check_grounding_references, merge_candidate_metadata
+from upstreams.cookie_native_parts import UserFunctionCallPart
 from upstreams.cookie_response import RawSampler
 from upstreams.cookie_transport import (
     _event_has_reply,
@@ -711,14 +712,14 @@ class NativeAssembler:
         self.metadata_bytes = 0
         self.prompt_feedback: Optional[dict] = None
         self.has_content = False
+        self.user_call_seen = False
 
     # -- 事件喂入 --------------------------------------------------------
     def feed(self, kind: str, data: Any) -> dict | list[dict] | None:
         """处理一个事件，返回新增 part 或原候选的一组 parts。"""
         part: Optional[dict] = None
         if kind == "native_parts":
-            self._record_parts(data)
-            return data
+            return self._record_parts(data)
         if kind == "native_part":
             part = data
         elif kind == "text":
@@ -754,27 +755,36 @@ class NativeAssembler:
             self.candidate_metadata, self.metadata_bytes = updated, size
         elif kind == "blocked":
             self.prompt_feedback = data
-        if part is not None:
-            self._record_parts([part])
-        return part
+        if part is not None and self._record_parts([part]):
+            return part
+        return None
 
-    def _record_parts(self, parts: list[dict]) -> None:
+    def _record_parts(self, parts: list[dict]) -> list[dict]:
         if not parts:
-            return
+            return parts
         # Validate the whole candidate before delivering any of its Parts.
         # Preserve the cumulative per-Part budget for both delivery modes.
         total = self.response_bytes
+        has_user_call = False
         for part in parts:
+            if type(part) is UserFunctionCallPart:
+                has_user_call = True
             total += _part_json_size(part)
             if total > self.max_response_bytes:
                 raise NativeBridgeError(502, "上游响应超过允许的大小。")
         # Include the array brackets and two bytes per separator.
         self.last_parts_bytes = total - self.response_bytes + 2 * len(parts)
         self.response_bytes = total
+        if has_user_call:
+            # Withhold the call and its own signature, not its ordinary siblings.
+            # Keep reading: a real terminal error takes precedence over this local defect.
+            self.user_call_seen = True
+            parts = [p for p in parts if type(p) is not UserFunctionCallPart]
         if self.retain_parts:
             self.parts.extend(parts)
         self.part_count += len(parts)
         self.has_content = True
+        return parts
 
     def stream_event(self, kind: str, data: Any) -> list[dict] | None:
         parts = self.feed(kind, data)
@@ -784,6 +794,10 @@ class NativeAssembler:
     def _require_finish(self) -> str:
         if not self.finish:
             raise IncompleteResponseError("上游连接已结束，但回复缺少结束标记（finishReason）。")
+        if self.candidate_metadata:
+            check_grounding_references(self.candidate_metadata, final=True)
+        if self.user_call_seen:
+            raise IncompleteResponseError("Cookie 上游的函数调用来自 user 角色，无法作为模型调用交付。")
         return self.finish
 
     def terminal(self) -> Optional[dict]:
@@ -796,7 +810,6 @@ class NativeAssembler:
             return payload
         candidate: dict[str, Any] = {"index": 0, "finishReason": self._require_finish()}
         if self.candidate_metadata:
-            check_grounding_references(self.candidate_metadata, final=True)
             candidate.update(self.candidate_metadata)
         if self.safety:
             candidate["safetyRatings"] = self.safety
@@ -818,7 +831,6 @@ class NativeAssembler:
             "finishReason": self._require_finish(),
         }
         if self.candidate_metadata:
-            check_grounding_references(self.candidate_metadata, final=True)
             candidate.update(self.candidate_metadata)
         if self.safety:
             candidate["safetyRatings"] = self.safety
