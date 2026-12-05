@@ -428,6 +428,9 @@ function setFieldInheritance(key, inherit) {
   refreshModelDraft();
   updateModelCapabilities();
 }
+// A field action belongs to exactly one scope and one visible state.
+// Recreating an unchanged button during a background reload drops keyboard focus.
+const sourceViews = new WeakMap();
 function renderFieldSources() {
   for (const key of PER_MODEL_KEYS) {
     const el = $(key);
@@ -451,9 +454,26 @@ function renderFieldSources() {
     const source = own
       ? '模型专属'
       : inheritedModelSetting(renderedModel, key, edit?.kind === 'inherit').source;
-    row.innerHTML = global
+    const html = global
       ? ''
       : `<span>${source}${edit ? ' · 未保存' : ''}</span><button type="button" data-inherit="${key}" data-value="${own}" ${el.disabled && !own ? 'disabled' : ''}>${own ? '恢复继承' : '设为专属'}</button>`;
+    const field = modelSnapshot?.[key];
+    // Identical labels may pin a different limit, release a different saved
+    // value, or restore a different inherited default after another save.
+    const action = [
+      renderedModel,
+      html,
+      edit?.raw ?? field?.raw,
+      !!edit?.badInput,
+      field?.expected.present,
+      field?.expected.value,
+      own ? inheritedModelValue(renderedModel, key) : undefined
+    ];
+    const previous = sourceViews.get(row);
+    if (!previous || action.some((value, index) => value !== previous[index])) {
+      row.innerHTML = html;
+      sourceViews.set(row, action);
+    }
     row.hidden = global;
   }
 }

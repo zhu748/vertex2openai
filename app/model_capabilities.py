@@ -182,10 +182,19 @@ SUFFIX_MODES = {
 def split_model_alias(model: str) -> tuple[str, str | None]:
     """Strip only our suffix; keep the upstream model's original spelling."""
     name = model.strip()
-    for suffix, mode in SUFFIX_MODES.items():
-        if name.lower().endswith(suffix):
-            return name[:-len(suffix)], mode
-    return name, None
+    folded = None
+    try:
+        for suffix, mode in SUFFIX_MODES.items():
+            if folded is None and type(name) is str:
+                folded = name.lower()
+            if (folded if folded is not None else name.lower()).endswith(suffix):
+                # Release the folded copy before slicing, without closing the rule iterator.
+                folded = None
+                return name[:-len(suffix)], mode
+        return name, None
+    finally:
+        # Avoid keeping the folded copy alive through an exception traceback.
+        del folded
 
 
 def supports_transport(model: str) -> bool:

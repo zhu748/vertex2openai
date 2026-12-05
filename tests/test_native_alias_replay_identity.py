@@ -145,6 +145,27 @@ class NativeAliasReplayIdentity(NativeSDKHarness):
                         self.assertIn(LEFT, calls[0].content)
                         self.assertEqual((generation_limiter.active, tuple(ingress_budget.used)), (active, ingress))
 
+    async def test_blank_forwarded_query_options_belong_to_replay_identity(self):
+        model = SCOPE + TEXT + "-search"
+        keyed = "offline-query"
+        original = "alt=sse&fields=&fields=name"
+        equivalent = "fields&alt=sse&fields=%6eame&resume_from="
+        async with self.provider(self.upstream) as calls:
+            first = self.assert_new(await self.post(model, BODY, key=keyed, query=original))
+            self.assertEqual(calls[0].url.params.get_list("fields"), ["", "name"])
+            self.assertNotIn("resume_from", calls[0].url.params)
+            self.assert_replay(await self.post(model, BODY, cursor=first, query=equivalent), first)
+            for query, expected in (("alt=sse&fields=name", ["name"]),
+                                    ("alt=sse&fields=name&fields=", ["name", ""])):
+                with self.subTest(query=query):
+                    conflict = await self.post(model, BODY, cursor=first, query=query)
+                    self.assertEqual(conflict.status_code, 409, conflict.text)
+                    other = self.assert_new(await self.post(model, BODY, key=keyed, query=query))
+                    self.assertNotEqual(other, first)
+                    self.assertEqual(calls[-1].url.params.get_list("fields"), expected)
+                    self.assert_replay(await self.post(model, BODY, key=keyed, query=query), other)
+            self.assertEqual(len(calls), 3)
+
     async def test_original_numeric_literals_control_alias_replay(self):
         changed = PRECISE.replace(LEFT, RIGHT)
         self.assertEqual(json.loads(PRECISE), json.loads(changed))

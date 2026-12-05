@@ -5,6 +5,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -296,6 +297,54 @@ class PrepareTests(unittest.TestCase):
             result = asyncio.run(settings_api.delete_model_override("gemini-3.5-flash-lite", True))
         payload = json.loads(result.body)
         self.assertEqual(payload["override"], {"anti_truncation_mode": "both"})
+
+    def test_alias_folds_plain_spelling_once_not_custom_lower_dispatch(self):
+        calls = []
+        split = at.split_model_alias
+
+        def count_lower(frame, event, func):
+            if (frame.f_code is split.__code__ and event == "c_call"
+                    and getattr(func, "__name__", None) == "lower"):
+                calls.append(func.__name__)
+
+        previous = sys.getprofile()
+        try:
+            sys.setprofile(count_lower)
+            result = split("  Gemini-İΣ-ANTITRUNCATION  ")
+        finally:
+            sys.setprofile(previous)
+        self.assertEqual(result, ("Gemini-İΣ", "stream"))
+        self.assertEqual(calls, ["lower"])
+
+        class DynamicName(str):
+            def strip(self):
+                return self
+
+            def lower(self):
+                return next(spellings)
+
+        spellings = iter(("miss", "second-antitruncation-stream"))
+        self.assertEqual(split(DynamicName("Kept-ANTITRUNCATION-STREAM")), ("Kept", "stream"))
+
+    def test_alias_slices_matching_suffix_before_rule_iteration_finishes(self):
+        events = []
+
+        class ActiveSuffix(str):
+            def __len__(self):
+                events.append("slice")
+                return 3 if "closed" in events else 2
+
+        class Rules(dict):
+            def items(self):
+                try:
+                    yield ActiveSuffix("-x"), "stream"
+                finally:
+                    events.append("closed")
+
+        with mock.patch.object(mc, "SUFFIX_MODES", Rules()):
+            result = mc.split_model_alias("Real-X")
+        self.assertEqual(result, ("Real", "stream"))
+        self.assertEqual(events, ["slice", "closed"])
 
     def test_enabled_suffix_selects_mode_and_legacy_parameter_cannot_override_it(self):
         for suffix, mode in at.SUFFIX_MODES.items():

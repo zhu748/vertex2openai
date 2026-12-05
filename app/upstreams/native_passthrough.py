@@ -1247,7 +1247,7 @@ def native_replay_fingerprint(model: str, action: str, query: str, payload: byte
     # 语义同步收窄为「原样重发命中同一缓冲」（与 chat_api 指纹的注释口径
     # 一致）；同一客户端重发的字节序列相同，命中行为不变。
     return "native:" + json.dumps(
-        [model, action, sorted(parse_qs(query).items()),
+        [model, action, sorted(parse_qs(query, keep_blank_values=True).items()),
          hashlib.sha256(payload).hexdigest()], sort_keys=True,
         ensure_ascii=False, separators=(",", ":"))
 

@@ -77,6 +77,100 @@ rt_logger.push('UI_TEST_INFO <img src=x onerror="window.uiInjected=true">')
 uvicorn.run(app,host='127.0.0.1',port=int(os.environ['UI_TEST_PORT']),lifespan='off',log_level='warning')
 `;
 
+// Second writer uses the real fixture API, not the open editor's JavaScript state.
+async function checkFieldActionFocus(page, origin, savedModel) {
+  const key = 'default_max_tokens';
+  const field = page.locator('#' + key);
+  const button = page.locator('#source-' + key + ' button');
+  const draft = page.locator('#scope-draft-state');
+  const discard = page.getByRole('button', { name: '撤销本模型修改' });
+  const reload = () => page.evaluate(() => loadParams());
+  const write = async (model, data) => {
+    const response = await page.request.post(
+      origin + '/api/model-overrides/' + encodeURIComponent(model),
+      { data }
+    );
+    assert.equal(response.status(), 200, await response.text());
+  };
+  const owned = (value) => ({ present: true, value });
+  const tabToAction = async () => {
+    await field.focus();
+    await page.keyboard.press('Tab');
+    const node = await button.elementHandle();
+    assert.ok(
+      await node.evaluate((el) => el === document.activeElement),
+      'Tab should reach the field action'
+    );
+    return node;
+  };
+  const expectAction = async (node, retained, reason) => {
+    const state = await node.evaluate((el) => [
+      el.isConnected,
+      el === document.querySelector('#source-default_max_tokens button'),
+      el === document.activeElement
+    ]);
+    assert.deepEqual(state, [retained, retained, retained], reason);
+  };
+
+  await page.selectOption('#model-sel', scopedModel);
+  assert.equal(await field.inputValue(), '321');
+  const pin = await tabToAction();
+  await reload();
+  await expectAction(pin, true, 'unchanged GET must keep the focused pin action');
+  await write(modelLeaf, {
+    first_reply_timeout_seconds: 27,
+    _expected: { first_reply_timeout_seconds: owned(23) }
+  });
+  await reload();
+  assert.equal(await page.inputValue('#first_reply_timeout_seconds'), '27');
+  await expectAction(pin, true, 'a change to a different field must not steal focus');
+  await page.keyboard.press('Enter');
+  assert.equal(await button.getAttribute('data-value'), 'true');
+  assert.equal(await draft.isVisible(), true);
+  await discard.click();
+
+  const oldPin = await tabToAction();
+  await write(modelLeaf, { [key]: 377, _expected: { [key]: owned(321) } });
+  await reload();
+  assert.equal(await field.inputValue(), '377');
+  await expectAction(oldPin, false, 'do not pin a newly inherited value with stale Enter');
+  await page.keyboard.press('Enter');
+  assert.equal(await draft.isVisible(), false);
+  await tabToAction();
+  await page.keyboard.press('Enter');
+  assert.deepEqual(await savedModel(), { [key]: 377, _expected: { [key]: { present: false } } });
+
+  const oldRemoval = await tabToAction();
+  await write(modelLeaf, { [key]: 488, _expected: { [key]: owned(377) } });
+  await reload();
+  assert.equal(await field.inputValue(), '377'); // Visible own value unchanged, removal now restores 488.
+  await expectAction(oldRemoval, false, 'a different inheritance target is a new action');
+  await page.keyboard.press('Enter');
+  assert.equal(await draft.isVisible(), false);
+  assert.equal(await button.getAttribute('data-value'), 'true');
+
+  await field.fill('431');
+  const oldDraft = await tabToAction();
+  await write(scopedModel, { [key]: 421, _expected: { [key]: owned(377) } });
+  await reload();
+  assert.equal(await field.inputValue(), '431'); // Same draft and target, different saved baseline.
+  assert.match(await draft.innerText(), /另一页面修改/);
+  await expectAction(oldDraft, false, 'a different compare-and-set baseline is a new action');
+  await page.keyboard.press('Enter');
+  assert.equal(await field.inputValue(), '431');
+  await discard.click();
+
+  await write(scopedModel, { _inherit: [key], _expected: { [key]: owned(421) } });
+  await write(modelLeaf, {
+    [key]: 321,
+    first_reply_timeout_seconds: 23,
+    _expected: { [key]: owned(488), first_reply_timeout_seconds: owned(27) }
+  });
+  await reload();
+  assert.equal(await field.inputValue(), '321');
+  assert.equal(await page.inputValue('#first_reply_timeout_seconds'), '23');
+}
+
 async function main() {
   const state = await mkdtemp(path.join(tmpdir(), 'vertex-console-ui-'));
   const reservation = http.createServer();
@@ -232,6 +326,9 @@ async function main() {
     assert.deepEqual(await savedModel('#btn-scope-clear', 'DELETE', bareAlias), {expected_override:{default_max_tokens:321}});
     assert.equal(await page.inputValue(firstReply), '23');
     check('带路径的模型与裸别名均按完整 ID 保存；固定和重置只影响所选记录，继承显示与基础模型一致');
+
+    await checkFieldActionFocus(page, origin, savedModel);
+    check('字段操作经无关刷新保留 Tab/Enter；继承值、恢复目标或并发基线改变时旧焦点失效');
 
     // An opaque resource is a real model, but not a writable settings scope.
     for (const width of [1440, 390]) {
