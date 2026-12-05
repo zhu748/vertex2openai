@@ -127,6 +127,38 @@ class ScopedConsoleModelEditorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(effective["default_max_tokens"], max_tokens)
             self.assertEqual(effective["first_reply_timeout_seconds"], 0)
 
+    async def test_bare_alias_fallbacks_keep_case_and_percent_ids_distinct_from_write_keys(self):
+        lower_percent = quote(PROJECT, safe="").lower()
+        literal = quote(PROJECT, safe="") + "-SEARCH"
+        search = LEAF + "-search"
+        mixed = LEAF.upper() + "-SEARCH"
+        bare_aliases = (search, mixed, LEAF + "-think-high", LEAF + "-antitruncation-stream")
+        opaque_alias = OPAQUE + "-search"
+        self.catalog.return_value += [*bare_aliases, literal, opaque_alias, "other-plain"]
+        self.state.update_settings({"default_max_tokens": 41})
+        self.state.set_model_override(lower_percent, {"default_max_tokens": 789})
+        caps = (await self.client.get("/api/capabilities")).json()
+
+        for model in (*bare_aliases, literal):
+            base, tokens = (lower_percent, 789) if model == literal else (LEAF, 321)
+            with self.subTest(model=model):
+                self.assertEqual(caps["override_fallbacks"].get(model), [base])
+                self.assertEqual(caps["overrides"][base]["default_max_tokens"], tokens)
+                self.assertEqual(self.state.get_model_settings(model)["default_max_tokens"], tokens)
+                self.assertNotIn(model, caps["overrides"])
+                self.assertNotIn(model, caps["saved_overrides"])
+        self.assertNotIn("other-plain", caps["override_fallbacks"])
+        self.assertNotIn(opaque_alias, caps["override_fallbacks"])
+
+        # Owning another field masks the fallback record, not just that field.
+        # Resetting the exact ID restores the base without writing the base.
+        saved = await self.client.post(model_url(mixed), json={"first_reply_timeout_seconds": 19})
+        self.assertEqual(saved.json()["saved_override"], {"first_reply_timeout_seconds": 19})
+        self.assertEqual(self.state.get_model_settings(mixed)["default_max_tokens"], 41)
+        self.assertEqual(self.state.get_model_settings(search)["default_max_tokens"], 321)
+        self.assertEqual((await self.client.delete(model_url(mixed))).status_code, 200)
+        self.assertEqual(self.state.get_model_settings(mixed)["default_max_tokens"], 321)
+
     async def test_unlisted_and_malformed_scopes_do_not_write(self):
         before = self.state.get_saved_model_overrides()
         for model in (OPAQUE, PROJECT + "/", PROJECT.replace("/first/", "/unlisted/"),

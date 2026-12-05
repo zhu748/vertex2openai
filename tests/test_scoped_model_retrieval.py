@@ -155,6 +155,35 @@ class ScopedModelRetrievalTests(SchemaRouteHarness):
                     read.assert_not_called()
         self.assertEqual(self.sent, [])
 
+    async def test_gated_exact_get_reads_policy_only_after_a_reachable_prefix(self):
+        self.channel = "web_proxy"
+        foreign = SCOPED.replace("/fixture/", "/other/")
+        opaque = "projects/fixture/locations/global/endpoints/opaque"
+        regional = SCOPED.replace("/global/", "/us-west1/")
+        self.settings["model_overrides"] = {SCOPED: {"anti_truncation_mode": "stream"}}
+        suffix = "-antitruncation-stream"
+        for headers in ({}, ANTHROPIC):
+            for root, prefix, status, reads in (
+                (foreign, "projects/other", 404, 0),
+                (opaque, opaque, 404, 0),
+                (regional, regional, 404, 0),
+                (SCOPED, "projects/fixture", 200, 1),
+                # A reachable but non-owning bare prefix must not be skipped.
+                (foreign, "projects", 404, 1),
+            ):
+                wanted = root + suffix
+                self.openai_catalog.return_value = self.anthropic_catalog.return_value = [prefix, root, wanted]
+                with (self.subTest(headers=headers, root=root, prefix=prefix),
+                      patch.object(models_api.app_state, "get_settings", wraps=models_api.app_state.get_settings) as read):
+                    response = await self.client.get("/v1/models/" + quote(wanted, safe=""), headers=headers)
+                    self.assertEqual(response.status_code, status, response.text)
+                    if status == 200:
+                        self.assertEqual(response.json()["id"], wanted)
+                        if not headers:
+                            self.assertEqual(response.json()["root"], root)
+                    self.assertEqual(read.call_count, reads)
+        self.assertEqual(self.sent, [])
+
     async def test_exact_settings_gated_ids_keep_first_owner_and_read_current_policy_once(self):
         dynamic = MODEL + "-antitruncation-stream"
         explicit = MODEL + "-ANTITruncation"

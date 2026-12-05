@@ -19,6 +19,7 @@ const fixtureAPIKey = 'ui-browser-test';
 const fixtureAdminPassword = process.env.UI_USE_API_KEY_LOGIN === '1' ? '' : 'ui-browser-admin-secret';
 const fixtureConsolePassword = fixtureAdminPassword || fixtureAPIKey;
 const modelLeaf = 'gemini-3.5-flash-lite';
+const bareAlias = modelLeaf + '-search';
 const scopedModel = `projects/fixture-project/locations/global/publishers/google/models/${modelLeaf}`;
 const fixture = `
 import time
@@ -26,7 +27,7 @@ from main import app
 import model_loader
 model_loader._next_refresh_allowed = float('inf')  # use only the packaged model catalog
 model_loader._model_cache = model_loader._load_local_models_config()
-model_loader._model_cache['models'].append('${scopedModel}')
+model_loader._model_cache['models'].extend(['${scopedModel}', '${bareAlias}'])
 from logger import stats, rt_logger
 from request_tracking import request_registry
 from runtime_state import app_state
@@ -36,7 +37,7 @@ app_state.set_cookie_accounts([])
 app_state.set_model_override('${modelLeaf}', {'default_max_tokens':321,'first_reply_timeout_seconds':23})
 # Start disabled so checking the guard below makes a real model-specific edit.
 # Its production default is already enabled; an unchanged value is not posted.
-app_state.update_settings({'image_aspect_ratio':'16:9','express_location':'us-west2','express_ua_profile':'custom','express_ua_custom':'fixture-gateway/'+'x'*360,
+app_state.update_settings({'default_max_tokens':41,'image_aspect_ratio':'16:9','express_location':'us-west2','express_ua_profile':'custom','express_ua_custom':'fixture-gateway/'+'x'*360,
                           'hide_thoughts':True,'native_thinking_mode':'request','prefill_cot_guard':False})
 stats.total_requests=32
 stats.success_requests=25
@@ -173,11 +174,10 @@ async function main() {
     await openTab('params');
     assert.equal(await page.inputValue('#native_thinking_mode'), 'request');
     await page.selectOption('#model-sel', scopedModel);
-    const scopedPath = '/api/model-overrides/' + encodeURIComponent(scopedModel);
     const tokens = '#default_max_tokens';
     const firstReply = '#first_reply_timeout_seconds';
-    const savedModel = async (button = '#btn-scope-save', method = 'POST') => {
-      const complete = responseFor(scopedPath, method);
+    const savedModel = async (button = '#btn-scope-save', method = 'POST', model = scopedModel) => {
+      const complete = responseFor('/api/model-overrides/' + encodeURIComponent(model), method);
       await page.click(button);
       const result = await complete;
       assert.equal(result.status(), 200, await result.text());
@@ -216,7 +216,17 @@ async function main() {
     assert.equal(await page.inputValue(tokens), '321');
     assert.equal(await page.inputValue(firstReply), '23');
     assert.equal(await page.inputValue('#anti_truncation_mode'), 'both');
-    check('带路径的模型按完整 ID 独立保存与重置，准确显示基础模型的继承值');
+    await page.selectOption('#model-sel', bareAlias);
+    assert.equal(await page.inputValue(tokens), '321');
+    assert.match(await page.textContent('#source-default_max_tokens'), /继承基础模型/);
+    await page.click('#source-default_max_tokens button[data-value=false]');
+    assert.deepEqual(await savedModel('#btn-scope-save', 'POST', bareAlias), {
+      default_max_tokens: 321, _expected: {default_max_tokens: {present: false}}
+    });
+    assert.equal(await page.inputValue(firstReply), '0'); // exact record now owns this alias
+    assert.deepEqual(await savedModel('#btn-scope-clear', 'DELETE', bareAlias), {expected_override:{default_max_tokens:321}});
+    assert.equal(await page.inputValue(firstReply), '23');
+    check('带路径的模型与裸别名均按完整 ID 保存；固定和重置只影响所选记录，继承显示与基础模型一致');
 
     await page.selectOption('#model-sel', 'gemini-4-argon');
     await page.fill('#first_reply_timeout_seconds', '28.5');

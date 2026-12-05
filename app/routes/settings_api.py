@@ -139,8 +139,9 @@ async def get_capabilities_api(_auth: bool = Depends(require_auth)):
     # The browser can recompute the effective display after saves/reset using
     # the same first-existing-record order, without changing CAS baselines.
     override_fallbacks = {
-        m: list(model_override_lookup_keys(m))[1:]
-        for m in models if "/" in m and parse_google_model_resource(m) is not None
+        m: fallbacks for m in models
+        if ("/" not in m or parse_google_model_resource(m) is not None)
+        and (fallbacks := list(model_override_lookup_keys(m))[1:])
     }
     return JSONResponse(content={"models": models, "capabilities": caps, "overrides": overrides,
                                  "saved_overrides": saved_overrides,

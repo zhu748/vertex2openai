@@ -14,17 +14,19 @@ from model_settings import ModelSettingsBase
 from runtime_state import app_state
 
 
+def _root_variants(model: str, settings: ModelSettingsBase) -> list[str]:
+    plain_id, _ = split_model_alias(model)
+    # Catalog aliases read per-model fields only, never the global mode.
+    return catalog_variant_ids(model, settings.select(plain_id.strip()).fields)
+
+
 def translated_variants(models: Iterable[str], availability: CatalogAvailability,
                         settings_base: dict) -> Iterator[tuple[str, str]]:
-    """Use one settings projection for an entire list or retrieval request."""
+    """Publish reachable variants in catalog order with one settings projection."""
     settings = ModelSettingsBase(settings_base)
     for model in models:
         if availability.supports_translated(model):
-            plain_id, _ = split_model_alias(model)
-            # Catalog aliases read per-model fields only. Unmatched rows must
-            # not inherit the global anti-truncation mode or copy unrelated settings.
-            policy = settings.select(plain_id.strip()).fields
-            for variant in catalog_variant_ids(model, policy):
+            for variant in _root_variants(model, settings):
                 yield model, variant
 
 
@@ -33,13 +35,16 @@ def exact_translated_root(models: Iterable[str], availability: CatalogAvailabili
     # Published variants only append to the configured root. A prefix alone
     # does not establish eligibility or prove the variant is actually listed.
     possible = [root for root in models if model_id.startswith(root)]
-    if not possible:
-        return None
-    # An empty policy still uses the same variant and route rules. Only
-    # settings-gated IDs (including explicit short/mixed-case aliases) need a snapshot.
-    settings = get_settings() if catalog_id_needs_settings(model_id) else {}
-    variants = translated_variants(possible, availability, settings)
-    return next((root for root, variant in variants if variant == model_id), None)
+    settings = None
+    for root in possible:
+        if not availability.supports_translated(root):
+            continue
+        if settings is None:
+            # Even a settings-gated ID cannot own an unreachable catalog row.
+            settings = ModelSettingsBase(get_settings() if catalog_id_needs_settings(model_id) else {})
+        if model_id in _root_variants(root, settings):
+            return root
+    return None
 
 
 async def available_models() -> list[str]:
