@@ -887,7 +887,10 @@ async def _native_sse_frames(upstream: httpx.Response, reply_guard: Optional[Fir
     try:
         async for frame in frames:
             _inspect_sse_frame(frame, state)
-            yield frame
+            try:
+                yield frame
+            finally:
+                del frame
         state.finish()
     finally:
         await frames.aclose()

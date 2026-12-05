@@ -15,6 +15,7 @@ from proxy_resolver import ProxyResolveError, mask_proxy_uri, resolve_proxy_uri_
 from retry_policy import exception_retry_after, retry_after_seconds
 from runtime_state import get_effective_proxy_uris_for_account
 from stream_cleanup import AttemptCancellation, await_owned_close
+from wire_size import serialized_utf8_size
 
 PROXY_FAILURE_STATUSES = {407, 502, 503, 504}
 
@@ -241,6 +242,18 @@ async def _entered_context(context, response):
         await context.__aexit__(None, None, None)
 
 
+def _sdk_prefix_size(chunk) -> int:
+    text = str(chunk)
+    # An embedded adapter may return a str subclass with its own encoder.
+    if type(text) is str:
+        return serialized_utf8_size(text)
+    try:
+        return len(text.encode("utf-8"))
+    finally:
+        # Do not retain the temporary SDK rendering on this frame's error traceback.
+        del text
+
+
 class FailoverSDKClient:
     """SDK facade that retains the account while trying its proxy candidates."""
     def __init__(self, chain, factory):
@@ -290,7 +303,7 @@ class FailoverSDKClient:
                                 or any(has_finish_reason(getattr(c, "finish_reason", None))
                                        for c in getattr(chunk, "candidates", None) or [])):
                             return source, prefix
-                        size += len(str(chunk).encode("utf-8"))
+                        size += _sdk_prefix_size(chunk)
                         if size > 2 * 1024 * 1024:
                             raise IncompleteResponseError("首回复前的元数据缓冲超过 2 MiB。")
                     raise IncompleteResponseError("上游连接已结束，但未收到模型回复或结束标记。")

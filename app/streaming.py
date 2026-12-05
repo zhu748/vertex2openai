@@ -108,7 +108,10 @@ async def reads_before_deadline(iterator: AsyncIterator, deadline: float, *,
                 return
         elif timer.expired() or time.monotonic() >= deadline:
             raise StreamDeadlineExceeded()
-        yield item
+        try:
+            yield item
+        finally:
+            del item
 
 
 async def response_before_deadline(operation: Callable, deadline: float, *,

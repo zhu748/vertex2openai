@@ -89,24 +89,25 @@ class GenerationLimiter:
             with self._lock:
                 self.active -= 1
             raise
-        limiter = self
+        return _GenerationLease(self, trace)
 
-        class Lease:
-            def __init__(self):
-                self.released = False
-                self.usage = ProxyUsage()
-                self.trace = trace
 
-            def release(self, outcome="succeeded", message=None):
-                with limiter._lock:
-                    if self.released:
-                        return
-                    self.released = True
-                    limiter.active -= 1
-                self.usage.close()
-                if self.trace:
-                    self.trace.end_generation(outcome, message)
-        return Lease()
+class _GenerationLease:
+    def __init__(self, limiter, trace):
+        self.limiter = limiter
+        self.released = False
+        self.usage = ProxyUsage()
+        self.trace = trace
+
+    def release(self, outcome="succeeded", message=None):
+        with self.limiter._lock:
+            if self.released:
+                return
+            self.released = True
+            self.limiter.active -= 1
+        self.usage.close()
+        if self.trace:
+            self.trace.end_generation(outcome, message)
 
 
 generation_limiter = GenerationLimiter()
