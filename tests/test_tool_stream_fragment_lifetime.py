@@ -54,15 +54,22 @@ class HeaderFragmentLifetime(unittest.TestCase):
         first.thought_signature, second.thought_signature = b"summary signature", b"detail signature"
         self.assertEqual(parts(stream.restore_sdk(chunk(first, second))), [])
         charged = stream.bytes
+        # Keep witnesses, not the builder/header being tested. The source
+        # still owns its input and the completed result keeps its metadata.
+        blocked = stream.active[0]["detail"]
+        header_ref, builder_ref = weakref.ref(blocked.part), weakref.ref(blocked.arguments)
 
         close_second = call(id="detail", will_continue=False, partial_args=[
             fragment("$.sections[0].text", " complete"), fragment("$.file", "detail.txt")])
         self.assertEqual(parts(stream.restore_sdk(chunk(close_second))), [])
         pending, completed = stream.queues[0]
         self.assertEqual(list(stream.active[0]), ["summary"])
-        self.assertTrue(pending.arguments.root)
-        self.assertFalse(completed.arguments.root)
-        self.assertEqual(completed.complete.function_call.args,
+        held_builder = pending.arguments
+        self.assertTrue(held_builder.root)
+        self.assertIsNone(header_ref())
+        self.assertIsNone(builder_ref())
+        self.assertEqual(second.function_call.partial_args[0].string_value, "项目复核")
+        self.assertEqual(completed.part.function_call.args,
                          {"sections": [{"text": "项目复核 complete"}], "file": "detail.txt"})
         self.assertGreater(stream.bytes, charged)
         charge_after_second = stream.bytes
@@ -72,7 +79,8 @@ class HeaderFragmentLifetime(unittest.TestCase):
         self.assertEqual([part.function_call.id for part in delivered], ["summary", "detail"])
         self.assertEqual([part.thought_signature for part in delivered], [b"summary signature", b"detail signature"])
         self.assertEqual(delivered[0].function_call.args, {"text": "Summary ready"})
-        self.assertIs(delivered[1], completed.complete)
+        self.assertIs(delivered[1], completed.part)
+        self.assertFalse(held_builder.root)  # A caller-held builder is emptied on completion.
         self.assertGreater(stream.bytes, charge_after_second)
         self.assertEqual(stream.calls, 2)
         stream.validate_end()

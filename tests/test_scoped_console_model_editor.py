@@ -127,6 +127,36 @@ class ScopedConsoleModelEditorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(effective["default_max_tokens"], max_tokens)
             self.assertEqual(effective["first_reply_timeout_seconds"], 0)
 
+    async def test_capabilities_only_project_settings_used_to_render_each_model(self):
+        self.state.update_settings({"sampling_policy": "deprecated"})
+        self.state.set_model_override(LEAF, {"sampling_policy": "allowed"})
+        self.catalog.return_value = [LEAF, PROJECT, ALIAS, OTHER]
+        base, saved = self.state.get_model_editor_settings()
+        copies = []
+
+        class ProxyPool(list):
+            def __deepcopy__(self, memo):
+                copies.append(1)
+                return list(self)
+
+        # The editor still owns one complete snapshot; rendering a model
+        # must not copy the unrelated proxy pool out of it again.
+        base["proxy_urls"] = ProxyPool(["http://localhost:8080"])
+        with patch.object(self.state, "get_model_editor_settings", return_value=(base, saved)) as snapshot:
+            response = await self.client.get("/api/capabilities")
+        snapshot.assert_called_once_with()
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["models"], self.catalog.return_value)
+        self.assertEqual(body["overrides"], base["model_overrides"])
+        self.assertEqual(body["saved_overrides"], saved)
+        # OTHER owns a different override (without a sampling policy), so
+        # it uses the global policy, not the inherited LEAF policy.
+        for model in (LEAF, PROJECT, ALIAS):
+            self.assertIn("temperature", body["capabilities"][model]["sampling"])
+        self.assertNotIn("temperature", body["capabilities"][OTHER]["sampling"])
+        self.assertFalse(copies)
+
     async def test_bare_alias_fallbacks_keep_case_and_percent_ids_distinct_from_write_keys(self):
         lower_percent = quote(PROJECT, safe="").lower()
         literal = quote(PROJECT, safe="") + "-SEARCH"

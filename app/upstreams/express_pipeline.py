@@ -970,7 +970,10 @@ class SDKGeneration:
                     stream_started, route=route,
                 ):
                     has_yielded = True
-                    yield frame
+                    try:
+                        yield frame
+                    finally:
+                        del frame
                 return
 
             except asyncio.CancelledError:

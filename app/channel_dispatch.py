@@ -587,7 +587,10 @@ def _relay_upstream_stream(response, request_obj, fastapi_request, deadline):
                         clean_terminal = trailer is _STREAM_EOF and not timer.expired()
                     terminal = frame
                     break
-                yield frame
+                try:
+                    yield frame
+                finally:
+                    del frame
         except asyncio.CancelledError:
             raise
         except Exception as exc:

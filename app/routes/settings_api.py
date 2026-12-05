@@ -131,7 +131,12 @@ async def get_capabilities_api(_auth: bool = Depends(require_auth)):
     # 能力摘要要反映该模型生效的采样策略，否则控制台提示与实际下发不一致
     # （设置基底只取一次：旧实现每个模型都全量 deepcopy 整个设置树）
     settings_base, saved_overrides = app_state.get_model_editor_settings()
-    projection = ModelSettingsBase(settings_base)
+    # 摘要只读取 sampling_policy；不要为每个模型复制无关的全局列表（如代理池）。
+    # 仍沿用同一快照的首个匹配覆盖记录，与生成请求的设置解析顺序一致。
+    projection = ModelSettingsBase({
+        "sampling_policy": settings_base.get("sampling_policy"),
+        "model_overrides": settings_base.get("model_overrides"),
+    })
     caps = {m: mc.capabilities_summary(m, projection.settings_for(m)) for m in models}
     # 附带各模型是否已有专属参数覆盖，供前端标示
     overrides = settings_base["model_overrides"]

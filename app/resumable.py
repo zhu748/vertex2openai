@@ -1328,6 +1328,7 @@ async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any], *
                 return
             text = _as_text(chunk)
             if not text:
+                del chunk, text
                 continue
             event = ReplayEvent(text)
             if not event.has_data:
@@ -1338,6 +1339,7 @@ async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any], *
                           f"距上次数据 {now - last_data_at:.0f} 秒，累计 {buf.next_seq} 个事件；"
                           "心跳仅表示连接保活，仍在等待上游数据或错误响应。")
                     next_wait_log = now + 60
+                del chunk, text, event
                 continue
             last_data_at = time.monotonic()
             next_wait_log = last_data_at + 60
@@ -1349,6 +1351,8 @@ async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any], *
                     stream_error = _replay_error_summary(error)
                     code = error.get("code") if isinstance(error, dict) else None
                     stream_error_code = code if isinstance(code, int) and 400 <= code <= 599 else 502
+                    del code
+                del error
             if event.is_done():
                 if isinstance(chunk, ReplaySourceTerminal):
                     if not await buf.reserve_source_terminal(chunk):
@@ -1360,6 +1364,8 @@ async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any], *
                 break
             if await buf.append(buf.event_frame(event)) is None:
                 return
+            # The replay buffer owns its cursor-numbered copy, not these source frames.
+            del chunk, text, event
         if buf.done:
             return
         status = "error" if stream_error is not None else "done"
