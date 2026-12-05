@@ -43,6 +43,11 @@ def main() -> int:
             print(f"  - {label}", file=sys.stderr)
         return 1
     checks = [
+        # Exercise the mounted app before the full suite: import-only checks miss
+        # FastAPI/Starlette/OpenTelemetry errors raised on the first HTTP request.
+        _Check("HTTP 依赖烟测（GET /healthz）", ["-m", "pytest", "-q",
+            "tests/test_security_hardening_round.py::SecurityHeadersTest::"
+            "test_json_api_responses_carry_nosniff_and_referrer_policy"], timeout=10),
         _Check("语法", ["-m", "compileall", "-q", "app", "tests", "scripts", ".github/scripts"]),
         # ENG-P3-13（2026-11 收尾）：在原有骨架上扩入 B（bugbear）与安全的 UP（pyupgrade）
         # 规则族——B023/B904/B007/B017/B905 已全部清零；UP006/UP035/UP045（合计约

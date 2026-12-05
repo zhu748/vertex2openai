@@ -1,4 +1,5 @@
 """Discover models page by page through public SDK/REST routes, with no live provider."""
+import weakref
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 from urllib.parse import quote
@@ -43,6 +44,44 @@ class CatalogPagination(IsolatedAsyncioTestCase):
 
     async def anthropic(self, **params):
         return await self.client.get("/v1/models", params=params, headers={"anthropic-version": "2023-06-01"})
+
+    async def test_anthropic_exact_variants_release_catalog_before_policy_and_render(self):
+        model = "gemini-3-flash-preview"
+        events = []
+
+        class Rows(list):
+            pass
+
+        async def load():
+            nonlocal source
+            rows = Rows([model, "unrelated"])
+            source = weakref.ref(rows)
+            events.append("load")
+            return rows
+
+        def read_settings():
+            self.assertIsNone(source())
+            events.append("settings")
+            return {"model_overrides": {model: {"anti_truncation_mode": "stream"}}}
+
+        render = translated_catalog.anthropic_models_payload
+        def render_checked(*args, **kwargs):
+            self.assertIsNone(source())
+            events.append("render")
+            return render(*args, **kwargs)
+
+        source = None
+        with (patch.object(translated_catalog, "available_models", load),
+              patch.object(translated_catalog.app_state, "get_settings", read_settings),
+              patch.object(translated_catalog, "anthropic_models_payload", render_checked)):
+            for wanted, status, gated in ((model, 200, False), ("missing", 404, False),
+                                          (model + "-antitruncation-stream", 200, True),
+                                          (model + "-antitruncation-nonstream", 404, True)):
+                with self.subTest(wanted=wanted):
+                    events.clear()
+                    result = await self.client.get("/v1/models/" + wanted, headers={"anthropic-version": "2023-06-01"})
+                    self.assertEqual(result.status_code, status, result.text)
+                    self.assertEqual(events, ["load", "settings", "render"] if gated else ["load", "render"])
 
     async def test_real_google_sdk_multi_page_iteration_and_retrieval(self):
         expected = ["models/" + name for name in native_catalog_ids(self.raw)]

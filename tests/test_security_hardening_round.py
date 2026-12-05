@@ -169,7 +169,8 @@ class SecurityHeadersTest(unittest.TestCase):
 
     def test_json_api_responses_carry_nosniff_and_referrer_policy(self):
         response = self.client.get("/healthz")
-        self.assertNotEqual(response.status_code, 500)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b'{"status":"ok"}')
         self.assertEqual(response.headers["x-content-type-options"], "nosniff")
         self.assertEqual(response.headers["referrer-policy"], "no-referrer")
         # 非 HTML 响应不带 CSP（对 JSON 无意义）。

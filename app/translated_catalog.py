@@ -85,6 +85,10 @@ async def anthropic_models_data(express_key_manager, *, model_id: str | None = N
         variants = []
     else:
         targets = {}
-        root = exact_translated_root(models, availability, model_id, app_state.get_settings)
+        # Explicit targets and variants need no raw rows in the renderer.
+        # Exhausting the iterator releases the full catalog before policy is copied.
+        roots = iter(models)
+        models = []
+        root = exact_translated_root(roots, availability, model_id, app_state.get_settings)
         variants = [model_id] if root is not None else []
     return anthropic_models_payload(models, variants, alias_targets=targets, page_query=page_query)
