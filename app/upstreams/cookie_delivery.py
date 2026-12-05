@@ -112,6 +112,13 @@ def _choice_frame(gen: "CookieGeneration", **delta: Any) -> str:
     return make_openai_chunk(gen.response_id, gen.model_display, created=gen.response_created, **delta)
 
 
+def _has_reply_text(text: str) -> bool:
+    """Check the joined reply without creating a stripped copy of a large response."""
+    if type(text) is str:
+        return bool(text) and not text.isspace()
+    return bool(text.strip())
+
+
 def _no_body_detail(finish_raw: Optional[str], blocked_msg: Optional[str]) -> str:
     """无正文诊断前缀：结束原因 + promptFeedback 拦截说明（三条路径共用）。"""
     detail = f"finishReason={finish_raw or '无'}"
@@ -514,7 +521,7 @@ async def _collect_full_response(
                     )
                 return {"kind": "error", "code": api_error_status, "message": api_error, "retry_after": hint}
 
-            if not full_text.strip():
+            if not _has_reply_text(full_text):
                 # 无正文：给出可见的诊断信息，而不是静默空回复
                 detail = _no_body_detail(finish_raw, blocked_msg)
                 print(
@@ -1376,7 +1383,7 @@ def _assemble_whole_response(gen: "CookieGeneration", st: _WholeBodyState) -> "R
             st.tool_calls.clear()
         elif st.partial_response_call:
             raise ResponsesProjectionError("上游返回尚未完成的工具参数；当前工具通道需要完整调用。")
-    got_text = bool(st.full_text.strip())
+    got_text = _has_reply_text(st.full_text)
     got_output = got_text or bool(st.tool_calls)
     elapsed = time.time() - gen.start_time
 
@@ -1391,7 +1398,7 @@ def _assemble_whole_response(gen: "CookieGeneration", st: _WholeBodyState) -> "R
             require_finish_reason(st.finish_raw)
             finish_reason = map_finish_reason_to_openai(st.finish_raw, has_tool_calls=bool(st.tool_calls))
         if typed_output and not got_output:
-            has_reasoning = not gen.strip_thoughts and bool(st.reasoning_text.strip())
+            has_reasoning = not gen.strip_thoughts and _has_reply_text(st.reasoning_text)
             if finish_reason == "tool_calls" or finish_reason == "stop" and not has_reasoning:
                 raise IncompleteResponseError("上游未返回可交付的正文、思考或工具调用。")
         if st.tool_calls:

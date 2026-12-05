@@ -1,6 +1,7 @@
 """batchGraphql 分块、转义、截断和响应体上限回归。"""
 
 import json
+import tracemalloc
 from types import SimpleNamespace
 import unittest
 import weakref
@@ -15,6 +16,31 @@ from runtime_state import app_state
 from upstreams import cookie_proxy
 import upstreams.cookie_delivery as cookie_delivery
 from upstreams import cookie_response
+
+
+class WholeBodyTextTests(unittest.TestCase):
+    def test_presence_check_does_not_copy_or_trim_a_padded_reply(self):
+        text = "\u2028" + "中😀" * 98_304 + "\t"
+        tracemalloc.start()
+        try:
+            self.assertTrue(cookie_delivery._has_reply_text(text))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 64 * 1024)
+        for value in ("", " \t\x1c\u3000", "\u200b", " \x00 ", text):
+            with self.subTest(length=len(value)):
+                self.assertEqual(cookie_delivery._has_reply_text(value), bool(value.strip()))
+
+    def test_custom_strip_still_controls_the_presence_check(self):
+        class Legacy(str):
+            def strip(self):
+                return ""
+
+            def isspace(self):
+                raise AssertionError("unexpected replacement for the custom strip")
+
+        self.assertFalse(cookie_delivery._has_reply_text(Legacy("visible")))
 
 
 class Chunks:

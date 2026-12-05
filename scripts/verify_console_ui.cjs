@@ -24,6 +24,7 @@ const scopedModel = `projects/fixture-project/locations/global/publishers/google
 const opaqueModel = 'projects/fixture-project/locations/global/endpoints/example';
 const opaqueAlias = opaqueModel + '-search';
 const strippedModel = opaqueModel + '-other';
+const ownershipModels = ['constructor', 'toString', 'valueOf', 'hasOwnProperty', 'ordinary-control'];
 const fixture = `
 import time
 from main import app
@@ -31,6 +32,7 @@ import model_loader
 model_loader._next_refresh_allowed = float('inf')  # use only the packaged model catalog
 model_loader._model_cache = model_loader._load_local_models_config()
 model_loader._model_cache['models'].extend(['${scopedModel}', '${bareAlias}', '${opaqueModel}', '${opaqueAlias}', '${strippedModel}'])
+model_loader._model_cache['models'].extend(${JSON.stringify(ownershipModels)})
 from logger import stats, rt_logger
 from request_tracking import request_registry
 from runtime_state import app_state
@@ -326,6 +328,35 @@ async function main() {
     assert.deepEqual(await savedModel('#btn-scope-clear', 'DELETE', bareAlias), {expected_override:{default_max_tokens:321}});
     assert.equal(await page.inputValue(firstReply), '23');
     check('带路径的模型与裸别名均按完整 ID 保存；固定和重置只影响所选记录，继承显示与基础模型一致');
+
+    // A configured name that is also an Object method is still an ordinary model ID.
+    const absentLabels = [], absentDeletes = [];
+    const countDeletes = request => {
+      if (request.method() === 'DELETE' && new URL(request.url()).pathname.startsWith('/api/model-overrides/'))
+        absentDeletes.push(new URL(request.url()).pathname);
+    };
+    page.on('request', countDeletes);
+    try {
+      for (const model of ownershipModels) {
+        await page.selectOption('#model-sel', model);
+        absentLabels.push(await page.textContent('#model-sel option:checked'));
+        await page.evaluate(() => clearModelOverride()); // wait for the clear action to settle
+      }
+    } finally { page.off('request', countDeletes); }
+    assert.deepEqual({ labels:absentLabels, deletes:absentDeletes }, { labels:ownershipModels, deletes:[] });
+
+    const ownedName = ownershipModels[0];
+    await page.selectOption('#model-sel', ownedName);
+    await page.fill(tokens, '77');
+    assert.deepEqual(await savedModel('#btn-scope-save', 'POST', ownedName), {
+      default_max_tokens:77, _expected:{default_max_tokens:{present:false}}
+    });
+    assert.equal(await page.textContent('#model-sel option:checked'), ownedName + ' ★');
+    assert.deepEqual(await savedModel('#btn-scope-clear', 'DELETE', ownedName), {
+      expected_override:{default_max_tokens:77}
+    });
+    assert.equal(await page.textContent('#model-sel option:checked'), ownedName);
+    check('已配置的模型名只按自身记录标星；无记录清除不写入，真实记录按快照保存和清除');
 
     await checkFieldActionFocus(page, origin, savedModel);
     check('字段操作经无关刷新保留 Tab/Enter；继承值、恢复目标或并发基线改变时旧焦点失效');

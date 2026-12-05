@@ -59,10 +59,10 @@ class NativeSSESetupPeerOwnershipTests(NativeSDKHarness):
         self.settings.update(request_diagnostics=False, first_reply_timeout_seconds=2, resumable_enabled=False)
         self.enterContext(patch.object(self.key_manager, "get_express_record", return_value=RECORD))
 
-    async def check_proxy_exit(self, spec, phase, *, drop):
+    async def check_proxy_exit(self, spec, phase, *, drop, query=b"alt=sse"):
         first = PhysicalBody((UNAVAILABLE,), gated=True)
         next_exit = PhysicalBody(GOOD)
-        peer = Peer(PATH, query=b"alt=sse", payload={"contents": PROMPT}, spec=spec)
+        peer = Peer(PATH, query=query, payload={"contents": PROMPT}, spec=spec)
         pre_asgi, allow_entry, started, heartbeat = (asyncio.Event() for _ in range(4))
         original = ManagedStreamingResponse.__call__
         attempts, cancellations, listeners_at_gate = [], [], []
@@ -145,11 +145,18 @@ class NativeSSESetupPeerOwnershipTests(NativeSDKHarness):
                     with self.subTest(spec=spec, phase=phase, drop=drop):
                         await self.check_proxy_exit(spec, phase, drop=drop)
 
-    async def check_timer(self, spec, cause, drop):
+    async def test_repeated_alt_keeps_only_the_selected_express_sse_setup_owner(self):
+        for query in (b"alt=sse&alt=json", b"alt=sse&alt="):
+            for spec in ("2.3", "2.4"):
+                with self.subTest(query=query, spec=spec), patch.dict(self.settings):
+                    await self.check_proxy_exit(spec, "handoff", drop=True, query=query)
+                    await self.check_timer(spec, "first", drop=True, query=query)
+
+    async def check_timer(self, spec, cause, drop, *, query=b"alt=sse"):
         self.settings["first_reply_timeout_seconds"] = .065 if cause == "first" else 2
         total = .065 if cause == "total" else 2
         first, second = PhysicalBody((UNAVAILABLE,), gated=True), PhysicalBody(GOOD)
-        peer = Peer(PATH, query=b"alt=sse", payload={"contents": PROMPT}, spec=spec)
+        peer = Peer(PATH, query=query, payload={"contents": PROMPT}, spec=spec)
         setup = trace = None
 
         def provider(_request, attempt):
@@ -213,6 +220,27 @@ class NativeSSESetupPeerOwnershipTests(NativeSDKHarness):
             for cause, drop in (("first", True), ("first", False), ("total", True), ("total", False), ("server", False)):
                 with self.subTest(spec=spec, cause=cause, drop=drop):
                     await self.check_timer(spec, cause, drop)
+
+    async def test_repeated_alt_keeps_cookie_bridge_last_value_contract(self):
+        self.channel = "web_proxy"
+        segments = (encoded(HEAD, studio=True), encoded(TAIL, studio=True))
+        cases = ((b"alt=sse&alt=", 400, "application/json"),
+                 (b"alt=sse&alt=json", 200, "application/json"),
+                 (b"alt=json&alt=sse", 200, "text/event-stream"))
+        for query, status, expected_type in cases:
+            with self.subTest(query=query):
+                peer = Peer(PATH, query=query, payload={"contents": PROMPT})
+                source = PhysicalBody(segments)
+                async with self.provider(lambda *_, src=source: httpx.Response(200, headers=mime(True), stream=src)) as calls:
+                    await peer.run()
+                head = peer.messages[0]
+                self.assertEqual(head["status"], status)
+                content_type = dict(head["headers"])[b"content-type"].split(b";", 1)[0].decode()
+                self.assertEqual(content_type, expected_type)
+                self.assertEqual((len(calls), source.close_count), (1, 1) if status == 200 else (0, 0))
+                if status == 200:
+                    self.assertIn(WATERMARK.encode(), peer.delivered_body)
+                    self.assertIn(b"STOP", peer.delivered_body)
 
     async def test_raced_fast_completed_response_still_closes_once_without_starting_a_send(self):
         for spec in ("2.3", "2.4"):

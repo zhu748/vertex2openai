@@ -120,7 +120,7 @@ from upstreams.native_passthrough import (  # noqa: F401
 from upstreams.native_passthrough import _UPSTREAM_TIMEOUT  # noqa: F401
 
 
-async def _run_direct(request: Request, action: str, operation, *,
+async def _run_direct(request: Request, operation, *, watch_peer: bool = True,
                       deadline_response: Callable[[str], Response] | None = None):
     """Direct JSON/array setup follows the client up to its response handoff."""
     deadline = note_retry_deadline(request, time.monotonic() + request_timeout_seconds())
@@ -128,11 +128,9 @@ async def _run_direct(request: Request, action: str, operation, *,
     async def execute():
         return await response_before_deadline(operation, deadline, clock=time.monotonic)
 
-    connection = getattr(request, "scope", {}).get("state", {}).get("client_connection")
+    connection = ClientConnection.for_request(request) if watch_peer else None
     try:
-        if (not isinstance(connection, ClientConnection)
-                or (action == "streamGenerateContent" and request.query_params.get("alt") == "sse")):
-            # SSE setup may instead be handed to the keepalive response.
+        if connection is None:
             return await execute()
         return await connection.while_connected(execute, discard=close_stream_response)
     except StreamDeadlineExceeded as exc:
@@ -159,7 +157,7 @@ def _python_sdk_error_first(request: Request) -> bool:
             or _sdk_native_data_only_view(request, usage_labels_only=True))
 
 
-async def _run_express_sse(request: Request, action: str, operation: Callable) -> Response:
+async def _run_express_sse(request: Request, operation: Callable) -> Response:
     local_deadline = None
     deadline_message = ""
 
@@ -174,7 +172,8 @@ async def _run_express_sse(request: Request, action: str, operation: Callable) -
         return deadline_message if local_deadline is not None and result is local_deadline else None
 
     async def execute():
-        return await _run_direct(request, action, operation, deadline_response=deadline_response)
+        # prepare_sse owns setup through sender handoff, even for repeated alt values.
+        return await _run_direct(request, operation, watch_peer=False, deadline_response=deadline_response)
 
     def error_body(result):
         if isinstance(result, Exception):
@@ -388,8 +387,9 @@ def _passthrough_endpoint():
                     # The bridge only needs the validated tree. A rewrite may
                     # have produced another whole body, unused during I/O.
                     del raw_body
-                    response = await _run_direct(request, action, lambda: handle_native_request(
-                        request, model, action, parsed, requested_model=requested_model))
+                    response = await _run_direct(request, lambda: handle_native_request(
+                        request, model, action, parsed, requested_model=requested_model),
+                        watch_peer=not (is_stream and request.query_params.get("alt") == "sse"))
                     return _direct_sender(request, response)
                 if has_cookie and not has_keys:
                     # Cookie 模式 / 无 Key 部署：桥接不支持的明确报错（不要静默换通道）。
@@ -429,8 +429,8 @@ def _passthrough_endpoint():
             def operation():
                 return _passthrough_request(request, model, action, query, raw_body)
 
-            response = (await _run_express_sse(request, action, operation)
-                        if sse else await _run_direct(request, action, operation))
+            response = (await _run_express_sse(request, operation)
+                        if sse else await _run_direct(request, operation))
             return _direct_sender(request, response)
         except ResumeRequestError as exc:
             return _native_error(exc.code, str(exc))

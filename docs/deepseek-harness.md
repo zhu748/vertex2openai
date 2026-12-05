@@ -2,9 +2,16 @@
 
 如果 DeepSeek Harness（DSH）切到 Neon 后返回 HTTP 400，并提到 `default_api:compress` 缺少 `thought_signature`，先检查当前请求是不是沿用了前一个模型的工具历史。Google 要求把必要的签名原样放回原始 `Part`。并行批次通常只有第一个调用带签名，不能给其他调用补上。详见 [Google Cloud 签名说明](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking/thought-signatures)。
 
-DSH 的 [Gemini API 模式](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.md#add-a-custom-model-api) 使用带版本的 Base URL，例如 `https://你的网关/v1beta`。在这里复核的版本使用 [pi-ai 1.3.0](https://github.com/earendil-works/pi/blob/v1.3.0/packages/ai/src/api/transform-messages.ts#L109-L152)：同 provider、协议和模型的回执可以带回原签名，跨模型时会去掉旧签名，但可能仍把原工具调用和结果编码成 Gemini 原生结构。Vertex2OpenAI 的原生 Express 通道按原样转发这些普通请求，不知道旧调用来自哪个模型，也不能重造签名。错误里的 `compress` 自身不能识别 DSH 插件或判断历史能否迁移。
+DSH 的 [Gemini API 模式](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.3-alpha.4/docs/user/guide/providers.md#add-a-custom-model-api) 使用带版本的 Base URL，例如 `https://你的网关/v1beta`。错误里的 `compress` 不能识别 DSH 版本或插件。网关也不能从工具名推断旧调用的模型，更不能重造原签名。
 
-## 同模型回传：修复 pi-ai 1.3.0 误丢签名
+## 先区分思考档位和工具签名（DSH `dsh-v0.2.3-alpha.4`）
+
+- **档位**：在 [DSH 的模拟网关测试](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.3-alpha.4/packages/llm/llm-pi-ai/tests/gemini-protocol.spec.ts#L79-L91) 中，`gemini-4-hydrogen` 的模型配置声明了 `xhigh`，请求也明确选择 `xhigh`，发出的 `generationConfig.thinkingConfig.thinkingLevel` 是 `XHIGH`，不需要下方旧版补丁。这个测试没有说明客户端默认选择 `xhigh`。要核实自己的请求，请在网关请求详情中看实际出站档位及来源；网关「强制用上方档位」与客户端主动发送是两回事。
+- **签名**：同一份[工具续轮测试](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.3-alpha.4/packages/llm/llm-pi-ai/tests/gemini-protocol.spec.ts#L50-L78) 只验证同一 provider、同一模型的一次带签名调用。该版锁定的 [pi-ai 1.8.0 原生 Google 编码器](https://github.com/earendil-works/pi/blob/v1.8.0/packages/ai/src/api/google-shared.ts#L186-L199) 接受标准和 URL-safe Base64 字符，但仍要求字符串长度是 4 的倍数：去掉必要填充后，原签名不会随调用回传。跨 provider 或模型也不会复用原签名。选 `XHIGH` 不能修复旧工具历史。
+
+## 旧版参考：DSH `4b399c39` / pi-ai 1.3.0 的同模型回传
+
+在这个[旧版消息转换器](https://github.com/earendil-works/pi/blob/v1.3.0/packages/ai/src/api/transform-messages.ts#L109-L152)中，跨模型会去掉原签名，但仍可能把调用和结果作为 Gemini 工具历史发送。下方两个补丁都只针对指定的旧源码，不是配置网关的前置步骤。
 
 pi-ai 1.3.0 默认只接受带标准填充的 Base64。已保存在 DSH 回放记录里的合法 Base64URL 或无填充 Base64 签名，可能在下一次生成请求序列化时被省略。Gemini 的签名是 ProtoJSON bytes；[ProtoJSON](https://protobuf.dev/programming-guides/json/#representation-of-each-type) 接受这两种字符表及有无填充的形式。
 
@@ -19,7 +26,7 @@ pnpm exec vitest run packages/llm/llm-pi-ai/tests/gemini-protocol.spec.ts
 
 此客户端补丁和下方跨模型文字交接补丁用途不同，可分开使用。网关的原生 Express 缺签重试是另一层兜底：仅在上游明确报缺签时触发，并不能恢复 Gemini 的思考状态。
 
-## 可选：给 DSH 客户端打兼容补丁
+## 旧版参考：DSH `4b399c39` 的可选跨模型文字交接
 
 [本地 DSH 源码补丁](deepseek-harness-4b399c39.patch) 只适用于 DSH 上游的 `4b399c39a6d1479cd84ca591b4d7c88e24d38a96`。这是 DSH 客户端补丁，不需要修改网关，不会改动网关的原生协议、模型路径、项目、鉴权、重试或设置。已用真实 DSH AgentLoop、固定 pi-ai 和本地模拟 Gemini 验证，没有在你的 DSH 版本或 Google 线上模型验证。
 

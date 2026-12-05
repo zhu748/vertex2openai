@@ -511,6 +511,9 @@ document.addEventListener('click', (event) => {
       ?.focus({ preventScroll: true });
   }
 });
+function hasModelOverride(model) {
+  return Object.hasOwn(OVERRIDES, model) && !!OVERRIDES[model];
+}
 function modelOwnedFields(model) {
   return model === '__global__' ? GLOBAL_SETTINGS : SAVED_MODEL_OVERRIDES[model] || {};
 }
@@ -733,7 +736,7 @@ async function clearModelOverride() {
   const m = $('model-sel').value;
   if (m === '__global__' || !modelScopeAvailable(m) || m !== renderedModel || MODEL_WRITES.has(m))
     return;
-  if (!OVERRIDES[m]) {
+  if (!hasModelOverride(m)) {
     toast('该模型没有专属参数');
     return;
   }
@@ -768,8 +771,9 @@ function refreshModelSelStars() {
   [...sel.options].forEach((o) => {
     const base = o.value;
     o.textContent =
-      (base === '__global__' ? '＊ 全局默认（对所有模型）' : base + (OVERRIDES[base] ? ' ★' : '')) +
-      (MODEL_DRAFTS.has(base) ? ' · 草稿' : '');
+      (base === '__global__'
+        ? '＊ 全局默认（对所有模型）'
+        : base + (hasModelOverride(base) ? ' ★' : '')) + (MODEL_DRAFTS.has(base) ? ' · 草稿' : '');
   });
   sel.value = cur;
 }
