@@ -473,6 +473,10 @@ def split_giant_chunk_payload(chunk_payload: dict) -> list[dict]:
     return list(iter_giant_chunk_payload(chunk_payload))
 
 
+def _paced_slices(text: str, starts: range, size: int) -> Iterator[str]:
+    return (text[i:i + size] for i in starts)
+
+
 async def _chunk_openai_response_dict_for_sse(
     openai_response_dict: Dict[str, Any],
     response_id_override: Optional[str] = None,
@@ -569,11 +573,13 @@ async def _chunk_openai_response_dict_for_sse(
                     if content_to_chunk
                     else 1
                 )
-                pieces = [
-                    content_to_chunk[i : i + chunk_size]
-                    for i in range(0, len(content_to_chunk), chunk_size)
-                ]
-                multi_frame = len(pieces) > 1
+                starts = range(0, len(content_to_chunk), chunk_size)
+                if type(content_to_chunk) is str and len(content_to_chunk) >= GIANT_CONTENT_SLICE:
+                    # Slow readers need only the current paced slice, not ten large copies.
+                    pieces = _paced_slices(content_to_chunk, starts, chunk_size)
+                else:
+                    pieces = [content_to_chunk[i:i + chunk_size] for i in starts]
+                multi_frame = len(starts) > 1
                 frame_pause = 0.01
             if not content_to_chunk and not reasoning_content:
                 yield _sse({"content": ""})

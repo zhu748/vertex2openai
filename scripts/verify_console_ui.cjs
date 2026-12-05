@@ -173,6 +173,89 @@ async function checkFieldActionFocus(page, origin, savedModel) {
   assert.equal(await page.inputValue('#first_reply_timeout_seconds'), '23');
 }
 
+// Hold delivery, not persistence: both the catalog read and the override receipt
+// come from the fixture server. Other reads must be free to finish first.
+async function withHeldResponse(page, pattern, start, during) {
+  let announce, release;
+  const ready = new Promise(resolve => { announce = resolve; });
+  const resume = new Promise(resolve => { release = resolve; });
+  await page.route(pattern, async route => {
+    const response = await route.fetch();
+    announce(response);
+    await resume;
+    await route.fulfill({response});
+  }, {times: 1});
+  const pending = start();
+  try {
+    const response = await Promise.race([ready, pending.then(() => {
+      throw new Error('Expected a pending request to ' + pattern);
+    })]);
+    assert.equal(response.status(), 200);
+    await during(response);
+  } finally {
+    release();
+    await pending;
+  }
+}
+
+async function checkOrphanDiscardFocus(page, origin, hidden, writes) {
+  const model = 'ordinary-control', sibling = 'gemini-4-carbon';
+  const cap = '#default_max_tokens', reply = '#first_reply_timeout_seconds';
+  const path = '/api/model-overrides/' + model;
+  const reload = () => page.evaluate(() => loadParams());
+  const pick = id => page.selectOption('#model-sel', id);
+  const focus = async id => {
+    const button = page.getByRole('button', {name: '撤销 ' + id + ' 的草稿', exact: true});
+    await button.focus();
+    return button.elementHandle();
+  };
+  const focused = node => node.evaluate(el => el.isConnected && el === document.activeElement);
+  const saved = async () => (await page.request.get(origin + '/api/model-overrides')).json();
+  const before = await saved(), count = writes.length;
+  await pick(model);
+  await page.fill(cap, '71');
+  await page.fill(reply, '17');
+  await pick(sibling);
+  const siblingValue = await page.inputValue(cap);
+  await page.fill(cap, String(Number(siblingValue) + 1));
+  await pick('__global__');
+  hidden.add(model); hidden.add(sibling);
+  await reload();
+  const idle = await focus(sibling);
+  await withHeldResponse(page, '**/api/capabilities', reload, async response => {
+    assert.ok((await response.json()).models.includes(sibling)); // Older list restores it.
+    await reload(); // Newer snapshot still has both drafts unavailable.
+    assert.ok(await focused(idle), 'an unchanged catalog refresh must retain keyboard focus');
+  });
+  assert.ok(await focused(idle), 'the late older catalog must not replace the discard target');
+  await page.keyboard.press('Space');
+  hidden.clear(); await reload();
+  await pick(sibling);
+  assert.equal(await page.inputValue(cap), siblingValue);
+  await pick(model);
+  assert.deepEqual([await page.inputValue(cap), await page.inputValue(reply)], ['71', '17']);
+  assert.equal(writes.length, count, 'keyboard discard is local to the chosen sibling');
+
+  // Exercise the save lifecycle directly; the regular save button locks its
+  // fieldset. Only browser delivery of the genuine two-field POST is delayed.
+  let old;
+  await withHeldResponse(page, '**' + path, () => page.evaluate(() => saveModelOverride()), async response => {
+    assert.deepEqual((await response.json()).saved_override, {default_max_tokens: 71, first_reply_timeout_seconds: 17});
+    await page.fill(cap, '83'); // Newer than the submitted edit.
+    await pick('__global__');
+    hidden.add(model); await reload();
+    old = await focus(model);
+  });
+  const staleConnected = await old.evaluate(el => el.isConnected);
+  await page.keyboard.press('Enter');
+  hidden.clear(); await reload(); await pick(model);
+  assert.deepEqual([staleConnected, await page.inputValue(cap), await page.inputValue(reply)],
+    [false, '83', '17'], 'a stale Enter must not discard the rebased edit');
+  assert.deepEqual(writes.slice(count), [{default_max_tokens: 71, first_reply_timeout_seconds: 17,
+    _expected: {default_max_tokens: {present: false}, first_reply_timeout_seconds: {present: false}}}]);
+  assert.deepEqual(await saved(), {...before, [model]: {default_max_tokens: 71, first_reply_timeout_seconds: 17}});
+}
+
 async function main() {
   const state = await mkdtemp(path.join(tmpdir(), 'vertex-console-ui-'));
   const reservation = http.createServer();
@@ -1708,8 +1791,10 @@ async function main() {
     assert.equal(recovered.status(),200);
     assert.deepEqual(recovered.request().postDataJSON(),{inject_prefill:'restore this draft',_expected:{inject_prefill:{present:false}}});
     await draftPage.waitForFunction(()=>!consoleForms.dirty());
-    await draftPage.close();
     check('手机上可查看并逐个撤销已下架模型的草稿；模型恢复后继续编辑且只写入原作用域');
+    await checkOrphanDiscardFocus(draftPage, origin, orphanModels, configWrites);
+    await draftPage.close();
+    check('下架草稿的键盘焦点在无变更和过期刷新后仍指向原模型，真实保存回执到达后不会撤销新编辑');
 
     // Exercise the real startup/recovery buttons while the initial settings
     // and capability snapshots are delayed. No direct page-state mutation.

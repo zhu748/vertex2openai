@@ -6,7 +6,7 @@ import re
 import anyio
 import console_auth
 from generation_policy import generation_settings_scope
-from request_connection import BodyTooLargeError, ClientConnection, ConnectionReceiver, RETAINED_JSON_READER_DISCONNECT
+from request_connection import BodyTooLargeError, ClientConnection, ConnectionReceiver, LOCAL_DISCONNECT_RESPONSE
 from request_errors import (MAX_GENERATION_BODY_BYTES, MAX_RESPONSES_REQUEST_BYTES, body_too_large_response,
                             declared_body_exceeds, generation_protocol, ingress_error_response)
 from request_ingress import IngressError, IngressReceive, current_ingress, early_generation_auth
@@ -299,10 +299,11 @@ class StatsMiddleware:
                 if message["status"] >= 400:
                     stats.add_error()
                     error_counted = True
-                    # This reader's local disconnect is not an error from the
-                    # independently running generation sharing its trace.
-                    if not (message["status"] == 499 and path == "/v1/chat/completions"
-                            and scope["state"].pop(RETAINED_JSON_READER_DISCONNECT, None) is connection
+                    # An identified local 499 is not a new upstream failure: keep
+                    # the detached Chat producer or the native setup's confirmed cancellation.
+                    if not (message["status"] == 499
+                            and (protocol == "chat" or (protocol == "gemini" and trace.data["outcome"] == "cancelled"))
+                            and scope["state"].pop(LOCAL_DISCONNECT_RESPONSE, None) is connection
                             and connection.disconnected):
                         trace.fail(f"HTTP {message['status']}", message["status"])
             try:

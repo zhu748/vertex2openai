@@ -1,4 +1,5 @@
 import json
+import tracemalloc
 from unittest import IsolatedAsyncioTestCase
 
 from message_processing import GIANT_CONTENT_SLICE, GIANT_CONTENT_THRESHOLD
@@ -40,6 +41,40 @@ class ExposedReasoningSlices(IsolatedAsyncioTestCase):
                 self.assertEqual([p["finish_reason"] for p in parts if p.get("finish_reason")], ["tool_calls"])
                 self.assertEqual([p["logprobs"] for p in parts if "logprobs" in p], [metadata])
                 self.assertEqual(parts[-1]["finish_reason"], "tool_calls")
+
+    async def test_first_ordinary_text_frame_does_not_retain_ten_large_slices(self):
+        text = "中😀" * (GIANT_CONTENT_SLICE // 2)
+        data = {"id": "fixed", "created": 1, "choices": [{"message": {"content": text}}]}
+        frames = _chunk_openai_response_dict_for_sse(data)
+        tracemalloc.start()
+        try:
+            first = await anext(frames)
+            live, _ = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+            await frames.aclose()
+        self.assertLess(live, len(text) * 2)
+        delta = json.loads(first[6:])["choices"][0]["delta"]
+        self.assertEqual(delta, {"role": "assistant", "content": text[: (len(text) + 9) // 10]})
+
+    async def test_custom_slices_still_run_before_any_ordinary_frame(self):
+        visits = []
+
+        class Legacy(str):
+            def __getitem__(self, key):
+                visits.append(key.start)
+                if len(visits) == 2:
+                    raise ValueError("slice error")
+                return super().__getitem__(key)
+
+        frames = _chunk_openai_response_dict_for_sse({
+            "id": "fixed", "created": 1, "choices": [{"message": {"content": Legacy("x" * GIANT_CONTENT_SLICE)}}]})
+        try:
+            with self.assertRaisesRegex(ValueError, "slice error"):
+                await anext(frames)
+        finally:
+            await frames.aclose()
+        self.assertEqual(visits, [0, (GIANT_CONTENT_SLICE + 9) // 10])
 
     def test_short_reasoning_keeps_original_chunk_identity(self):
         small = {"choices": [{"delta": {"role": "assistant", "reasoning_content": "existing"}}]}

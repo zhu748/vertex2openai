@@ -4,13 +4,30 @@ import time
 
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect
+from starlette.responses import JSONResponse
 
 from stream_cleanup import await_owned_close
 
 
-# Private ASGI scope marker, only while dispatching the initial retained JSON
-# reader's own known-disconnected response. Never part of an HTTP message.
-RETAINED_JSON_READER_DISCONNECT = "_retained_json_reader_disconnect"
+# Only during dispatch of the actual response selected for this lost peer.
+LOCAL_DISCONNECT_RESPONSE = "_local_disconnect_response"
+
+
+class LocalDisconnectJSONResponse(JSONResponse):
+    def __init__(self, connection, **options):
+        super().__init__(**options)
+        self.connection = connection
+
+    async def __call__(self, scope, receive, send):
+        state = scope.get("state", {})
+        if self.connection is not None and state.get("client_connection") is self.connection and self.connection.disconnected:
+            state[LOCAL_DISCONNECT_RESPONSE] = self.connection
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                state.pop(LOCAL_DISCONNECT_RESPONSE, None)
+        else:
+            await super().__call__(scope, receive, send)
 
 
 class BodyTooLargeError(HTTPException):

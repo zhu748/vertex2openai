@@ -54,14 +54,14 @@ from admission import GenerationCapacityError, ManagedStreamingResponse
 from auth import get_gemini_auth
 from catalog_availability import CatalogAvailability, NativeMethods
 from catalog_pagination import CatalogPageError, gemini_model_page
-from protocol_errors import NativeAPIError as NativeAPIError, native_error as _native_error
+from protocol_errors import NativeAPIError as NativeAPIError, google_error_body, native_error as _native_error
 from express_fingerprint import sdk_label
 from native_sdk_view import escape_sdk_json
 from logger import stats
 from native_thinking import forced_native_generation, native_generation_fields, rewrite_native_generation
 from model_loader import get_express_models
 from retry_policy import note_retry_deadline
-from request_connection import ClientConnection
+from request_connection import ClientConnection, LocalDisconnectJSONResponse
 from request_errors import MAX_GENERATION_BODY_BYTES, declared_body_exceeds
 from request_tracking import configure as track_configure
 from runtime_state import app_state
@@ -137,7 +137,12 @@ async def _run_direct(request: Request, operation, *, watch_peer: bool = True,
         message = str(exc)
         return _native_error(504, message) if deadline_response is None else deadline_response(message)
     except ClientDisconnect:
-        return _native_error(499, "客户端已断开连接，请求已取消。", "CANCELLED")
+        message = "客户端已断开连接，请求已取消。"
+        # An adapter can raise ClientDisconnect while the actual peer is still live.
+        # A later loss before ASGI dispatch must not reclassify that selected error.
+        if connection is None or not connection.disconnected:
+            return _native_error(499, message, "CANCELLED")
+        return LocalDisconnectJSONResponse(connection, status_code=499, content=google_error_body(499, message))
 
 
 def _direct_sender(request: Request, response):

@@ -5,10 +5,16 @@ import unittest
 from unittest.mock import patch
 
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.requests import ClientDisconnect, Request
 
 from admission import generation_limiter
+from asgi_peer import Peer
 from credential_manager import credential_manager
+from logger import ProxyStats
 from main import app
+from middleware import StatsMiddleware
+from protocol_errors import native_error
+from request_tracking import current_trace, request_registry
 from routes import gemini_native
 from upstreams import cookie_native, native_passthrough
 
@@ -80,10 +86,17 @@ class NativeDisconnectTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result, [{"candidates": []}])
         else:
             self.assertEqual((result["error"]["code"], result["error"]["status"]), (499, "CANCELLED"))
+            trace_id = dict(messages[0]["headers"])[b"x-trace-id"].decode()
+            trace = request_registry.get(trace_id).snapshot()
+            # The ASGI sender may silently discard this local response. Its
+            # status is not evidence that the cancelled upstream returned 499.
+            self.assertEqual((trace["connection"], trace["outcome"], trace.get("error_code"),
+                              trace["http_status"], trace["sent_bytes"]), ("disconnected", "cancelled", None, 499, 0))
 
     async def test_direct_native_disconnect_cancels_operation_and_releases_lease(self):
         for channel, action in (("express", "generateContent"), ("cookie", "generateContent"),
-                                ("express", "countTokens"), ("express", "embedContent")):
+                                ("express", "countTokens"), ("express", "embedContent"),
+                                ("express", "streamGenerateContent"), ("cookie", "streamGenerateContent")):
             with self.subTest(channel=channel, action=action):
                 await self._request(channel=channel, action=action)
 
@@ -91,3 +104,52 @@ class NativeDisconnectTests(unittest.IsolatedAsyncioTestCase):
         for channel in ("express", "cookie"):
             with self.subTest(channel=channel):
                 await self._request(channel=channel, action="streamGenerateContent", stream=True)
+
+    async def test_same_499_without_selected_local_receipt_keeps_failure_even_on_a_gone_peer(self):
+        for source in ("upstream response", "setup exception"):
+            with self.subTest(source=source):
+                await self.check_late_loss(source)
+
+    async def check_late_loss(self, source):
+        path = "/v1beta/models/gemini-2.5-flash:generateContent"
+        peer = Peer(path, payload={}, headers=[(b"x-local-disconnect-response", b"true")])
+        selected, dispatch = asyncio.Event(), asyncio.Event()
+        owner = None
+
+        async def provider_response(scope, receive, send):
+            nonlocal owner
+            await receive()
+            owner = current_trace.get()
+            if source == "setup exception":
+                async def operation():
+                    self.assertFalse(scope["state"]["client_connection"].disconnected)
+                    raise ClientDisconnect()  # adapter signal, not this downstream peer
+
+                response = await gemini_native._run_direct(Request(scope, receive), operation)
+            else:
+                response = native_error(499, "客户端已断开连接，请求已取消。")
+            selected.set()
+            await dispatch.wait()
+            await response(scope, receive, send)
+
+        counter = ProxyStats()
+        app = StatsMiddleware(provider_response, counter)
+        sends = []
+
+        async def send(message):
+            sends.append(message)
+
+        task = asyncio.create_task(app(peer.scope, peer.receive, send))
+        try:
+            await asyncio.wait_for(selected.wait(), 1)
+            await peer.drop()
+            await asyncio.wait_for(peer.scope["state"]["client_connection"].event.wait(), 1)
+            self.assertEqual(owner.snapshot()["outcome"], "cancelled")
+        finally:
+            dispatch.set()
+            await asyncio.wait_for(task, 1)
+        result = owner.snapshot()
+        self.assertEqual((result["connection"], result["http_status"], result["outcome"],
+                          result["error_code"], result["sent_bytes"]), ("disconnected", 499, "error", 499, 0))
+        self.assertEqual(counter.get_json_stats()["error"], 1)
+        self.assertEqual(json.loads(sends[-1]["body"])["error"]["status"], "CANCELLED")

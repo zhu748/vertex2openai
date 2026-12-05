@@ -251,6 +251,17 @@ function renderOrphanedModelDrafts() {
   $('orphaned-model-draft-status').textContent = models.some(modelScopeAvailable)
     ? `${models.length} 个暂不可编辑的模型草稿`
     : `${models.length} 个暂不在模型列表中的草稿`;
+  // A receipt for this model can rebase or remove pending edits in place while
+  // the model is unavailable. Never retain its discard action across that write.
+  if (
+    models.length === list.children.length &&
+    models.every(
+      (model, index) =>
+        !MODEL_WRITES.has(model) &&
+        list.children[index].querySelector('button')?.dataset.discardOrphanModel === model
+    )
+  )
+    return;
   list.replaceChildren(
     ...models.map((model) => {
       const item = document.createElement('li');
