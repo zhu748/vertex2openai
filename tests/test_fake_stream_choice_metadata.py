@@ -1,10 +1,12 @@
 """Fake SSE must expose the same per-choice OpenAI metadata as buffered delivery."""
 import json
+import tracemalloc
 from unittest import mock
 
 from google.genai import types
 
-from test_req_round15_contracts import Round15Harness, chunks, request
+from test_req_round15_contracts import Round15Harness, chunks, request, response
+from upstreams import express_pipeline
 from upstreams.express_response import _chunk_openai_response_dict_for_sse
 
 
@@ -54,3 +56,41 @@ class FakeChoiceMetadataTests(Round15Harness):
         self.assertEqual([index for index, _ in calls], [0, 0])
         self.assertEqual([tc["id"] for _, tc in calls if "id" in tc], ["once"])
         self.assertFalse(any("logprobs" in c for c in frames))
+
+    async def test_done_check_does_not_duplicate_json_or_change_control_frames(self):
+        big = 'data: {"text":"' + "中😀" * 65536 + ' data: [DONE]"}\n\n'
+        legacy = "\u2028data: [DONE]\r\n"
+
+        class Custom(str):
+            # A producer may supply a legacy str subclass whose strip is authoritative.
+            def strip(self):
+                return "data: [DONE]"
+
+        custom = Custom("data: {not-a-done-frame")
+        async def frames(**kwargs):
+            for frame in ("warmup", big, legacy, custom):
+                yield frame
+
+        self.enterContext(mock.patch.object(express_pipeline, "_chunk_openai_response_dict_for_sse", frames))
+        accepted = self.enterContext(mock.patch.object(express_pipeline, "note_accepted_destination"))
+        stream = express_pipeline._fake_stream_response_frames(
+            response(types.Part(text="fixture")), request(stream=True, stream_options={"include_usage": True}),
+            prefill_text="", text_transport=None, fake_stream_started=0)
+        self.addAsyncCleanup(stream.aclose)
+        self.assertEqual(await anext(stream), "warmup")
+        tracing = tracemalloc.is_tracing()
+        if not tracing:
+            tracemalloc.start()
+        try:
+            self.assertIs(await anext(stream), big)
+            if not tracing:
+                self.assertLess(tracemalloc.get_traced_memory()[1], len(big))
+        finally:
+            if not tracing:
+                tracemalloc.stop()
+        self.assertEqual(accepted.call_count, 0)
+        for i, marker in enumerate((legacy, custom), 1):
+            self.assertIn("usage", json.loads((await anext(stream))[6:]))
+            self.assertIs(await anext(stream), marker)
+            self.assertEqual(accepted.call_count, i)
+        self.assertIsNone(await anext(stream, None))

@@ -20,7 +20,7 @@ from response_validation import IncompleteResponseError, MAX_TOOL_CALLS
 from schema_validation import SchemaValidationError, validate_tool_strict
 from signature_origin import responses_item_token, responses_item_witness
 from thought_signatures import google_metadata, ordinary_signature, signature_from_extra
-from tool_arguments import parse_tool_arguments
+from tool_arguments import parse_tool_arguments, plain_argument_is_blank
 from tool_policy import has_search_suffix
 
 
@@ -289,7 +289,7 @@ class _History:
                 _field_error(f"{param}.call_id", "duplicate ID or too many calls in this batch")
             name = _name(item.get("name"), f"{param}.name")
             arguments = _text(item.get("arguments"), f"{param}.arguments", nonempty=True)
-            if not arguments.strip():
+            if (plain_argument_is_blank(arguments) if type(arguments) is str else not arguments.strip()):
                 _field_error(f"{param}.arguments", "must contain a JSON object")
             parse_tool_arguments(arguments, label=f"{param}.arguments")
             call = {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
@@ -570,7 +570,8 @@ def completion_to_response(completion, base):
                 call_id = _text(call["id"], "call_id", nonempty=True, maximum=_MAX_ID)
                 name = _name(call["function"]["name"], "name")
                 arguments = _text(call["function"]["arguments"], "arguments", nonempty=True)
-                if call_id in ids or name not in names or not arguments.strip():
+                if (call_id in ids or name not in names or (
+                        plain_argument_is_blank(arguments) if type(arguments) is str else not arguments.strip())):
                     raise ValueError()
                 parse_tool_arguments(arguments)
                 extra = _call_extra(call, "function_call")

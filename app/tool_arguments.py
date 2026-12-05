@@ -6,9 +6,15 @@ import re
 from schema_validation import SchemaValidationError
 
 
+def plain_argument_is_blank(text: str) -> bool:
+    """For an exact str, test strip()'s blankness without copying padded JSON."""
+    return not text or text.isspace()
+
+
 def parse_tool_arguments(value, *, label="tool arguments") -> dict:
     """Missing/empty arguments mean {}; malformed input must never become {}."""
-    if value is None or (isinstance(value, str) and not value.strip()):
+    if value is None or (isinstance(value, str) and (
+            plain_argument_is_blank(value) if type(value) is str else not value.strip())):
         return {}
     try:
         parsed = json.loads(value) if isinstance(value, str) else value

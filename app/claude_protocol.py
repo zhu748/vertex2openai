@@ -45,7 +45,7 @@ from model_capabilities import split_model_alias
 from model_resource import model_id_for_policy
 from models import OpenAIMessage, OpenAIRequest
 from protocol_errors import anthropic_error_type as anthropic_error_type, new_request_id as new_request_id
-from tool_arguments import parse_tool_arguments
+from tool_arguments import parse_tool_arguments, plain_argument_is_blank
 from tool_policy import validate_model_tool_choice
 from response_validation import IncompleteResponseError
 from thought_signatures import google_metadata, has_partial_projection, ordinary_part_metadata
@@ -1147,7 +1147,7 @@ class ClaudeStreamState:
             for index, call in enumerate(delta["tool_calls"]):
                 ident, raw = call["id"], call["function"]["arguments"]
                 if (type(call.get("index")) is not int or call["index"] != index or not ident.strip()
-                        or ident in seen or not raw.strip()):
+                        or ident in seen or (plain_argument_is_blank(raw) if type(raw) is str else not raw.strip())):
                     raise IncompleteResponseError("上游已完成的工具调用缺少唯一 ID 或完整参数。")
                 seen.add(ident)
                 tool = _tool_use_block(call)  # Validate the whole batch before any tool_use.

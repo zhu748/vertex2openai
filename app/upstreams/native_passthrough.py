@@ -355,9 +355,9 @@ async def _passthrough_request_impl(fastapi_request: Request, model: str, action
     last_error_status = 502
     last_error_headers: dict[str, str] = {}
     is_stream = action == "streamGenerateContent"
-    # query 在整个请求生命周期不变：提前解析一次，重试循环里
-    # 三处分支不再重复 parse_qs 同一字符串。
-    is_sse_request = "sse" in parse_qs(query).get("alt", [])
+    # Only streamed bodies use alt negotiation. The route passes a plain
+    # normalized string; leave nonstandard standalone inputs on their old path.
+    is_sse_request = False if is_stream is False and type(query) is str else "sse" in parse_qs(query).get("alt", [])
     retry_max, backoff_seconds, jitter_seconds = get_retry_settings()
     # Pin the committed location once across retries. Path resolution uses
     # only this setting from the snapshot and still selects each Key's project.

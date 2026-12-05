@@ -99,6 +99,31 @@ async function main(beforeBootstrap){
   assert.equal(el('key-0').type,'password');
   check('Navigation, initial clean state, account masking/collapse, recent metrics');
 
+  {
+   const newest=['http://one.invalid:81','https://two.invalid:82'], older=['http://old.invalid:83'];
+   const draft='http://draft.invalid:84', saved=settings.proxy_urls;
+   const normalize=w.proxyDraft, normalized=[];
+   // Count the GET's raw list, not the textarea strings used by draft comparisons.
+   w.proxyDraft=value=>{
+    if(Array.isArray(value)&&(value[0]===newest[0]||value[0]===older[0]))normalized.push([...value]);
+    return normalize(value);
+   };
+   const view=()=>[el('proxy-input').value,el('proxy-status').textContent,el('proxy-draft-state').classList.contains('hidden')];
+   try{
+    settings.proxy_urls=older;
+    const release=holdConfigRead('/api/settings'), pending=w.loadParams();
+    settings.proxy_urls=newest;await w.loadParams();
+    assert.deepEqual(view(),[newest.join('\n'),'已配置 2 条',true]);
+    edit('proxy-input',draft);
+    release();await pending;
+    assert.deepEqual(view(),[draft,'已配置 2 条',false]);
+    assert.deepEqual(normalized,[newest],'normalize the accepted proxy list once and ignore the obsolete list');
+   }finally{
+    w.proxyDraft=normalize;settings.proxy_urls=saved;w.consoleForms.discard('proxy');await w.loadParams();
+   }
+   check('An accepted proxy list fills the textarea and badge in one pass; an older GET cannot replace a newer draft');
+  }
+
   w.switchTab('logs');
   const logSource=eventSources.find(source=>source.url==='/stream-logs');
   const logwin=el('logwin');let logScrollReads=0;

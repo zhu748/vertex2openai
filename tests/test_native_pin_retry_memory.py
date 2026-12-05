@@ -48,6 +48,28 @@ class NativePinRetryMemoryTests(NativeSDKHarness):
         self.addAsyncCleanup(self.store.aclose)
         self.enterContext(patch.object(native_passthrough, "resumable_store", self.store))
 
+    async def test_only_streams_negotiate_format_but_every_retry_forwards_the_query(self):
+        original = "fields=a%2Fb&alt=sse&fields=p%20q&alt="
+        for action, reply in (("countTokens", b'{"totalTokens":3}'),
+                              ("embedContent", b'{"embedding":{"values":[0.5]}}'),
+                              ("generateContent", GOOD), ("streamGenerateContent", SSE)):
+            with self.subTest(action=action):
+                stream = action == "streamGenerateContent"
+
+                def provider(request, attempt):
+                    if attempt == 1:
+                        return respond(429, QUOTA, headers={"retry-after": "0"})[0]
+                    return respond(200, reply, media="text/event-stream" if stream else "application/json")[0]
+
+                with patch.object(native_passthrough, "parse_qs", wraps=native_passthrough.parse_qs) as parse:
+                    async with self.provider(provider, retries=(1, 0, 0)) as requests:
+                        result = await self.client.post(f"{PATH}:{action}?{original}", content=RAW,
+                                                        headers={"content-type": "application/json", "x-resumable": "false"})
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual([(r.url.query, r.content) for r in requests], [(original.encode(), RAW)] * 2)
+                self.assertIn(result.content, DIRECT_SSE if stream else (reply,))
+                self.assertEqual(parse.call_count, int(stream))
+
     async def test_rotations_skip_only_a_previously_rejected_credential_and_pin(self):
         modes = (("json", ":generateContent", GOOD, "application/json"),
                  ("array", ":streamGenerateContent", b"[" + GOOD + b"]", "application/json"),

@@ -367,7 +367,10 @@ async def _fake_stream_response_frames(
     else:
         frames = _chunk_openai_response_dict_for_sse(openai_response_dict=openai_response_dict)
     async for chunk_sse in frames:
-        if chunk_sse.strip() == DONE_FRAME.strip():
+        # Canonical JSON object frames cannot be a DONE token. Avoid stripping
+        # (and copying) large frames; retain legacy matching for other spellings/types.
+        if (not (type(chunk_sse) is str and chunk_sse.startswith("data: {"))
+                and chunk_sse.strip() == DONE_FRAME.strip()):
             if wants_usage(request_obj):
                 yield make_usage_chunk(
                     openai_response_dict["id"],

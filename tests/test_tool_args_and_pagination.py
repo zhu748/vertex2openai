@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 import io
+import sys
 import threading
 import unittest
 from unittest import mock
@@ -14,10 +15,33 @@ import image_processing
 import request_tracking
 from express_key_manager import ExpressKeyManager
 from response_validation import IncompleteResponseError
+from schema_validation import SchemaValidationError
+from tool_arguments import parse_tool_arguments
 from tool_stream import _Arguments
 
 
 class ToolArgumentsTests(unittest.TestCase):
+    def test_blank_check_does_not_change_json_whitespace_or_subclass_dispatch(self):
+        for blank in ("", " \t\r\n", "\u00a0\u2003", "\x1c\x1f"):
+            self.assertEqual(parse_tool_arguments(blank), {})
+        self.assertEqual(parse_tool_arguments(' \n{"label":"  中  "}\t'), {"label": "  中  "})
+        for invalid in ('\u00a0{"label":1}', '{"label":1}\u2003', "[]", "{"):
+            with self.subTest(invalid=invalid), self.assertRaises(SchemaValidationError):
+                parse_tool_arguments(invalid)
+
+        callers = []
+
+        class Arguments(str):
+            def strip(self):
+                callers.append(sys._getframe(1).f_code)
+                return ""
+
+            def isspace(self):
+                raise AssertionError("do not dispatch isspace on custom strings")
+
+        self.assertEqual(parse_tool_arguments(Arguments("not JSON")), {})
+        self.assertEqual(callers, [parse_tool_arguments.__code__])
+
     def test_graphql_null_oneof_defaults_do_not_conflict_with_real_value(self):
         for field, value in (("stringValue", "text"), ("numberValue", 0), ("boolValue", False), ("nullValue", "NULL_VALUE")):
             with self.subTest(field=field):

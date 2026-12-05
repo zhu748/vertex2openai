@@ -164,8 +164,9 @@ async function loadParams() {
     ].forEach((k) => setV(k, s[k]));
     setV('credential-strategy', s.roundrobin ? 'roundrobin' : 'random');
     // 出站代理：回填输入框并刷新状态徽标
-    setV('proxy-input', proxyDraft(s.proxy_urls ?? s.proxy_url).join('\n'));
-    updateProxyPill(proxyDraft(s.proxy_urls ?? s.proxy_url).length);
+    const proxies = proxyDraft(s.proxy_urls ?? s.proxy_url);
+    setV('proxy-input', proxies.join('\n'));
+    updateProxyPill(proxies.length);
     updateProxyDraft();
     // Cookie 通道指纹伪装：回填下拉框并刷新徽标
     setV('cookie-impersonate', s.cookie_impersonate || 'chrome');
