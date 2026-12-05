@@ -133,7 +133,13 @@ def _argument_tag_bytes(raw, budget):
         parsed = json.loads(raw)
     else:
         encoded = budget.encode(raw, _MAX_ARGS_BYTES)
-        parsed, raw_size = json.loads(encoded if encoded.strip() else b"{}"), len(encoded)
+        # The byte decoder, not Unicode string blankness, defines this proof.
+        # Test exact bytes without copying padded JSON just to check its truth.
+        if type(encoded) is bytes:
+            parsed = json.loads(b"{}" if not encoded or encoded.isspace() else encoded)
+        else:
+            parsed = json.loads(encoded if encoded.strip() else b"{}")
+        raw_size = len(encoded)
     if not isinstance(parsed, dict):
         raise _Unsupported
     canonical = _encode(parsed)

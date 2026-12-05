@@ -194,15 +194,24 @@ def _sse_frame_kind(frame: str) -> tuple[str, Optional[int]]:
     """
     if isinstance(frame, (bytes, bytearray)):
         frame = frame.decode("utf-8", "replace")
-    stripped = frame.strip()
-    if not stripped.startswith("data:"):
-        comments_only = all(not line or line.startswith(":") for line in stripped.splitlines())
-        return ("keepalive" if comments_only else "other", None)
-    payload_text = stripped[len("data:"):].strip()
-    if payload_text == "[DONE]":
-        return ("done", None)
-    if _CONTENT_FRAME_RE.search(payload_text):
-        return ("content", None)
+    if (type(frame) is str and len(frame) >= 64 * 1024
+            and frame.startswith("data: {") and frame.endswith("}\n\n")):
+        # For this exact spelling, the legacy stripped payload is [6:-2].
+        # Search the original range before copying a potentially large frame.
+        end = len(frame) - 2
+        if _CONTENT_FRAME_RE.search(frame, 6, end):
+            return ("content", None)
+        payload_text = frame[6:end]
+    else:
+        stripped = frame.strip()
+        if not stripped.startswith("data:"):
+            comments_only = all(not line or line.startswith(":") for line in stripped.splitlines())
+            return ("keepalive" if comments_only else "other", None)
+        payload_text = stripped[len("data:"):].strip()
+        if payload_text == "[DONE]":
+            return ("done", None)
+        if _CONTENT_FRAME_RE.search(payload_text):
+            return ("content", None)
     if '"error"' not in payload_text and '"choices"' not in payload_text:
         # 无错误负载也无 choices 结构（如纯 usage 帧）：不可能是
         # error/content/finish，直接归 other，省一次完整反序列化。

@@ -82,7 +82,7 @@
           project_id: projectFromInput(row.querySelector('.k-project').value),
           note: row.querySelector('.k-note').value.trim(),
           enabled: row.querySelector('.k-enabled').checked,
-          proxies: proxyDraft(row.querySelector('.k-proxy').value),
+          proxies: row.querySelector('.k-proxy').value,
           proxy_fallback: row.querySelector('.k-fallback').checked
         }))
       );

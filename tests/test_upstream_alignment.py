@@ -10,6 +10,7 @@ import asyncio
 import json
 import sys
 import time
+import tracemalloc
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -232,6 +233,30 @@ class RetryFactoryErrorPropagationTests(unittest.TestCase):
 
 class SSEFrameKindTests(unittest.TestCase):
     """_sse_frame_kind：帧分类是跨通道兜底切换安全线的基础。"""
+
+    def test_large_canonical_content_is_classified_without_copying_the_frame(self):
+        text = "中😀" * 49152
+        frame = "data: " + json.dumps({"choices": [{"delta": {"content": text}}]}, ensure_ascii=False) + "\n\n"
+        tracing = tracemalloc.is_tracing()
+        if not tracing:
+            tracemalloc.start()
+        try:
+            self.assertEqual(chat_api._sse_frame_kind(frame), ("content", None))
+            if not tracing:
+                self.assertLess(tracemalloc.get_traced_memory()[1], len(frame))
+        finally:
+            if not tracing:
+                tracemalloc.stop()
+        # A large uncommitted provider error still owns status and Retry-After.
+        err = {"error": {"message": text, "code": 429, "retry_after": "60"}}
+        self.assertEqual(chat_api._sse_frame_kind("data: " + json.dumps(err, ensure_ascii=False) + "\n\n"),
+                         ("advisory_error", 429))
+
+        class ProducerText(str):
+            def strip(self):
+                return "data: [DONE]"
+
+        self.assertEqual(chat_api._sse_frame_kind(ProducerText(frame)), ("done", None))
 
     def test_keepalive_comment_and_data_frames(self):
         self.assertEqual(chat_api._sse_frame_kind(": keep-alive\n\n")[0], "keepalive")

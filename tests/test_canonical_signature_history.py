@@ -198,3 +198,53 @@ def test_argument_proof_keeps_original_byte_decoder_for_alternate_encodings():
         expected = origin._encode(parsed)
         assert origin._argument_tag_bytes(value, budget) == expected
         assert before - budget.remaining == max(len(value.encode()), len(expected))
+
+
+def test_padded_byte_proof_checks_blankness_without_staging_a_second_argument(monkeypatch):
+    import tracemalloc
+
+    text = ' \n{"note":"' + 'x' * 96000 + '"}\t'
+    raw = text.encode()
+    captured = []
+    budget = origin._Budget()
+
+    # This isolates the blankness test from UTF-8 encoding and JSON parsing.
+    def encoded(value, maximum):
+        assert value is text and len(raw) <= maximum
+        budget.consume(len(raw))
+        return raw
+
+    def loads(value):
+        captured.append((value is raw, tracemalloc.get_traced_memory()[1] - reference))
+        return {"note": "known"}
+
+    monkeypatch.setattr(budget, "encode", encoded)
+    monkeypatch.setattr(origin.json, "loads", loads)
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        reference = tracemalloc.get_traced_memory()[0]
+        tracemalloc.reset_peak()
+        assert origin._argument_tag_bytes(text, budget) == b'{"note":"known"}'
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+    assert budget.remaining == origin._MAX_TEXT - len(raw)
+    [(kept_input, staged)] = captured
+    assert kept_input and staged < len(raw) // 2
+
+
+@pytest.mark.parametrize(("text", "charged"), [("", 2), ("\r\n\t", 3), ("\v\f", 2)])
+def test_blank_byte_proof_preserves_original_budget(text, charged):
+    budget = origin._Budget()
+    assert origin._argument_tag_bytes(text, budget) == b"{}"
+    assert budget.remaining == origin._MAX_TEXT - charged
+
+
+@pytest.mark.parametrize("text", ["\x1e", "\u2003", "\u200b", "\r\u2003\n", "\t\u2003{}"])
+def test_proof_never_promotes_unicode_only_blankness(text):
+    budget = origin._Budget()
+    with pytest.raises(json.JSONDecodeError):
+        origin._argument_tag_bytes(text, budget)
+    assert budget.remaining == origin._MAX_TEXT - len(text.encode())

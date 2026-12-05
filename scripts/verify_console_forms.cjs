@@ -1155,6 +1155,35 @@ async function main(beforeBootstrap){
    check('Different configuration datasets arbitrate overlapping GETs independently; a failed newer settings read does not poison the model list');
   }
 
+  {
+   const proxies=['http://first.invalid:81','http://second.invalid:82'];
+   const row={key:'fixture-proxy-draft',project_id:'',note:'before',enabled:true,proxy_fallback:true,proxies};
+   transport=(target,opts)=>{
+    if(target.pathname!=='/api/express-keys')return;
+    return Response.json(opts.method==='POST'
+     ? {keys:JSON.parse(opts.body).keys,revision:'r2'} : {keys:[row],revision:'r1'});
+   };
+   await w.loadExpressKeys();
+   edit('key-note-0','after');
+   const normalize=w.proxyDraft, fresh=new WeakSet();
+   // Detect re-normalizing a result from the textarea, not normalization of saved server arrays.
+   w.proxyDraft=value=>{
+    assert(!fresh.has(value),'do not copy a freshly normalized proxy list');
+    const result=normalize(value);
+    if(typeof value==='string'&&value===proxies.join('\n'))fresh.add(result);
+    return result;
+   };
+   try{
+    const read=()=>w.consoleForms.capture().keys.find(field=>field.id==='key-0-proxies').value;
+    const first=read();assert(fresh.has(first));first.pop();assert.deepEqual([...read()],proxies);
+    w.consoleForms.discard('keys');assert.equal(el('key-note-0').value,'before');
+    edit('key-note-0','after');await w.saveExpressKeys();
+    const post=requests.filter(r=>r.path==='/api/express-keys'&&r.method==='POST').at(-1);
+    assert.deepEqual(post.body,{keys:[{...row,note:'after',proxy:proxies[0]}],revision:'r1'});
+   }finally{w.proxyDraft=normalize;transport=null;}
+   check('Express draft reads normalize each proxy list once, isolate captures and preserve undo and the revisioned save');
+  }
+
   console.log(`${passed} groups of console DOM checks passed. Layout requires the browser suite.`);
  }finally{dom.window.close();}
 }
