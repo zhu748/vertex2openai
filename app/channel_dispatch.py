@@ -316,34 +316,32 @@ async def _stream_with_fallback_frames(
     close_primary = close_primary or _stream_closer(primary_response)
     try:
         async for frame in primary_response.body_iterator:
-            if committed:
+            if not committed:
+                kind, code = _sse_frame_kind(frame)
+                if kind == "error" and _fallback_eligible_code(code if code is not None else 502):
+                    pending_error_frame = frame
+                    pending_error_code = code if code is not None else 502
+                    del frame
+                    break  # close the losing attempt; never read or forward its trailers
+                if kind in ("other", "finish"):
+                    # Stage this response's role, usage and signatures until its winner is known.
+                    remaining = _FALLBACK_PREFIX_MAX_BYTES - prefix_bytes
+                    if len(prefix) < _FALLBACK_PREFIX_MAX_FRAMES and len(frame) <= remaining:
+                        size = (len(frame.encode("utf-8"))
+                                if isinstance(frame, str) and not frame.isascii() else len(frame))
+                        if size <= remaining:
+                            prefix.append(frame)
+                            prefix_bytes += size
+                            continue
+                if kind != "keepalive":
+                    # A full buffer commits instead of dropping previously staged data.
+                    committed = True
+                    while prefix:
+                        yield prefix.popleft()
+            try:
                 yield frame
-                continue
-            kind, code = _sse_frame_kind(frame)
-            if kind == "keepalive":
-                yield frame
-                continue
-            if kind == "error" and _fallback_eligible_code(code if code is not None else 502):
-                pending_error_frame = frame
-                pending_error_code = code if code is not None else 502
-                break  # close the losing attempt; never read or forward its trailers
-            if kind in ("other", "finish"):
-                # Even without text, role, usage and opaque signatures carry this
-                # response's identity. Do not mix them into a winning standby response.
-                remaining = _FALLBACK_PREFIX_MAX_BYTES - prefix_bytes
-                if len(prefix) < _FALLBACK_PREFIX_MAX_FRAMES and len(frame) <= remaining:
-                    size = (len(frame.encode("utf-8"))
-                            if isinstance(frame, str) and not frame.isascii() else len(frame))
-                    if size <= remaining:
-                        prefix.append(frame)
-                        prefix_bytes += size
-                        continue
-            # Content, a terminal/advisory, or a full staging buffer commits
-            # the primary. A full buffer is not permission to drop signed data.
-            committed = True
-            while prefix:
-                yield prefix.popleft()
-            yield frame
+            finally:
+                del frame  # next provider pull or physical close can remain pending
         else:
             # Preserve a metadata-only response when the producer ends normally.
             while prefix:
@@ -369,9 +367,14 @@ async def _stream_with_fallback_frames(
         f"流式失败（HTTP {pending_error_code}）且尚未输出内容", deadline,
         record_failure=record_failure)
     if isinstance(alt, StreamingResponse):
+        # A selected stream never replays the primary error, even if it fails later.
+        del pending_error_frame
         try:
             async for frame in alt.body_iterator:
-                yield frame
+                try:
+                    yield frame
+                finally:
+                    del frame
         finally:
             # Managed transports can own more than their iterator (also when
             # cancelled before the first token). Hold this generation until both close.
@@ -728,7 +731,10 @@ async def _dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Reques
                     adopted = True
                     try:
                         async for frame in result.body_iterator:
-                            yield frame
+                            try:
+                                yield frame
+                            finally:
+                                del frame
                     finally:
                         # The result may be a *different* upstream response than
                         # setup.result(). async for alone does not close its owner.

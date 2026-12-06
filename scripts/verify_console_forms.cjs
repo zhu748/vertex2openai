@@ -508,6 +508,20 @@ async function main(beforeBootstrap){
   w.consoleForms.discard('keys');assert.equal(el('key-note-0').value,'主账号');
   edit('keys-search','missing');assert.equal(el('keys-list').firstElementChild.hidden,true);
   edit('keys-search','');assert.equal(el('keys-list').firstElementChild.hidden,false);
+  for(const [kind,prefix] of [['keys','k'],['cookies','c']]){
+   const row=el(kind+'-list').firstElementChild,note=row.querySelector('.'+prefix+'-note');
+   const nativeValue=Object.getOwnPropertyDescriptor(w.HTMLInputElement.prototype,'value').get;
+   let reads=0;
+   Object.defineProperty(note,'value',{configurable:true,get(){reads++;return nativeValue.call(this);}});
+   try{
+    el(kind+'-search').value='  ';el(kind+'-filter').value='disabled';
+    w.consoleForms.filterAccounts(kind);assert(row.hidden);assert.equal(reads,0);
+    el(kind+'-filter').value='all';w.consoleForms.filterAccounts(kind);
+    assert(!row.hidden);assert.equal(reads,0);assert.equal(el(kind+'-visible').textContent,'显示 1 / 1 个');
+    el(kind+'-search').value=nativeValue.call(note);w.consoleForms.filterAccounts(kind);
+    assert(!row.hidden);assert(reads>0);
+   }finally{delete note.value;el(kind+'-search').value='';w.consoleForms.filterAccounts(kind);}
+  }
   w.addKeyRow();assert.equal(el('keys-list').lastElementChild.querySelector('details').open,true);
   w.consoleForms.discard('keys');assert.equal(el('keys-list').children.length,1);
   edit('credential-strategy','roundrobin');await tick();assert.equal(settings.roundrobin,true);assert.equal(w.consoleForms.dirty(),false);

@@ -243,10 +243,10 @@ def _claude_stream_response(response: StreamingResponse, display_model: str, *,
 
     async def _bytes_source():
         async for chunk in upstream_iterator:
-            if isinstance(chunk, str):
-                yield chunk.encode("utf-8")
-            else:
-                yield chunk
+            try:
+                yield chunk.encode("utf-8") if isinstance(chunk, str) else chunk
+            finally:
+                del chunk  # the framing reader may wait indefinitely for the next chunk
 
     # Text retains the existing 128-frame read-ahead, while image slices have
     # a 2 MiB byte budget (128 x 256 KiB would otherwise retain 32 MiB).
