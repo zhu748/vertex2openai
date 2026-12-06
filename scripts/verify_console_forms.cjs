@@ -60,7 +60,7 @@ async function main(beforeBootstrap){
    const results=cookies.filter(rec=>rec.enabled!==false&&(!body.id||rec.id===body.id)).map(rec=>({id:rec.id,label:rec.note,status:'unchanged',changed:[],detail:'无新令牌 <img src=x onerror="window.refreshInjected=true">'}));
    result={results,total:results.length,refreshed:0,unchanged:results.length,errors:0};
   }
-  else if(target.pathname==='/api/stats')result={total:3,success:1,error:1,retries:0,requests:summary,prompt_tokens:100,completion_tokens:200,uptime:50};
+  else if(target.pathname==='/api/console/overview')result={total:3,success:1,error:1,retries:0,requests:summary,prompt_tokens:100,completion_tokens:200,uptime:50};
   else if(target.pathname==='/api/recent-metrics')result={sample_count:3,success:1,error:1,active:1,reply_samples:2,first_reply_p50_ms:100,first_reply_p95_ms:900,channels:{express:{success:1,error:1,active:1}}};
   else if(target.pathname==='/api/requests'){
    const offset=Number(target.searchParams.get('offset')||0),limit=Number(target.searchParams.get('limit')||25);
@@ -93,7 +93,7 @@ async function main(beforeBootstrap){
   if(verifyBootstrap){await verifyBootstrap();assert.deepEqual(errors,[]);return;}
   assert.equal(w.consoleForms.dirty(),false);
   assert.equal(el('recent-rate').textContent,'50.0%');
-  assert.equal(el('runtime-save-bar').closest('[role=tabpanel]').id,'view-runtime');
+  assert.equal(el('runtime-save-bar').closest('[role=tabpanel]').id,'paramsSubGlobal');
   assert.equal(el('roundrobin'),null);
   assert.equal(el('keys-list').querySelector('details').open,false);
   assert.equal(el('key-0').type,'password');
@@ -212,12 +212,12 @@ async function main(beforeBootstrap){
   for(const link of d.querySelectorAll('.settings-jump a')){
    w.history.replaceState(null,'',link.href);w.navigateHash();
    const panel=el(link.hash.slice(1)).closest('.view');
-   assert.equal(panel.classList.contains('hidden'),false);assert.equal(el('mobile-nav').value,panel.id.slice(5));
+   assert.equal(panel.classList.contains('hidden'),false);assert.equal(d.body.dataset.view,panel.id.slice(5));
   }
   w.switchTab('params');w.scrollTo({top:420});w.switchTab('runtime');w.scrollTo({top:180});
   w.switchTab('params');assert.equal(w.scrollY,420);w.switchTab('runtime');assert.equal(w.scrollY,180);
-  w.history.replaceState(null,'','#main-content');w.navigateHash();assert.equal(el('mobile-nav').value,'runtime');
-  w.history.replaceState(null,'','#global-settings');w.navigateHash();assert.equal(el('mobile-nav').value,'runtime');
+  w.history.replaceState(null,'','#main-content');w.navigateHash();assert.equal(d.body.dataset.view,'runtime');
+  w.history.replaceState(null,'','#global-settings');w.navigateHash();assert.equal(d.body.dataset.view,'runtime');
   await tick();
   check('Section deep links, mobile navigation, page scroll restoration and skip link');
 

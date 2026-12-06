@@ -229,6 +229,10 @@ async def lifespan(app: FastAPI):
         start_background_task(cookie_refresh.refresh_loop())
     except Exception as e:
         print(f"⚠️ [Cookie 续期] 后台任务启动失败（不影响服务）：{type(e).__name__} - {e}")
+    from console_history import history
+    from request_tracking import request_registry
+    await history.start()
+    request_registry.on_completed = history.submit
     try:
         yield
     finally:
@@ -246,6 +250,8 @@ async def lifespan(app: FastAPI):
             if not any(not t.done() for t in _background_tasks):
                 break
         await resumable_store.aclose()
+        request_registry.on_completed = None
+        await history.stop()
         await keepalive_service.stop()
         await close_models_refresh()
         await close_all_clients()

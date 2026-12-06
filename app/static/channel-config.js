@@ -168,9 +168,10 @@
       (rec, index) => `
     <div class="key-card cookie-card" data-cookie-index="${index}">
       <div class="key-head"><div class="key-title"><span class="pill pill-accent">Cookie ${index + 1}</span>
-        <span class="pill">${rec.cookie_configured ? '已保存 Cookie' : '待填写 Cookie'}</span>${cookieHealthPill(rec)}</div>
+        <span class="pill">${rec.cookie_configured ? '已保存 Cookie' : '待填写 Cookie'}</span>${cookieHealthPill(rec)}${credentialLabActions(rec.lab_target)}</div>
         <div class="key-actions"><label><input type="checkbox" class="c-enabled" ${rec.enabled === false ? '' : 'checked'} aria-label="启用 Cookie ${index + 1}">启用</label>
           <button type="button" ${rec.enabled === false ? 'disabled title="启用并保存账号后可测试"' : rec.id ? '' : 'disabled title="保存账号后可测试"'} onclick="runAction(this,()=>testCookieAccount(${index}))">测试会话</button>
+          ${credentialLabButton(rec.lab_target)}
           <button type="button" ${rec.enabled === false ? 'disabled title="启用并保存账号后可刷新"' : ''} onclick="runAction(this,()=>refreshCookies(${index}))">立即刷新</button>
           <button type="button" class="danger" onclick="removeCookieAccount(${index})" aria-label="删除 Cookie ${index + 1}">删除</button></div></div>
       <div class="key-fields">
@@ -188,6 +189,7 @@
     [...$('cookies-list').children].forEach((row, index) =>
       cookieSecretControls(row, COOKIE_ACCOUNTS[index], index)
     );
+    window.renderCredentialUsage?.();
     $('cookies-count').textContent = COOKIE_ACCOUNTS.length + ' 个';
     $('cookies-empty').classList.toggle('hidden', COOKIE_ACCOUNTS.length > 0);
   }

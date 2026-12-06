@@ -18,7 +18,7 @@ from media_tasks import run_media_task
 from http_io import UNAVAILABLE_DIAGNOSTIC, read_status_body
 from first_reply import check_private_retry, FirstReplyGuard, FirstReplyTimeout, timeout_seconds
 from proxy_failover import ProxyChain
-from request_tracking import upstream_attempt, upstream_chunk
+from request_tracking import retry_expedited, upstream_attempt, upstream_chunk
 from response_validation import (
     IncompleteResponseError,
     PendingMetadataGate,
@@ -295,7 +295,7 @@ async def retry_heartbeats(total_sec: float, hb_interval: float = 3.0, request: 
     deadline = time.monotonic() + total_sec
     step = max(0.5, hb_interval)
     while (remaining := deadline - time.monotonic()) > 0:
-        if not await wait_for_retry(request, min(step, remaining)):
+        if not await wait_for_retry(request, min(step, remaining)) or retry_expedited():
             return
         if time.monotonic() < deadline:
             yield HEARTBEAT_FRAME

@@ -31,7 +31,7 @@ from console_auth import (
 from console_assets import versioned_assets
 from streaming import SSE_NO_BUFFER_HEADERS
 from logger import rt_logger, stats
-from request_tracking import request_registry
+from request_tracking import console_request_actions, request_registry
 from runtime_state import app_state
 
 
@@ -185,6 +185,7 @@ async def request_detail(request_id: str, _auth: bool = Depends(require_auth)):
     if not trace:
         return JSONResponse(status_code=404, content={"error": "请求记录不存在或已超过保留期限。"})
     detail = trace.snapshot(detail=True)
+    detail.update(console_request_actions(detail))
     detail["raw_body_available"] = app_state.failed_request_bodies.contains(trace.id)
     return JSONResponse(content=detail, headers={"Cache-Control": "no-store"})
 

@@ -196,10 +196,12 @@ async function loadParams() {
     );
     capabilitiesLoaded = true;
     const select = $('model-sel');
-    select.innerHTML =
-      '<option value="__global__">＊ 全局默认（对所有模型）</option>' +
-      [...MODEL_CATALOG].map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
-    select.value = modelScopeAvailable(selected) ? selected : '__global__';
+    select.replaceChildren(
+      new Option('＊ 全局默认（对所有模型）', '__global__'),
+      ...modelOptions([...MODEL_CATALOG], c.categories, CAPS)
+    );
+    const scope = window.consumeConsoleModelScope?.();
+    select.value = modelScopeAvailable(scope || selected) ? scope || selected : '__global__';
   }
   if (capabilitiesLoaded) {
     renderCaps(false);
@@ -777,6 +779,41 @@ async function clearModelOverride() {
     MODEL_WRITES.delete(m);
   }
 }
+function modelOptions(models, categories, capabilities, lab = false) {
+  const available = new Set(models);
+  const groups = new Map();
+  const add = (label, model) => {
+    if (!groups.has(label)) groups.set(label, []);
+    groups.get(label).push(model);
+    available.delete(model);
+  };
+  for (const group of Array.isArray(categories) ? categories : []) {
+    if (typeof group?.label !== 'string' || !Array.isArray(group.models)) continue;
+    for (const model of group.models) if (available.has(model)) add(group.label, model);
+  }
+  for (const model of available) {
+    const cap = Object.hasOwn(capabilities, model) && capabilities[model];
+    const label = cap?.is_image
+      ? '生图模型'
+      : /(^|\/)gemini-4(?:[.-]|$)/i.test(model)
+        ? 'Gemini 4'
+        : cap?.family === 'g3'
+          ? 'Gemini 3'
+          : '其他模型';
+    add(label, model);
+  }
+  return [...groups].map(([label, names]) => {
+    const group = document.createElement('optgroup');
+    group.label = label;
+    group.append(
+      ...names.map(
+        (name) => new Option(name + (lab && capabilities[name]?.is_image ? ' [生图]' : ''), name)
+      )
+    );
+    return group;
+  });
+}
+
 function refreshModelSelStars() {
   const sel = $('model-sel');
   const cur = sel.value;
@@ -837,6 +874,8 @@ function renderCaps(capture = true) {
   let sum = [chip('家族 ' + cap.family, true)];
   if (th.kind === 'level') sum.push(chip('思考档位 ' + (th.levels || []).join(' / ')));
   else sum.push(chip('无思考调节'));
+  if (cap.max_nonstream_output_tokens)
+    sum.push(chip('非流式上限 ' + Math.round(cap.max_nonstream_output_tokens / 1024) + 'K'));
   if (cap.is_image) {
     sum.push(chip('分辨率 ' + cap.image_sizes.join('/')));
     sum.push(chip('比例 ' + cap.image_aspect_ratios.length + ' 种'));

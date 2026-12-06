@@ -32,6 +32,7 @@ from replay_event import ReplayEvent, data_only_frame
 from native_sdk_view import escape_sdk_json, sdk_native_data_only_view as _sdk_native_data_only_view
 
 import config as app_config
+from credential_config import credential_target
 from retry_policy import retry_after_seconds
 from retry_policy import advisory_fits, get_retry_settings, is_retryable_exception, is_retryable_status, note_retry_deadline
 from retry_policy import response_requests_delay, response_retry_after, retry_delay as _retry_delay, wait_for_retry as _wait_for_retry
@@ -222,6 +223,7 @@ def native_expects_one_candidate(body: dict) -> bool:
 
 
 def _track_native_delivery(request: Request, model_path: str, record: dict) -> None:
+    track_configure(credential_target=credential_target("express", record))
     wire_fields = getattr(request, "scope", {}).get("state", {}).get("native_generation_fields")
     if wire_fields is not None:
         track_configure(**wire_fields, **native_destination_fields(model_path, record.get("project_id", "")))

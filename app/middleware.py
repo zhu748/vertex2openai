@@ -14,7 +14,7 @@ from request_tracking import PayloadObserver, current_trace, request_registry
 from runtime_state import app_state
 from schema_validation import request_schema_scope
 from streaming import is_event_stream
-from starlette.requests import ClientDisconnect
+from starlette.requests import ClientDisconnect, Request
 
 # 请求体体积上限：与原生透传通道（gemini_native.MAX_NATIVE_BODY_BYTES）的
 # 32MiB 防护对齐。/v1/chat/completions 的 body 由 FastAPI/Pydantic 全量读入
@@ -226,11 +226,13 @@ class StatsMiddleware:
         path = scope.get("path", "")
         method = scope.get("method", "")
         protocol = generation_protocol(path)
-        tracked = scope["type"] == "http" and method == "POST" and protocol is not None
+        lab = path == "/api/lab/run"
+        is_http = scope["type"] == "http"
+        tracked = is_http and method == "POST" and (protocol is not None or lab)
+        management_write = is_http and method in ("POST", "PUT", "PATCH", "DELETE") and path.startswith("/api/")
         declared_length = next((value.decode("latin-1") for key, value in scope.get("headers", [])
                                 if key == b"content-length"), "")
-        if (not tracked and scope["type"] == "http" and method in ("POST", "PUT", "PATCH", "DELETE")
-                and path.startswith("/api/")):
+        if management_write:
             # CSRF 防线先于体积限制（2026-11 S-2）：跨站伪造请求在读体前拒绝。
             if _csrf_origin_denied(scope):
                 from starlette.responses import JSONResponse
@@ -239,6 +241,7 @@ class StatsMiddleware:
                              "若部署在可信反向代理后，请设置 TRUST_PROXY_HEADERS=true 后重启。"
                 })(scope, receive, send)
                 return
+        if management_write and not tracked:
             limit = LOGIN_BODY_BYTES if path == "/api/login" else MANAGEMENT_BODY_BYTES
             if declared_body_exceeds(declared_length, limit):
                 await body_too_large_response(path, limit)(scope, receive, send)
@@ -263,8 +266,13 @@ class StatsMiddleware:
             if scope["type"] == "http" and method == "GET" and _POLL_PATH.fullmatch(path):
                 return await _serve_poll(self.app, scope, receive, send)
             return await self.app(scope, receive, send)
+        if lab and not console_auth.is_authenticated(Request(scope)):
+            from starlette.responses import JSONResponse
+            await JSONResponse({"error": "请先登录控制台。"}, status_code=401)(scope, receive, send)
+            return
         stats.increment_total()
-        limit = MAX_RESPONSES_REQUEST_BYTES if protocol == "responses" else MAX_CHAT_BODY_BYTES
+        limit = (MANAGEMENT_BODY_BYTES if lab else
+                 MAX_RESPONSES_REQUEST_BYTES if protocol == "responses" else MAX_CHAT_BODY_BYTES)
         if declared_body_exceeds(declared_length, limit):
             stats.add_error()
             await body_too_large_response(path, limit)(scope, receive, send)
@@ -296,7 +304,7 @@ class StatsMiddleware:
                     trace, sent=True, sse=is_event_stream(content_type),
                     inspect_errors=trace.has_failed_body_capture)
                 trace.milestone("response_start", f"开始响应前端：HTTP {message['status']}。")
-                if message["status"] >= 400:
+                if message["status"] >= 400 and not (message["status"] == 499 and trace.data.get("console_cancelled")):
                     stats.add_error()
                     error_counted = True
                     # An identified local 499 is not a new upstream failure: keep
@@ -317,7 +325,7 @@ class StatsMiddleware:
                 observer.feed(message.get("body", b""), final=receiver.completed)
 
         try:
-            denied = await early_generation_auth(scope)
+            denied = None if lab else await early_generation_auth(scope)
             if denied is not None:
                 await denied(scope, receive, relay)
                 return
@@ -333,7 +341,7 @@ class StatsMiddleware:
                 body_gate = _BodyReadGate(_large_body_reads)
             raw_receive = body_gate.wrap(receive) if body_gate is not None else receive
             bodies = app_state.failed_request_bodies
-            if bodies.begin(trace.id, declared_length):
+            if not lab and bodies.begin(trace.id, declared_length):
                 trace.capture_failed_body(bodies)
                 raw_receive = partial(bodies.receive, raw_receive, trace.id)
             ingress = IngressReceive(raw_receive, limit)

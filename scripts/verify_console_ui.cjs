@@ -333,22 +333,168 @@ async function main() {
       else {await page.click('#proxy-import-add');await page.waitForSelector('#proxy-panel-list:not(.hidden)');}
     };
     await page.goto(origin);
-    await page.fill('#pw', 'wrong-password');
-    await page.click('#login-submit');
-    await page.waitForFunction(() => document.querySelector('#err').textContent.includes('密码错误'));
-    await page.click('#password-toggle');
-    assert.equal(await page.getAttribute('#pw', 'type'), 'text');
-    await page.fill('#pw', fixtureConsolePassword);
-    await page.click('#login-submit');
-    await page.waitForSelector('#s-total');
+    await page.fill('#loginPwd', 'wrong-password');
+    await page.click('#loginBtn');
+    await page.waitForFunction(() => document.querySelector('#loginErr').textContent.includes('密码错误'));
+    await page.click('#pwdEyeBtn');
+    assert.equal(await page.getAttribute('#loginPwd', 'type'), 'text');
+    await page.fill('#loginPwd', fixtureConsolePassword);
+    await page.click('#loginBtn');
+    await page.waitForSelector('#kpiTotal');
     if(process.env.UI_TEST_CJK_FONT)await page.evaluate(()=>document.fonts.ready);
-    await page.waitForFunction(() => document.querySelector('#s-total').textContent === '32');
+    await page.waitForFunction(() => document.querySelector('#kpiTotal').textContent === '32');
     await page.waitForFunction(() => document.querySelector('#model-sel').options.length > 1);
-    assert.equal(await page.textContent('#health-rate'), '83.3%');
-    assert.equal(await page.evaluate(() => document.querySelector('#prompt-bar').style.width), '90%');
-    assert.equal(await page.evaluate(() => document.querySelector('#completion-bar').style.width), '10%');
+    assert.equal(await page.textContent('#kpiOkSub'), '成功率 83.3%');
+    assert.match(await page.textContent('#tokenRadarList'), /900/);
+    assert.match(await page.textContent('#tokenRadarList'), /100/);
     await screenshot('overview-desktop');
     check('登录错误、密码显隐、真实统计比例和本地资源');
+
+    for (const id of ['paper-day', 'pop-day', 'star-night', 'lacquer-night', 'vinyl-night', 'sky-day']) {
+      await page.locator(`#sideThemeGrid button[onclick*="${id}"]`).click();
+      await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, id);
+    }
+    await page.reload();
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'sky-day');
+    await page.waitForFunction(() => settingsLoaded && capabilitiesLoaded);
+    await openTab('channel');
+    await page.click('#subChanTestBtn');
+    await page.waitForFunction(() => document.querySelector('#labTarget').options.length > 1);
+    await page.fill('#labPrompt', 'fixture input');
+    let submittedLab;
+    await page.route('**/api/lab/run', async route => {
+      submittedLab = route.request().postDataJSON();
+      const mockEvents = [
+        {type:'thought',delta:'test reasoning'}, {type:'content',delta:'test reply <b>'},
+        {type:'done',finish_reason:'stop',meta:{channel:'express'},
+         usage:{prompt_tokens:12,output_tokens:4,cached_tokens:6,thoughts_tokens:2},
+         timing:{conn:0.1,think:0.2,gen:0.4,total:0.7,tps:10}}
+      ];
+      await route.fulfill({ contentType:'text/event-stream',
+        body:mockEvents.map(event=>'data: '+JSON.stringify(event)+'\n\n').join('') });
+    });
+    const target = await page.locator('#labTarget option[value^="key:"]').first().getAttribute('value');
+    await page.selectOption('#labTarget', target);
+    await page.click('#labSendBtn');
+    await page.waitForFunction(() => document.querySelector('#labStreamText').textContent.includes('test reply <b>'));
+    assert.equal(submittedLab.target, target);
+    assert.equal(submittedLab.prompt, 'fixture input');
+    assert.equal(await page.locator('#labStreamText b').count(), 0);
+    await page.locator('[data-labview=tokens]').click();
+    assert.match(await page.textContent('#labTokTotal'), /18/);
+    await page.unroute('**/api/lab/run');
+
+    await page.evaluate(() => {
+      const originalFetch = window.fetch;
+      window.fetch = (url, opts) => {
+        if (url !== '/api/lab/run') return originalFetch(url, opts);
+        window.fetch = originalFetch;
+        return Promise.resolve(new Response(new ReadableStream({ start(controller) {
+          const encoder = new TextEncoder();
+          window.pushLabPacket = (packet, end) => {
+            controller.enqueue(encoder.encode(packet));
+            if (end) controller.close();
+          };
+        } })));
+      };
+    });
+    await page.click('#labSendBtn');
+    await page.waitForFunction(() => window.pushLabPacket);
+    const labFrame = (type, fields) => 'data: ' + JSON.stringify({ type, ...fields }) + '\n\n';
+    const pushLab = (packet, end = false) => page.evaluate(([part, complete]) => window.pushLabPacket(part, complete), [packet, end]);
+    const thoughtFrame = labFrame('thought', {delta:'分段思考'});
+    await pushLab(thoughtFrame.slice(0, -1));
+    await pushLab('\n' + labFrame('content', {delta:'正文 <em>\n![fixture](dat'}));
+    await page.waitForFunction(() => document.getElementById('labStreamText').textContent.includes('正文 <em>'));
+    assert.equal(await page.textContent('#labThoughtText'), '分段思考');
+    assert.equal(await page.locator('#labStreamText em').count(), 0);
+    const imageFrame = labFrame('content', {delta:'a:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf2YAAAAASUVORK5CYII=)'});
+    for (const fragment of imageFrame.match(/.{1,13}|\n/g)) await pushLab(fragment);
+    await page.waitForFunction(() => document.getElementById('labStreamText').textContent.includes('正在接收图像数据'));
+    await pushLab(labFrame('done', {meta:{channel:'express'}}) + labFrame('error', {code:500}), true);
+    await page.locator('#labImageGallery img').waitFor();
+    assert.equal(await page.textContent('#labStreamText'), '正文 <em>');
+    assert.equal(await page.locator('#labErrorCard').isVisible(), false);
+    check('实测增量渲染、分段 SSE、跨片图像与结束状态');
+
+    await page.click('#subChanConfigBtn');
+    await openTab('overview');
+    check('六套离线主题、定向实测、流式正文转义和 Token 统计');
+
+    await openTab('channel');
+    const savedLab = page.locator('#keys-list [data-lab-credential]').first();
+    const savedTarget = await savedLab.getAttribute('data-lab-credential');
+    await savedLab.click();
+    await page.waitForFunction(value => document.querySelector('#labTarget').value === value, savedTarget);
+    assert.ok(await page.locator('#labModel optgroup').count());
+    assert.ok(await page.locator('#labModel option[value$="-search"]').count());
+    await page.click('#subChanConfigBtn');
+
+    await page.goto(origin + '/#params?scope=' + encodeURIComponent(scopedModel));
+    await page.waitForFunction(value => document.querySelector('#model-sel').value === value, scopedModel);
+    await page.setViewportSize({width:390,height:900});
+    await page.selectOption('#mobile-nav','runtime');
+    assert.equal(await page.locator('#view-runtime').isVisible(), true);
+    await page.selectOption('#mobile-nav','requests');
+    assert.equal(await page.locator('#view-requests').isVisible(), true);
+    await page.setViewportSize({width:1440,height:1000});
+    check('原有移动页选择与模型深链接，已保存凭证入口与实测变体目录');
+
+    let sawLiveAction = false, charCount = 3;
+    const fakeTrace = 'trace-1234567890abcdef';
+    await page.route('**/api/live', route => route.fulfill({ json: { active: [
+      { req_id:fakeTrace, model:'fixture-live', phase:'retrying', is_stream:true, chars:charCount,
+        can_abort:true, can_retry:true, cred_label:'Express', status:'running', retries:1 }
+    ] } }));
+    await page.route('**/api/live/' + fakeTrace + '/retry', route => {
+      sawLiveAction = true;
+      return route.fulfill({ json: {ok:true} });
+    });
+    await openTab('overview');
+    const retryLive = page.locator('#pulseStack [data-live-action=retry]');
+    await retryLive.waitFor();
+    await retryLive.focus();
+    charCount = 15;
+    await page.waitForFunction(() => document.getElementById('pulseStack').textContent.includes('15 字'));
+    assert.equal(await retryLive.evaluate(el => document.activeElement === el), true);
+    await retryLive.click();
+    await page.waitForFunction(() => document.getElementById('toastHost').textContent.includes('本地退避'));
+    assert.equal(sawLiveAction, true);
+    await page.unroute('**/api/live');
+    await page.unroute('**/api/live/' + fakeTrace + '/retry');
+    check('实时脉冲原位更新保留键盘焦点，提前重试正确发送到受控接口');
+
+    const fixtureRecord = (id, model, group, finish_reason, code=200) =>
+      ({id,model,group,finish_reason,code,trace_id:fakeTrace,total_time:1});
+    await page.route('**/api/records',route=>route.fulfill({json:{
+      version:99999, total:54, ok_count:52, err_count:1,
+      records:[
+        fixtureRecord(54,'fixture-success','ok','stop'),
+        fixtureRecord(53,'fixture-trunc','ok','length'),
+        fixtureRecord(52,'fixture-failure','err','',502),
+        fixtureRecord(51,'fixture-cancel','cancel','',499),
+        ...Array.from({length:50},(_,i)=>fixtureRecord(50-i,'other-'+i,'ok','stop'))
+      ]
+    }}));
+    await openTab('logs');
+    await page.click('#logsSubRecBtn');
+    await page.waitForFunction(() => document.querySelectorAll('#recordList .record-item').length === 50);
+    const record = (model) => page.locator('#recordList .record-item').filter({hasText:model});
+    assert.match(await record('fixture-success').locator('.pill.success').textContent(), /STOP/);
+    assert.match(await record('fixture-trunc').locator('.pill.warning').textContent(), /截断/);
+    assert.match(await record('fixture-failure').locator('.pill.danger').textContent(), /502/);
+    assert.match(await record('fixture-cancel').textContent(), /已取消/);
+    await page.click('#recordMore');
+    assert.equal(await page.locator('#recordList .record-item').count(), 54);
+    await page.fill('#recordSearch','fixture-success');
+    assert.equal(await page.locator('#recordList .record-item').count(), 1);
+    await record('fixture-success').locator('summary').click();
+    assert.equal(await record('fixture-success').getByRole('button',{name:'打开请求诊断'}).getAttribute('data-request'),fakeTrace);
+    await page.unroute('**/api/records');
+    await openTab('overview');
+    check('调用摘要兼容旧状态格式，支持分页加载、搜索与请求详情跳转');
+
+
 
     await page.focus('#tab-overview');
     await page.keyboard.press('ArrowRight');
@@ -1313,7 +1459,7 @@ async function main() {
           const target=tab==='params'?'model-instructions':'runtime-compatibility';
           await page.click(`#view-${tab} .settings-jump a[href="#${target}"]`);
           await page.waitForFunction(id=>{
-            const nav=[...document.querySelectorAll('.tab-bar,.mobile-navigation')].find(el=>el.getClientRects().length);
+            const nav=document.querySelector('.mobile-header');
             const scope=document.querySelector('#model-scope');
             const scopeBottom=scope.getClientRects().length&&getComputedStyle(scope).position==='sticky'?scope.getBoundingClientRect().bottom:0;
             const top=document.getElementById(id).getBoundingClientRect().top;
@@ -1361,7 +1507,7 @@ async function main() {
       if(await page.locator('#proxy-close-prompt').isVisible()) await page.locator('#proxy-close-prompt').getByRole('button',{name:'放弃并关闭',exact:true}).click();
       assert.equal(await page.locator('#proxy-dialog').evaluate(el=>el.open),false);
     }
-    check('六个页面、分区跳转遮挡及长请求详情通过 320 / 390 / 768 / 1024 / 1440px 宽度检查');
+    check('六个配置与诊断视图、分区跳转及长请求详情通过 320 / 390 / 768 / 1024 / 1440px 宽度检查');
 
     await openTab('logs');
     await page.waitForSelector('.log-line.error');
@@ -1383,12 +1529,12 @@ async function main() {
     assert.equal(await page.getAttribute('#log-follow', 'aria-pressed'), 'true');
     check('日志搜索、级别、空态、清空与自动滚动');
 
-    await page.route('**/api/stats', route => route.fulfill({json: {total: 0, success: 0, error: 0, retries: 0, uptime: 0}}));
+    await page.route('**/api/console/overview?*', route => route.fulfill({json: {total: 0, success: 0, error: 0, retries: 0, uptime: 0}}));
     await openTab('overview');
     await page.evaluate(() => fetchStats());
-    await page.waitForFunction(() => document.querySelector('#health-rate').textContent === '—');
-    assert.equal(await page.textContent('#health-rate'), '—');
-    assert.equal(await page.evaluate(() => document.querySelector('#prompt-bar').style.width), '0%');
+    await page.waitForFunction(() => document.querySelector('#kpiTotal').textContent === '0');
+    assert.equal(await page.textContent('#tokenGrandTotal'), '0');
+    assert.equal(await page.textContent('#kpiOkSub'), '待命');
     check('零请求与零 Token 正确显示，避免 NaN 或虚假比例');
 
     const cachedComponentPage=await context.newPage();
@@ -1494,9 +1640,9 @@ async function main() {
     assert.equal(await failedPage.getAttribute('#tab-params', 'aria-selected'), 'true');
     check('配置加载失败提示、禁止空数据保存、重试与链接定位');
     await failedPage.goto(origin+'/#global-settings');
-    await failedPage.waitForFunction(()=>document.querySelector('#tab-runtime').getAttribute('aria-selected')==='true');
+    await failedPage.waitForFunction(()=>document.querySelector('#subParamGlobalBtn').getAttribute('aria-selected')==='true');
     await failedPage.reload();
-    await failedPage.waitForFunction(()=>document.querySelector('#tab-runtime').getAttribute('aria-selected')==='true');
+    await failedPage.waitForFunction(()=>document.querySelector('#subParamGlobalBtn').getAttribute('aria-selected')==='true');
     assert.equal(await failedPage.locator('#global-settings').isVisible(),true);
     await failedPage.goto(origin+'/#model-scope');
     await failedPage.waitForFunction(()=>document.querySelector('#tab-params').getAttribute('aria-selected')==='true');
@@ -1758,7 +1904,7 @@ async function main() {
       const original=await route.fetch(), payload=await original.json();
       await route.fulfill({response:original,json:{...payload,models:payload.models.filter(model=>!orphanModels.has(model))}});
     });
-    await draftPage.selectOption('#mobile-nav','params');
+    await draftPage.locator('.mobile-bottom-nav [data-tab=params]').click();
     for(const [model,value] of [['gemini-4-argon','restore this draft'],['gemini-4-carbon','discard this draft']]){
       await draftPage.selectOption('#model-sel',model);
       await draftPage.fill('#inject_prefill',value);
@@ -1823,11 +1969,11 @@ async function main() {
       assert.equal((await originalCaps).status(),200);
       await readRacePage.locator('#channel-load-error').getByRole('button',{name:'重新加载配置'}).click();
       await readRacePage.waitForFunction(()=>!document.querySelector('#channel-load-error button').disabled);
-      await readRacePage.locator('.tab[data-tab=runtime]').click();
+      await readRacePage.evaluate(() => switchTab('runtime'));
       const retryValue=before.retry_max+1;
       await readRacePage.fill('#retry_max',String(retryValue));
       assert.equal((await saveRuntime(readRacePage)).status(),200);
-      await readRacePage.locator('.tab[data-tab=params]').click();
+      await readRacePage.evaluate(() => switchTab('params'));
       await readRacePage.selectOption('#model-sel','gemini-4-argon');
       const timeoutValue=Number(await readRacePage.inputValue('#first_reply_timeout_seconds'))+5;
       await readRacePage.fill('#first_reply_timeout_seconds',String(timeoutValue));
@@ -1844,7 +1990,7 @@ async function main() {
       assert.equal(nextModel.status(),200);
       assert.deepEqual(nextModel.request().postDataJSON()._expected.first_reply_timeout_seconds,
         {present:true,value:timeoutValue});
-      await readRacePage.locator('.tab[data-tab=runtime]').click();
+      await readRacePage.evaluate(() => switchTab('runtime'));
       assert.equal(await readRacePage.inputValue('#retry_max'),String(retryValue));
       await readRacePage.fill('#retry_max',String(retryValue+1));
       const nextRuntime=await saveRuntime(readRacePage);
@@ -1982,17 +2128,18 @@ async function main() {
     page.off('request', logRawFileRequest);
     check('失败请求暂存默认关闭并按草稿保存；详情不预读原文，管理员手动下载字节一致，停用后入口及文件同时失效');
 
+    await page.setViewportSize({width:390,height:900});
+    await page.click('#mobThemeBtn');
+    const logoutButton=page.locator('#mobileThemeSheet button[onclick="logout()"]');
     const beforeLogout=page.url();
     await page.route('**/api/logout',route=>route.fulfill({status:503,json:{error:'测试退出失败'}}));
-    pending=responseFor('/api/logout');
-    await page.locator('button[onclick="logout()"]').click();
-    await pending;
+    await Promise.all([responseFor('/api/logout'), logoutButton.click()]);
     await page.waitForFunction(()=>document.querySelector('#toast').textContent.includes('测试退出失败'));
     assert.equal(page.url(),beforeLogout);
     assert.equal((await page.request.get(origin+'/api/stats')).status(),200);
     await page.unroute('**/api/logout');
-    await page.locator('button[onclick="logout()"]').click();
-    await page.waitForSelector('#pw');
+    await logoutButton.click();
+    await page.waitForSelector('#loginPwd');
     check('退出失败保留当前页面并提示原因，成功退出返回登录页');
     assert.deepEqual(errors, [], 'Browser JavaScript errors');
     assert.deepEqual(external, [], 'Console must work without external requests');

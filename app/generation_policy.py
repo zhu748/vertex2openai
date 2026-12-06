@@ -13,10 +13,13 @@ _current = ContextVar("generation_policy", default=None)
 
 
 @contextmanager
-def generation_settings_scope():
-    token = _current.set((app_state, app_state.get_committed_settings(*_REQUEST_KEYS)))
+def generation_settings_scope(*, single_attempt=False, snapshot=None):
+    settings = snapshot if snapshot is not None else app_state.get_committed_settings(*_REQUEST_KEYS)
+    if single_attempt:
+        settings = {**settings, "retry_max": 0}
+    token = _current.set((app_state, settings))
     try:
-        yield
+        yield settings
     finally:
         _current.reset(token)
 

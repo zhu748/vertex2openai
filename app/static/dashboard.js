@@ -9,7 +9,6 @@
     capabilitiesLoaded = false,
     keysLoaded = false,
     runtimeLoaded = false;
-  const viewScroll = new Map();
 
   let toastTimer;
   function toast(m) {
@@ -165,71 +164,6 @@
     return false;
   }
 
-  function switchTab(t, updateHash = true) {
-    if (!['overview', 'channel', 'params', 'runtime', 'requests', 'logs'].includes(t)) return;
-    const previous = document.querySelector('.tab.active')?.dataset.tab;
-    const changed = previous !== t;
-    if (changed && previous) viewScroll.set(previous, window.scrollY);
-    document.querySelectorAll('.tab').forEach((e) => {
-      const active = e.dataset.tab === t;
-      e.classList.toggle('active', active);
-      e.setAttribute('aria-selected', String(active));
-      e.tabIndex = active ? 0 : -1;
-    });
-    ['overview', 'channel', 'params', 'runtime', 'requests', 'logs'].forEach((v) =>
-      $('view-' + v).classList.toggle('hidden', v !== t)
-    );
-    if (updateHash) history.replaceState(null, '', '#' + t);
-    $('mobile-nav').value = t;
-    document.body.dataset.view = t;
-    window.consoleForms?.layout();
-    if (changed) window.scrollTo({ top: viewScroll.get(t) || 0, behavior: 'instant' });
-    if (t === 'overview') queueMicrotask(fetchRecentMetrics);
-    if (t === 'requests') window.requestMonitor?.refresh();
-    if (t === 'logs') window.consoleLogs?.onShow();
-  }
-
-  document.querySelector('.tab-bar').addEventListener('keydown', (event) => {
-    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-    const tabs = [...document.querySelectorAll('.tab')];
-    const index = tabs.indexOf(document.activeElement);
-    if (index < 0) return;
-    event.preventDefault();
-    const next =
-      event.key === 'Home'
-        ? 0
-        : event.key === 'End'
-          ? tabs.length - 1
-          : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
-    tabs[next].focus();
-    switchTab(tabs[next].dataset.tab);
-  });
-  function navigateHash() {
-    let target;
-    try {
-      target = decodeURIComponent(location.hash.slice(1));
-    } catch {
-      target = '';
-    }
-    if (target === 'main-content') return;
-    const anchor = $(target),
-      view = anchor?.closest('.view');
-    if (view && anchor !== view) {
-      switchTab(view.id.slice(5), false);
-      requestAnimationFrame(() => {
-        window.consoleForms?.layout();
-        anchor.scrollIntoView({ block: 'start' });
-      });
-    } else
-      switchTab(
-        ['overview', 'channel', 'params', 'runtime', 'requests', 'logs'].includes(target)
-          ? target
-          : 'overview',
-        false
-      );
-  }
-  window.addEventListener('hashchange', navigateHash);
-
   /* ---------- 通用转义（XSS 防护）：所有拼进 innerHTML 的服务端数据必须先过这里 ---------- */
   function esc(s) {
     return String(s == null ? '' : s)
@@ -292,6 +226,11 @@
       web_proxy: '通道 Cookie 直连',
       mixed: '通道 Key + Cookie 混合'
     }[mode];
+    const mobileStatus = $('mobChannelText');
+    if (mobileStatus)
+      mobileStatus.textContent = ['Express', 'Cookie', '混合'][
+        ['api_key', 'web_proxy', 'mixed'].indexOf(mode)
+      ];
   }
   const runtimeReads = credentialList.orderedReads(
     '/api/settings/runtime',
@@ -379,6 +318,15 @@
     const native = ['http', 'https', 'socks5', 'socks5h'].includes(proto) ? '#047857' : '#1d4ed8';
     return `<span class="pill" style="color:${native}">专属代理 ${proxies.length} 条</span>`;
   }
+  function credentialLabActions(target) {
+    if (!target) return '';
+    return `<span class="pill" data-credential-usage="${esc(target)}" title="已发起上游调用的请求按最后一次实际使用的凭证归属">调用 —</span>`;
+  }
+  function credentialLabButton(target) {
+    return target
+      ? `<button type="button" data-lab-credential="${esc(target)}" title="使用该账号已保存的配置进行单发实测">实测已保存账号</button>`
+      : '';
+  }
   function renderKeys() {
     const box = $('keys-list');
     window.consoleForms?.rememberAccounts('key');
@@ -386,10 +334,11 @@
       (rec, i) => `
     <div class="key-card" data-i="${i}">
       <div class="key-head">
-        <div class="key-title"><span class="pill pill-accent">Key ${i + 1}</span>${keySrcPill(rec)}${keyProxyPill(rec)}</div>
+        <div class="key-title"><span class="pill pill-accent">Key ${i + 1}</span>${keySrcPill(rec)}${keyProxyPill(rec)}${credentialLabActions(rec.lab_target)}</div>
         <div class="key-actions">
           <label><input type="checkbox" class="k-enabled" ${rec.enabled === false ? '' : 'checked'} aria-label="启用 Key ${i + 1}">启用</label>
           <button type="button" onclick="runAction(this,()=>probeOneKey(${i}))">探测项目</button>
+          ${credentialLabButton(rec.lab_target)}
           <button type="button" class="danger" onclick="removeKeyRow(${i})" aria-label="删除 Key ${i + 1}">删除</button>
         </div>
       </div>
@@ -403,7 +352,11 @@
     </div>`
     ).join('');
     window.consoleForms?.accounts('key');
+    window.renderCredentialUsage?.();
     $('keys-count').textContent = KEYS.length + ' 个';
+    const savedCount = SAVED_KEYS.length;
+    $('navKeyBadge').textContent = String(savedCount);
+    $('mobKeyCount').textContent = savedCount ? String(savedCount) : '';
     $('keys-empty').classList.toggle('hidden', KEYS.length > 0);
   }
   function keyDetectionText(rec) {
@@ -820,6 +773,8 @@
     accountProxyFields,
     addKeyRow,
     collectKeys,
+    credentialLabActions,
+    credentialLabButton,
     credentialCopy,
     esc,
     fmt,
@@ -831,7 +786,6 @@
     logout,
     revokeAllSessions,
     mergeProbeResults,
-    navigateHash,
     postSettings,
     probeAllKeys,
     probeOneKey,
@@ -846,7 +800,6 @@
     saveExpressUa,
     saveFingerprint,
     saveProxy,
-    switchTab,
     testProxy,
     toast,
     updateExpressCustomVis,

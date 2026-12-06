@@ -212,6 +212,31 @@
     }
   }
 
+  function renderLiveActions(record) {
+    $('request-expedite').hidden = !record?.can_retry;
+    $('request-abort').hidden = !record?.can_abort;
+    $('request-live-actions').hidden = !record?.can_retry && !record?.can_abort;
+  }
+
+  for (const [id, action] of [
+    ['request-expedite', 'retry'],
+    ['request-abort', 'abort']
+  ]) {
+    const button = $(id);
+    button.addEventListener('click', async () => {
+      const requestId = state.selected;
+      try {
+        const message = await window.controlConsoleRequest(requestId, action, button);
+        if (message && state.selected === requestId)
+          $('request-action-result').textContent = message;
+      } catch (error) {
+        if (state.selected === requestId) $('request-action-result').textContent = error.message;
+      } finally {
+        if (state.selected === requestId) detail();
+      }
+    });
+  }
+
   async function detail(force = true) {
     if (!state.selected || !$('request-dialog').open || document.hidden) return;
     if (!force && (state.detailLoading || state.paused)) return;
@@ -240,6 +265,7 @@
         return;
       $('request-detail-title').textContent = r.model || '请求详情';
       $('request-detail-id').textContent = r.id;
+      renderLiveActions(r);
       const retry =
         r.retry_at && r.phase === 'retry_wait'
           ? ` · 预计 ${Math.max(0, Math.ceil(r.retry_at - Date.now() / 1000))} 秒后重试`
@@ -362,6 +388,8 @@
     $('request-detail-title').textContent = '请求详情';
     $('request-detail-id').textContent = id;
     $('request-detail-state').textContent = '加载中…';
+    $('request-action-result').textContent = '';
+    renderLiveActions();
     renderRawBodyDownload();
     $('request-detail-content').replaceChildren();
     if (!$('request-dialog').open) $('request-dialog').showModal();

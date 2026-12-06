@@ -216,6 +216,10 @@ class ConsoleInlineHandlerExportTests(unittest.TestCase):
                 re.findall(r"^(?:async\s+)?function\s+([a-zA-Z_$][\w$]*)", source, re.M)
             )
             known.update(self._window_exports(source))
+            known.update(re.findall(
+                r"\bwindow\.([a-zA-Z_$][\w$]*)\s*=\s*(?:(?:async\s+)?function\b|[a-zA-Z_$][\w$]*\s*;)",
+                source,
+            ))
         for script in re.findall(r"<script>(.*?)</script>", html, re.S):
             known.update(
                 re.findall(r"(?:async\s+)?function\s+([a-zA-Z_$][\w$]*)", script)

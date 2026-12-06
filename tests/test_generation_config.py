@@ -74,6 +74,29 @@ class GenerationConfigTests(unittest.TestCase):
         self.assertEqual(alias["max_output_tokens"], 20)
         self.assertEqual(defaults["max_output_tokens"], 100)
 
+    def test_catalog_limits_only_unary_generation(self):
+        import model_loader
+
+        catalog = model_loader._load_local_models_config()
+        settings = dict(config.DEFAULT_SETTINGS, fake_streaming=False)
+        obj = lambda model, stream: OpenAIRequest(
+            model=model, messages=[{"role": "user", "content": "hello"}],
+            max_tokens=80000, stream=stream,
+        )
+        with (mock.patch.object(model_loader, "_model_cache", catalog),
+              mock.patch.object(app_state, "get_model_settings", return_value=settings),
+              mock.patch.object(app_state, "get_setting", side_effect=lambda key, default=None:
+                                settings.get(key, default))):
+            unary = generation_config.create_generation_config(obj("gemini-4-neon", False), settings=settings)
+            real_stream = generation_config.create_generation_config(obj("gemini-4-neon", True), settings=settings)
+            settings["fake_streaming"] = True
+            fake_stream = generation_config.create_generation_config(obj("gemini-4-neon", True), settings=settings)
+            argon = generation_config.create_generation_config(obj("gemini-4-argon", False), settings=settings)
+        self.assertEqual(unary["max_output_tokens"], 65536)
+        self.assertEqual(real_stream["max_output_tokens"], 80000)
+        self.assertEqual(fake_stream["max_output_tokens"], 65536)
+        self.assertEqual(argon["max_output_tokens"], 32768)
+
     def test_tool_and_output_schemas_are_copied_without_mutating_request(self):
         schema = {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object"}
         obj = request(

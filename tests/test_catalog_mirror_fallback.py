@@ -36,6 +36,7 @@ def test_refresh_chooses_first_usable_catalog(monkeypatch, override, documents, 
     monkeypatch.setattr(model_loader, "DEFAULT_MODELS_CONFIG_URL", PRIMARY)
     monkeypatch.setattr(model_loader, "FALLBACK_MODELS_CONFIG_URLS", [MIRROR])
     monkeypatch.setattr(model_loader.app_config, "MODELS_CONFIG_URL", override)
+    monkeypatch.setattr(model_loader, "_LOCAL_MODEL_FILE_CANDIDATES", [])
     monkeypatch.setattr(model_loader, "_model_cache", {"models": ["cached"]})
     monkeypatch.setattr(model_loader, "_next_refresh_allowed", 0.0)
     assert asyncio.run(model_loader.refresh_models_config_cache()) == (expected != ["cached"])

@@ -46,6 +46,7 @@ from signature_destination import UNQUALIFIED, note_accepted_destination, sdk_de
 from signature_origin import observe_stream_origin, publish_completed_origins, publish_stream_origins
 from signature_replay import SDKSignatureReplay
 from request_tracking import (
+    retry_expedited,
     attempt_started_at,
     record_usage,
     upstream_attempt,
@@ -531,32 +532,19 @@ async def gemini_fake_stream_generator(
                             f"⚠️ [自动重试] 假流式上游繁忙（{e_call.__class__.__name__}），"
                             f"第 {attempt + 1} 次退避重试，等待 {wait_time} 秒。"
                         )
-                        # 退避计时改单调时钟 deadline（2026-11 P2-6 修复）：旧
-                        # 写法按「名义步长」累加 waited，事件循环繁忙（生图 GC、
-                        # 巨帧序列化）时 asyncio.sleep 的实际耗时远超 0.5s，
-                        # 名义累加却不变——设定 5 秒的退避在负载下可能实际拖到
-                        # 10-20 秒。与同文件 stream_frames / collect_response
-                        # 及 retry_policy.wait_for_retry 的 deadline 口径对齐。
+                        # Yield heartbeat comments during the same wall-clock backoff.
                         deadline = time.monotonic() + wait_time
-                        while True:
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0:
-                                break
+                        while (remaining := deadline - time.monotonic()) > 0 and not retry_expedited():
                             await asyncio.sleep(min(0.5, remaining))
                             if await _request_disconnected(fastapi_request):
                                 print(
                                     "ℹ️ [客户端断开] 假流式退避期间客户端已断开，停止重试。"
                                 )
                                 return
-                            if (
-                                outer_keep_alive_interval > 0
-                                and time.monotonic() >= heartbeat_due
-                            ):
-                                # REQ-P3-7：注释帧心跳（不入续传缓冲、不占序号）
+                            if (outer_keep_alive_interval > 0 and time.monotonic() >= heartbeat_due
+                                    and not retry_expedited()):
                                 yield HEARTBEAT_FRAME
-                                heartbeat_due = (
-                                    time.monotonic() + outer_keep_alive_interval
-                                )
+                                heartbeat_due = time.monotonic() + outer_keep_alive_interval
                     attempt += 1
                     retry_pending = True
                     continue
@@ -1041,13 +1029,13 @@ class SDKGeneration:
                         return
                     # Downstream backpressure while yielding a heartbeat spends
                     # the same wall-clock backoff; never sleep the interval twice.
-                    while (remaining := retry_at - time.monotonic()) > 0:
+                    while (remaining := retry_at - time.monotonic()) > 0 and not retry_expedited():
                         if not await wait_for_retry(self.fastapi_request, min(3.0, remaining)):
                             print(
                                 f"ℹ️ [客户端断开] 重试等待期间检测到客户端已断开，停止调用模型 {self.model_to_call}。"
                             )
                             return
-                        if time.monotonic() < retry_at:
+                        if time.monotonic() < retry_at and not retry_expedited():
                             yield HEARTBEAT_FRAME
                     attempt += 1
                     retry_pending = True

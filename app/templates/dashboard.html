@@ -1,253 +1,391 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
- <head>
-  <meta charset="utf-8"/>
-  <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-  <title>agentplatform2api · 控制台</title>
-  <meta content="#f6f7fb" name="theme-color"/>
+<html lang="zh-CN" data-theme="sky-day">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#dbf4ff" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="agentplatform2api" />
+  <meta name="description" content="agentplatform2api 控制台：管理 Vertex AI Express API Key 与 Studio Cookie 双通道凭证池、分模型推理参数与实时调用遥测。" />
+  <title>数据概览 · agentplatform2api</title>
+  <link rel="manifest" href="/static/manifest.json" />
+  <link rel="icon" type="image/webp" href="/static/avatar.webp" />
+  <link rel="apple-touch-icon" href="/static/avatar.webp" />
+  <script>
+    (function () {
+      var valid = { "sky-day": "#dbf4ff", "paper-day": "#ece2d0", "pop-day": "#fff5cc", "star-night": "#060c18", "lacquer-night": "#0e080b", "vinyl-night": "#0f0d0b" };
+      var migrate = { "sakura-day": "paper-day", "sky-night": "star-night", "sakura-night": "lacquer-night", "hud-night": "lacquer-night" };
+      var saved = "";
+      try { saved = localStorage.getItem("ap2a_theme") || ""; } catch (e) {}
+      if (migrate[saved]) saved = migrate[saved];
+      if (!valid[saved]) {
+        try {
+          var legacy = localStorage.getItem("ap_theme");
+          if (legacy === "dark") saved = "vinyl-night";
+          else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) saved = "star-night";
+          else saved = "sky-day";
+        } catch (e) { saved = "sky-day"; }
+      }
+      document.documentElement.classList.add("js-enhanced");
+      document.documentElement.setAttribute("data-theme", saved);
+      try {
+        if (localStorage.getItem("ap2a_fx_paused") === "1") document.documentElement.setAttribute("data-fx-paused", "1");
+      } catch (e) {}
+      var tc = document.querySelector('meta[name="theme-color"]');
+      if (tc && valid[saved]) tc.setAttribute("content", valid[saved]);
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/app.css" />
   <meta name="console-settings" content=""/>
-  <link href="/static/dashboard.css" rel="stylesheet"/>
-  <link href="/static/console.css" rel="stylesheet"/>
-  <script data-cfasync="false" defer="" src="/static/credential-list.js"></script>
-  <script data-cfasync="false" defer="" src="/static/dashboard.js"></script>
-  <script data-cfasync="false" defer="" src="/static/console-models.js"></script>
-  <script data-cfasync="false" defer="" src="/static/console-overview.js"></script>
-  <script data-cfasync="false" defer="" src="/static/console-logs.js"></script>
-  <script data-cfasync="false" defer="" src="/static/proxy-editor.js"></script>
-  <script data-cfasync="false" defer="" src="/static/channel-config.js"></script>
-  <script data-cfasync="false" defer="" src="/static/console-forms.js"></script>
-  <script data-cfasync="false" defer="" src="/static/request-monitor.js"></script>
-  <script data-cfasync="false" defer="" src="/static/console-bootstrap.js"></script>
- </head>
- <body class="min-h-screen console-page">
-  <a class="skip-link" href="#main-content">跳转到内容</a>
+  <link rel="stylesheet" href="/static/dashboard.css" />
+  <link rel="stylesheet" href="/static/console.css" />
+</head>
+<body data-avatar-mood="idle">
+  <a class="skip-link" href="#mainContent">跳至主内容</a>
+  <div class="theme-fx-bg" id="themeFxBg" aria-hidden="true"></div>
+  <div class="theme-fx" id="themeFx" aria-hidden="true"></div>
+
+  <!-- MOBILE TOPBAR (<768px) -->
+  <header class="mobile-topbar">
+    <div class="mobile-brand">
+      <span class="avatar-ring mobile-ring" title="429 娘 · 实时状态呼吸环">
+        <img class="mobile-avatar" src="/static/avatar.webp" width="32" height="32" alt="" />
+      </span>
+      <div class="truncate">
+        <div class="brand-title" translate="no">agentplatform2api</div>
+      </div>
+      <span class="mob-ch-pill" id="mobChannelPill" title="当前上游通道">
+        <span class="live-dot" aria-hidden="true"></span>
+        <span id="mobChannelText" translate="no">Express</span>
+      </span>
+    </div>
+    <div class="mobile-top-actions">
+      <button class="mob-theme-pill-btn" id="mobThemeBtn" type="button" onclick="toggleMobileThemeSheet()" aria-expanded="false" aria-controls="mobileThemeSheet" aria-label="主题、偏好与会话设置" title="主题、偏好与会话设置">
+        <span class="theme-swatch swatch-sky-day mob-theme-orb" id="mobThemeOrb" aria-hidden="true"></span>
+        <span id="mobThemeShort">晴空</span>
+      </button>
+      <button class="btn-icon" id="mobCopyBtn" type="button" aria-label="复制 /v1 接口地址" title="复制 /v1 接口地址">
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- Mobile Theme & Preferences Bottom Sheet (Click-Triggered, Zero Edge-Swipe Conflict) -->
+  <div class="mob-sheet-scrim" id="mobSheetScrim" onclick="closeMobileThemeSheet()" aria-hidden="true"></div>
+  <div class="mob-sheet" id="mobileThemeSheet" role="dialog" aria-modal="true" aria-labelledby="mobSheetTitle" aria-hidden="true">
+    <div class="mob-sheet-head">
+      <div class="mob-sheet-head-left">
+        <span class="mob-sheet-title" id="mobSheetTitle">主题、偏好与会话</span>
+        <span id="mobThemeName" class="pill primary">晴空汽水</span>
+      </div>
+      <button type="button" class="mob-sheet-close" id="mobSheetCloseBtn" onclick="closeMobileThemeSheet()" aria-label="关闭主题面板">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="theme-grid" id="mobThemeGrid" role="group" aria-label="选择主题配色"></div>
+    <div class="mob-sheet-toggles">
+      <button type="button" class="mob-sheet-toggle-btn" id="mobSheetFxBtn" onclick="toggleFxPaused()" aria-pressed="false">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M10 9v6m4-6v6"/></svg>
+        <span id="mobSheetFxText">氛围动效：开</span>
+      </button>
+      <button type="button" class="mob-sheet-toggle-btn" id="mobSheetSfxBtn" onclick="toggleSfx()" aria-pressed="false">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+        <span id="mobSheetSfxText">触控音效：关</span>
+      </button>
+    </div>
+    <div class="mob-sheet-foot">
+        <button type="button" class="mob-sheet-toggle-btn" onclick="revokeAllSessions()">撤销全部会话</button>
+      <span class="muted-note num" id="mobUptimeText">运行中</span>
+      <button type="button" class="btn btn-danger-soft btn-sm" onclick="logout()">退出登录</button>
+    </div>
+  </div>
+
+  <!-- MAIN APP SHELL -->
   <div class="app-shell">
-   <!-- Header -->
-   <header class="app-header">
-    <div class="flex items-center gap-3.5">
-     <svg aria-hidden="true" fill="none" height="40" viewbox="0 0 40 40" width="40">
-      <rect fill="url(#lg)" height="40" rx="11" width="40">
-      </rect>
-      <path d="M11 16 H27" stroke="#fff" stroke-linecap="round" stroke-width="2.4">
-      </path>
-      <path d="M23 12 L28.5 16 L23 20" stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.4">
-      </path>
-      <path d="M29 24 H13" stroke="#fff" stroke-linecap="round" stroke-opacity=".92" stroke-width="2.4">
-      </path>
-      <path d="M17 20 L11.5 24 L17 28" stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-opacity=".92" stroke-width="2.4">
-      </path>
-      <defs>
-       <lineargradient gradientunits="userSpaceOnUse" id="lg" x1="0" x2="40" y1="0" y2="40">
-        <stop stop-color="#6366f1">
-        </stop>
-        <stop offset="1" stop-color="#8b5cf6">
-        </stop>
-       </lineargradient>
-      </defs>
-     </svg>
-     <div>
-      <h1 class="text-xl font-bold tracking-tight leading-none">agentplatform<span style="color:var(--accent)">2api</span></h1>
-      <p class="text-xs text-neutral-500 mt-1.5">OpenAI 兼容代理 · Gemini Agent Platform 双通道</p>
-     </div>
-    </div>
-    <div class="flex items-center gap-2">
-     <span class="pill pill-accent" id="mode-pill">通道 —</span>
-     <span class="pill">
-      <span class="relative flex h-2 w-2">
-       <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75">
-       </span>
-       <span class="relative inline-flex rounded-full h-2 w-2 bg-emerald-500">
-       </span>
-      </span>
-      <span id="uptime">运行中</span>
-     </span>
-     <!-- SEC-P2-3：撤销全部会话（口令疑似泄漏/公共电脑登录后的一键止损） -->
-     <button class="pill" onclick="revokeAllSessions()" style="cursor:pointer" title="撤销全部已登录会话（含其它设备）">撤销全部会话</button>
-     <button class="pill" onclick="logout()" style="cursor:pointer" title="退出登录">退出</button>
-    </div>
-   </header>
-   <!-- Tabs -->
-   <nav aria-label="控制台导航" class="tab-bar" role="tablist">
-    <button aria-controls="view-overview" aria-selected="true" class="tab active" data-tab="overview" id="tab-overview" onclick="switchTab('overview')" role="tab" tabindex="0" type="button">数据概览</button>
-    <button aria-controls="view-channel" aria-selected="false" class="tab" data-tab="channel" id="tab-channel" onclick="switchTab('channel')" role="tab" tabindex="-1" type="button">通道与凭证</button>
-    <button aria-controls="view-params" aria-selected="false" class="tab" data-tab="params" id="tab-params" onclick="switchTab('params')" role="tab" tabindex="-1" type="button">模型参数</button>
-    <button aria-controls="view-runtime" aria-selected="false" class="tab" data-tab="runtime" id="tab-runtime" onclick="switchTab('runtime')" role="tab" tabindex="-1" type="button">运行设置</button>
-    <button aria-controls="view-requests" aria-selected="false" class="tab" data-tab="requests" id="tab-requests" onclick="switchTab('requests')" role="tab" tabindex="-1" type="button">
-     请求监控
-     <span class="pill pill-accent" id="request-active-badge">0</span>
-    </button>
-    <button aria-controls="view-logs" aria-selected="false" class="tab" data-tab="logs" id="tab-logs" onclick="switchTab('logs')" role="tab" tabindex="-1" type="button">运行日志</button>
-   </nav>
-   <label class="mobile-navigation">切换页面<select id="mobile-nav" class="inp" onchange="switchTab(this.value)"><option value="overview">数据概览</option><option value="channel">通道与凭证</option><option value="params">模型参数</option><option value="runtime">运行设置</option><option value="requests">请求监控</option><option value="logs">运行日志</option></select></label>
-   <main id="main-content" tabindex="-1">
-    <!-- Overview -->
-    <section aria-labelledby="tab-overview" class="view" id="view-overview" role="tabpanel" tabindex="0">
-     <div class="page-heading">
-      <div>
-       <p class="eyebrow">WORKSPACE / OVERVIEW</p>
-       <h2>数据概览</h2>
-       <p>查看服务状态、请求结果与 Token 用量。</p>
-      </div>
-      <span class="sync-state" id="stats-sync" role="status">正在连接服务…</span>
-     </div>
-     <button class="activity-banner" onclick="switchTab('requests')">
-      <span aria-hidden="true" class="activity-icon">↗</span>
-      <span class="activity-copy">
-       <strong>实时请求动态</strong>
-       <span id="request-overview">正在加载请求状态…</span>
-      </span>
-      <span class="activity-action">
-       查看详情
-       <span aria-hidden="true">→</span>
-      </span>
-     </button>
-     <div class="stat-grid">
-      <div class="card stat-card">
-       <div class="stat-top">
-        <span class="lbl">总请求数</span>
-        <span aria-hidden="true" class="stat-symbol">↗</span>
-       </div>
-       <div class="val stat-value" id="s-total">—</div>
-       <p>累计接收的 API 请求</p>
-      </div>
-      <div class="card stat-card">
-       <div class="stat-top">
-        <span class="lbl">成功响应</span>
-        <span aria-hidden="true" class="stat-symbol success">✓</span>
-       </div>
-       <div class="val stat-value text-emerald-600" id="s-success">—</div>
-       <p>已完成的成功请求</p>
-      </div>
-      <div class="card stat-card">
-       <div class="stat-top">
-        <span class="lbl">重试次数</span>
-        <span aria-hidden="true" class="stat-symbol warning">↻</span>
-       </div>
-       <div class="val stat-value text-amber-500" id="s-retries">—</div>
-       <p>累计重试，不等同于失败请求</p>
-      </div>
-      <div class="card stat-card">
-       <div class="stat-top">
-        <span class="lbl">错误 / 拦截</span>
-        <span aria-hidden="true" class="stat-symbol danger">!</span>
-       </div>
-       <div class="val stat-value text-rose-600" id="s-error">—</div>
-       <p>请求失败或上游拦截</p>
-      </div>
-     </div>
-     <div class="overview-grid">
-      <div class="card health-card">
-       <div class="card-heading">
-        <h3>响应成功率</h3>
-        <span class="pill">已结束请求</span>
-       </div>
-       <div class="health-content">
-        <div aria-label="暂无请求数据" class="health-ring" id="health-ring" role="img">
-         <div>
-          <strong id="health-rate">—</strong>
-          <span>成功率</span>
-         </div>
+    <!-- Desktop Left Sidebar -->
+    <aside class="sidebar" aria-label="控制台侧边栏">
+      <div class="brand-box">
+        <span class="avatar-ring" title="429 娘 · 实时状态呼吸环">
+          <img class="brand-avatar" src="/static/avatar.webp" width="42" height="42" alt="429 娘头像" />
+        </span>
+        <div class="brand-meta">
+          <div class="brand-title" translate="no">agentplatform2api</div>
+          <div class="brand-status">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span class="truncate" id="mode-pill">在线 · 加载中</span>
+          </div>
         </div>
-        <div class="health-legend">
-         <div>
-          <span>
-           <i class="legend-dot success">
-           </i>
-           成功
-          </span>
-          <strong id="health-success">—</strong>
-         </div>
-         <div>
-          <span>
-           <i class="legend-dot danger">
-           </i>
-           错误 / 拦截
-          </span>
-          <strong id="health-error">—</strong>
-         </div>
-         <p id="health-note">有请求完成后显示成功率</p>
-        </div>
-       </div>
-       <p class="card-footnote">按成功与错误计数计算；重试次数单独统计。</p>
       </div>
-      <div class="card token-card">
-       <div class="card-heading">
-        <h3>Token 用量</h3>
-        <span class="pill">Express 通道</span>
-       </div>
-       <div class="token-total">
-        <span class="lbl">累计消耗</span>
-        <strong class="val" id="t-total">—</strong>
-        <span>tokens</span>
-       </div>
-       <div class="token-row">
-        <div>
-         <span>
-          输入
-          <small>Prompt</small>
-         </span>
-         <strong class="val" id="t-prompt">—</strong>
+
+      <nav class="nav-list" aria-label="主导航" role="tablist">
+        <button type="button" class="nav-item active"  role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true" tabindex="0" data-tab="overview" aria-current="page">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg>
+          数据概览
+        </button>
+        <button type="button" class="nav-item"  role="tab" id="tab-channel" aria-controls="panel-channel" aria-selected="false" tabindex="-1" data-tab="channel">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+          通道与凭证
+          <span class="nav-badge num" id="navKeyBadge">0</span>
+        </button>
+        <button type="button" class="nav-item"  role="tab" id="tab-params" aria-controls="panel-params" aria-selected="false" tabindex="-1" data-tab="params">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+          模型参数
+        </button>
+        <button type="button" class="nav-item"  role="tab" id="tab-logs" aria-controls="panel-logs" aria-selected="false" tabindex="-1" data-tab="logs">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          运行日志
+          <span class="nav-badge num" id="navRecBadge">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-section">
+        <div class="sidebar-label">
+          <span>主题配色</span>
+          <span class="muted-note" id="sideThemeDesc">冰透波子汽水</span>
         </div>
-        <div class="token-track">
-         <div class="token-fill" id="prompt-bar">
-         </div>
-        </div>
-       </div>
-       <div class="token-row">
-        <div>
-         <span>
-          输出
-          <small>Completion</small>
-         </span>
-         <strong class="val" id="t-comp">—</strong>
-        </div>
-        <div class="token-track">
-         <div class="token-fill output" id="completion-bar">
-         </div>
-        </div>
-       </div>
-       <p class="card-footnote">进度条表示各自占总量的比例。Cookie 通道不回传用量。</p>
+        <div class="theme-grid" id="sideThemeGrid" role="group" aria-label="选择主题配色"></div>
       </div>
-     </div>
+
+      <div class="sidebar-actions">
+        <div class="sidebar-uptime num" id="sideUptimeText">已运行 0.0 h</div>
+        <button type="button" class="side-btn" onclick="revokeAllSessions()">撤销全部会话</button>
+        <button type="button" class="side-btn" id="sideFxBtn" onclick="toggleFxPaused()" aria-pressed="false">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M10 9v6m4-6v6"/></svg>
+          <span id="sideFxText">氛围动效：开</span>
+        </button>
+        <button type="button" class="side-btn" id="sideSfxBtn" onclick="toggleSfx()" aria-pressed="false">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+          <span id="sideSfxText">触控音效：关</span>
+        </button>
+        <button type="button" class="side-btn" id="sideCopyBtn">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          复制 /v1 接口地址
+        </button>
+        <button type="button" class="side-btn" onclick="logout()">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          退出登录
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Content Stage -->
+    <main class="main-stage" id="mainContent" tabindex="-1">
+      <div class="stage-inner">
+        <label class="mobile-quick-nav" for="mobile-nav">
+          <span>跳转</span>
+          <select class="field-select" id="mobile-nav" onchange="switchTab(this.value)">
+            <option value="overview">数据概览</option>
+            <option value="channel">通道与凭证</option>
+            <option value="params">模型参数</option>
+            <option value="runtime">运行设置</option>
+            <option value="requests">请求监控</option>
+            <option value="logs">运行日志</option>
+          </select>
+        </label>
+        <div class="status-banner is-hidden" id="netStatusBanner" role="alert">
+          <span id="netStatusText">连接后台服务失败，数据可能已过期。</span>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="retryAllFetches()">重新连接</button>
+        </div>
+
+        <!-- =============================================================
+             TAB 1: 数据概览 (OVERVIEW)
+             ============================================================= -->
+        <section class="tab-panel active" id="panel-overview" aria-labelledby="title-overview">
+          <div class="page-header">
+            <div class="page-title-wrap">
+              <h1 class="page-title" id="title-overview">数据概览</h1>
+              <p class="page-desc" id="overviewCoverage">已完成调用、用量和分模型趋势 · SQLite 历史统计</p>
+            </div>
+            <div class="header-controls">
+              <div class="segmented" role="group" aria-label="统计时间范围">
+                <button type="button" class="seg-btn active" data-range="today" aria-pressed="true" onclick="setRange('today')">今日</button>
+                <button type="button" class="seg-btn" data-range="7d" aria-pressed="false" onclick="setRange('7d')">近 7 天</button>
+                <button type="button" class="seg-btn" data-range="all" aria-pressed="false" onclick="setRange('all')">全部累计</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Dynamic Live Stream X-Ray Pulse Capsule -->
+          <div class="pulse-wrapper" id="pulseWrapper" aria-live="polite">
+            <div class="pulse-stack" id="pulseStack"></div>
+          </div>
+
+          <!-- 4 Core KPI Cards -->
+          <div class="kpi-grid">
+            <div class="glass-card kpi-card" data-kpi="total" style="--kpi-color: var(--primary);">
+              <div class="kpi-head">
+                <span class="kpi-label">总请求</span>
+                <span class="card-icon">
+                  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+                </span>
+              </div>
+              <div class="kpi-val num" id="kpiTotal"><span class="skel-val" aria-label="加载中"></span></div>
+              <div class="kpi-foot" id="kpiTotalSub">正在同步统计…</div>
+            </div>
+
+            <div class="glass-card kpi-card" data-kpi="ok" style="--kpi-color: var(--success);">
+              <div class="kpi-head">
+                <span class="kpi-label">成功响应</span>
+                <span class="card-icon mint">
+                  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+                </span>
+              </div>
+              <div class="kpi-val num" id="kpiOk"><span class="skel-val" aria-label="加载中"></span></div>
+              <div class="kpi-foot" id="kpiOkSub">待命</div>
+            </div>
+
+            <div class="glass-card kpi-card" data-kpi="retry" style="--kpi-color: var(--warning);">
+              <div class="kpi-head">
+                <span class="kpi-label">拥堵重试</span>
+                <span class="card-icon warn">
+                  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                </span>
+              </div>
+              <div class="kpi-val num" id="kpiRetry"><span class="skel-val" aria-label="加载中"></span></div>
+              <div class="kpi-foot" id="kpiRetrySub">限流或连接异常后重试</div>
+            </div>
+
+            <div class="glass-card kpi-card" data-kpi="err" style="--kpi-color: var(--danger);">
+              <div class="kpi-head">
+                <span class="kpi-label">错误 / 拦截</span>
+                <span class="card-icon danger">
+                  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+                </span>
+              </div>
+              <div class="kpi-val num" id="kpiErr"><span class="skel-val" aria-label="加载中"></span></div>
+              <div class="kpi-foot" id="kpiErrSub">以已完成请求为准</div>
+            </div>
+          </div>
+
+          <!-- Dual-Column Pure SVG Charts -->
+          <div class="viz-grid">
+            <!-- Left: Health Donut + 7-Day Trend -->
+            <div class="glass-card health-card" data-card="ov-health">
+              <div class="card-header card-header-compact">
+                <div class="card-title-group">
+                  <span class="card-icon mint">
+                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                  </span>
+                  <div>
+                    <h2 class="card-title">服务健康度</h2>
+                    <div class="card-sub">可用率与近 7 天活跃趋势</div>
+                  </div>
+                </div>
+                <span class="pill primary num" id="healthStatusPill">待命</span>
+              </div>
+
+              <div class="donut-stage">
+                <div class="donut-box">
+                  <svg viewBox="0 0 128 128" id="healthDonutSvg" role="img" aria-label="服务可用率环形图"></svg>
+                  <div class="donut-center">
+                    <div class="donut-pct num" id="donutPct">--</div>
+                    <div class="donut-sub" id="donutSub">待命</div>
+                  </div>
+                </div>
+                <div class="donut-stats" id="donutLegend"></div>
+              </div>
+
+              <div class="spark-box">
+                <div class="spark-head">
+                  <span>近 7 天请求趋势</span>
+                  <span class="num text-primary-val" id="sparkSummary">峰值 0 / 日</span>
+                </div>
+                <svg class="spark-svg" viewBox="0 0 320 64" id="sparkSvg" role="img" aria-label="近 7 天请求量趋势图"></svg>
+                <div class="spark-axis num">
+                  <span>6天前</span>
+                  <span>4天前</span>
+                  <span>前天</span>
+                  <span>昨天</span>
+                  <span class="text-primary-val">今日</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right: Token & Implicit Prefix Cache Radar -->
+            <div class="glass-card token-card" data-card="ov-token">
+              <div class="card-header">
+                <div class="card-title-group">
+                  <span class="card-icon">
+                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                  </span>
+                  <div>
+                    <h2 class="card-title">Token 算力与隐式缓存雷达</h2>
+                    <div class="card-sub">实时追踪 Vertex 隐式前缀缓存命中率</div>
+                  </div>
+                </div>
+                <span class="pill success num" id="cacheHitBadge">
+                  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                  隐式缓存 0.0%
+                </span>
+              </div>
+
+              <div class="token-radar-list" id="tokenRadarList"></div>
+
+              <div class="token-footer">
+                <div>
+                  <div class="muted-note">累计总消耗 Tokens</div>
+                  <div class="secondary-note mt-1" id="tokenCacheSaveHint">暂无算力消耗记录</div>
+                </div>
+                <div class="num token-grand-total" id="tokenGrandTotal">0</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Per-Model Stats & Performance -->
+          <div class="glass-card" data-card="ov-models">
+            <div class="card-header">
+              <div class="card-title-group">
+                <span class="card-icon think">
+                  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+                </span>
+                <div>
+                  <h2 class="card-title">分模型统计与性能</h2>
+                  <div class="card-sub">仅展示当前时间范围内存在调用记录的模型（含缓存占比与速度）</div>
+                </div>
+              </div>
+              <div class="segmented" role="group" aria-label="模型排序方式">
+                <button type="button" class="seg-btn active" data-sort="calls" aria-pressed="true" onclick="setModelSort('calls')">按调用次数</button>
+                <button type="button" class="seg-btn" data-sort="tokens" aria-pressed="false" onclick="setModelSort('tokens')">按 Token 消耗</button>
+              </div>
+            </div>
+
+            <div class="model-list" id="modelStatsList"></div>
+            <div class="model-expand-wrap" id="modelExpandWrap"></div>
+          </div>
+        <div class="console-controls view" id="view-overview">
+  <p class="muted-note" id="request-overview"></p>
+  <div class="overview-shortcuts">
+    <button type="button" class="btn-ghost" onclick="switchTab('requests')">请求监控 <span id="request-active-badge">0</span></button>
+    <button type="button" class="btn-ghost" onclick="switchTab('runtime')">运行设置</button>
+    <button type="button" class="btn-ghost" onclick="jumpToModelTest()">连通实测</button>
+  </div>
      <div class="recent-grid" aria-label="近期请求摘要"><div class="card"><span class="lbl">近 15 分钟成功率</span><strong id="recent-rate">—</strong></div><div class="card"><span class="lbl">首回复 P50 / P95</span><strong id="recent-latency">—</strong></div><button class="card" onclick="switchTab('requests');document.getElementById('request-filter').value='error';requestMonitor.refresh()"><span class="lbl">近期失败</span><strong id="recent-errors">—</strong></button></div>
      <p class="card-footnote" id="recent-note">基于当前进程仍保留的记录；重启和记录回收会缩短样本范围。</p>
-     <details class="card connection-guide"><summary>API 接入信息与首次配置</summary><ol><li>在“通道与凭证”中添加并保存账号。</li><li>客户端选择 OpenAI 兼容接口，填写下方地址与控制台访问密码。</li><li>发送测试请求，在“请求监控”检查结果。</li></ol><label for="api-base">OpenAI Base URL</label><div class="connection-copy"><input id="api-base" class="inp" readonly><button class="btn-ghost" type="button" onclick="consoleForms.copyBase()">复制地址</button></div><p>Claude / Gemini 原生协议使用同一服务根地址，认证使用 API_KEY。</p></details>
-     <div class="quick-grid">
-      <button class="quick-card" onclick="switchTab('channel')">
-       <span aria-hidden="true" class="quick-icon">⌘</span>
-       <span>
-        <strong>管理通道与凭证</strong>
-        <small>API Key、Cookie 与出站代理</small>
-       </span>
-       <span aria-hidden="true">→</span>
-      </button>
-      <button class="quick-card" onclick="switchTab('params')">
-       <span aria-hidden="true" class="quick-icon">⚙</span>
-       <span>
-        <strong>调整模型行为</strong>
-        <small>思考、采样、首回复超时与重试</small>
-       </span>
-       <span aria-hidden="true">→</span>
-      </button>
-      <button class="quick-card" onclick="switchTab('logs')">
-       <span aria-hidden="true" class="quick-icon">≡</span>
-       <span>
-        <strong>查看运行日志</strong>
-        <small>定位异常与请求处理过程</small>
-       </span>
-       <span aria-hidden="true">→</span>
-      </button>
-     </div>
-    </section>
-    <!-- Channel -->
-    <section aria-labelledby="tab-channel" class="view hidden" id="view-channel" role="tabpanel" tabindex="0">
-     <div class="page-heading">
-      <div>
-       <p class="eyebrow">WORKSPACE / CHANNELS</p>
-       <h2>通道与凭证</h2>
-       <p>管理上游身份与网络出口，配置保存后立即生效。</p>
-      </div>
-     </div>
+     <details class="card connection-guide"><summary>API 接入信息与首次配置</summary><ol><li>在“通道与凭证”中添加并保存账号。</li><li>客户端选择 OpenAI 兼容接口，填写下方地址与 API_KEY。</li><li>发送测试请求，在“请求监控”检查结果。</li></ol><label for="api-base">OpenAI Base URL</label><div class="connection-copy"><input id="api-base" class="inp" readonly><button class="btn-ghost" type="button" onclick="consoleForms.copyBase()">复制地址</button></div><p>Claude / Gemini 原生协议使用同一服务根地址，认证使用 API_KEY。</p></details>
+</div>
+</section>
+
+        <!-- =============================================================
+             TAB 2: 通道与凭证 (CHANNEL — 凭证配置 | 连通实测)
+             ============================================================= -->
+        <section class="tab-panel" id="panel-channel" aria-labelledby="title-channel">
+          <div class="page-header">
+            <div class="page-title-wrap">
+              <h1 class="page-title" id="title-channel">通道与凭证</h1>
+              <p class="page-desc">管理上游通道、凭证和代理，并实测单个凭证或默认路由。</p>
+            </div>
+            <div class="segmented" role="tablist" aria-label="通道与实测切换">
+              <button type="button" role="tab" aria-selected="true" aria-controls="channelSubConfig" class="seg-btn active" id="subChanConfigBtn" onclick="setChannelSub('config')">凭证配置</button>
+              <button type="button" role="tab" aria-selected="false" aria-controls="channelSubTest" class="seg-btn" id="subChanTestBtn" onclick="setChannelSub('test')">连通实测</button>
+            </div>
+          </div>
+
+          <!-- Sub-tab A: Credential Config -->
+          <div id="channelSubConfig" role="tabpanel" aria-labelledby="subChanConfigBtn">
+            <div class="console-controls view" id="view-channel">
      <div class="inline-notice hidden" id="channel-load-error" role="alert">
       <span>
       </span>
@@ -496,15 +634,182 @@
       </fieldset>
       </div></details>
      </div>
-    </section>
-    <section aria-labelledby="tab-params" class="view hidden" id="view-params" role="tabpanel" tabindex="0">
-     <div class="page-heading">
-      <div>
-       <p class="eyebrow">WORKSPACE / CONFIGURATION</p>
-       <h2>模型参数</h2>
-       <p>选择模型，按字段设置专属值；未覆盖的参数继续跟随默认值。</p>
-      </div>
-     </div>
+
+            </div>
+          </div>
+
+          <!-- Sub-tab B: Live Connectivity Test & Request Anatomy -->
+          <div id="channelSubTest" class="is-hidden" role="tabpanel" aria-labelledby="subChanTestBtn">
+            <div class="lab-split">
+              <!-- Left: Composer -->
+              <div class="glass-card" data-card="lab-send">
+                <div class="card-header card-header-compact">
+                  <div class="card-title-group">
+                    <span class="card-icon">
+                      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                    </span>
+                    <div>
+                      <h2 class="card-title">发包实测控制台</h2>
+                      <div class="card-sub">支持指定单把 Key 或 Cookie 无感直测，留空直接发送极简探针</div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="lab-target-row">
+                  <div class="field-group">
+                    <div class="field-label-row">
+                      <label class="field-label" for="labTarget">测试目标凭证</label>
+                      <span class="pill" id="labTargetModePill">跟随默认路由</span>
+                    </div>
+                    <select class="field-select" id="labTarget" onchange="onLabTargetChange()">
+                      <option value="auto">跟随当前全局路由（含轮询与容灾）</option>
+                      <option value="cookie">仅测 Studio Cookie 直连（单发直测）</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="lab-controls">
+                  <label class="sr-only" for="labModel">测试模型</label>
+                  <select class="field-select" id="labModel" translate="no" onchange="onLabModelChange()">
+                    <option value="gemini-4-carbon">gemini-4-carbon</option>
+                  </select>
+                  <div class="segmented" role="group" aria-label="传输方式">
+                    <button type="button" class="seg-btn active" id="labStreamYes" aria-pressed="true" onclick="setLabStream(true)">流式</button>
+                    <button type="button" class="seg-btn" id="labStreamNo" aria-pressed="false" onclick="setLabStream(false)">非流式</button>
+                  </div>
+                </div>
+
+                <label class="sr-only" for="labPrompt">测试提示词</label>
+                <textarea id="labPrompt" class="field-textarea field-textarea-lg" placeholder="输入任意测试提示词…（留空点发送将自动发出极简连通探针）" oninput="refreshLabInspector()"></textarea>
+
+                <button type="button" class="lab-accordion-btn" id="labOptToggle" aria-expanded="false" aria-controls="labOptionalArea" onclick="toggleLabOptional()">
+                  <svg aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                  附加 System / 模拟预填充（可选）
+                </button>
+
+                <div class="lab-optional" id="labOptionalArea">
+                  <div class="field-group">
+                    <label class="field-label" for="labSystem">System Prompt（可选）</label>
+                    <textarea id="labSystem" class="field-textarea field-textarea-sm" placeholder="可选系统指令…" oninput="refreshLabInspector()"></textarea>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="labPrefill">Assistant 模拟预填充（可选）</label>
+                    <textarea id="labPrefill" class="field-textarea field-textarea-sm" placeholder="可选尾部 assistant 预填充片段…" oninput="refreshLabInspector()"></textarea>
+                  </div>
+                </div>
+
+                <div class="flex-between mt-4">
+                  <span class="muted-note" id="labReadyHint">将按当前生效规则发往真实上游</span>
+                  <button type="button" class="btn btn-primary" id="labSendBtn" onclick="runLabTest()">
+                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+                    发送实测
+                  </button>
+                </div>
+              </div>
+
+              <!-- Right: 3-View Anatomy Panel -->
+              <div class="glass-card" data-card="lab-anatomy">
+                <div class="card-header card-header-compact">
+                  <div class="card-title-group">
+                    <span class="card-icon mint">
+                      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                    </span>
+                    <h2 class="card-title">实测解剖面板</h2>
+                  </div>
+                  <div class="segmented" role="tablist" aria-label="解剖视图切换">
+                    <button type="button" role="tab" aria-selected="true" aria-controls="labView-stream" class="seg-btn active" data-labview="stream" onclick="setLabView('stream')">实况流</button>
+                    <button type="button" role="tab" aria-selected="false" aria-controls="labView-inspect" class="seg-btn" data-labview="inspect" onclick="setLabView('inspect')">配置预览</button>
+                    <button type="button" role="tab" aria-selected="false" aria-controls="labView-tokens" class="seg-btn" data-labview="tokens" onclick="setLabView('tokens')">Token 体检</button>
+                  </div>
+                </div>
+
+                <!-- View 1: Live Stream -->
+                <div class="lab-subpanel active" id="labView-stream" role="tabpanel">
+                  <div class="lab-meta-bar is-hidden" id="labMetaBar">
+                    <span class="pill primary" id="labCredPill">等待命中凭证</span>
+                    <div class="record-tags" id="labMetaTags"></div>
+                    <button class="btn btn-ghost btn-sm is-hidden" type="button" id="labTraceLink">请求详情</button>
+                  </div>
+
+                  <div class="lab-error-box is-hidden" id="labErrorCard" role="alert">
+                    <div class="lab-error-head">
+                      <span class="pill danger num" id="labErrorCode">HTTP 500</span>
+                      <strong id="labErrorTitle">上游返回异常</strong>
+                    </div>
+                    <div class="lab-error-hint" id="labErrorHint"></div>
+                    <pre class="lab-error-detail" id="labErrorDetail"></pre>
+                  </div>
+
+                  <div class="thought-box is-hidden" id="labThoughtBox">
+                    <button type="button" class="thought-toggle" id="labThoughtToggleBtn" aria-expanded="true" aria-controls="labThoughtText" onclick="toggleLabThought()">
+                      <span class="flex-row">
+                        <svg aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                        <span id="labThoughtMeta">思考过程</span>
+                      </span>
+                      <span id="labThoughtStateText" class="muted-note">折叠</span>
+                    </button>
+                    <div class="thought-body" id="labThoughtText"></div>
+                  </div>
+
+                  <div class="stream-output stream-output-placeholder" id="labStreamText">选择测试目标与模型后点击「发送实测」，此处实时展示思考过程、正文吐字或生图预览，并在下方绘制连接 / 思考 / 吐字比例耗时条。</div>
+
+                  <div class="lab-image-gallery is-hidden" id="labImageGallery"></div>
+
+                  <div class="timing-box">
+                    <div class="timing-head">
+                      <strong>彩色耗时时间轴</strong>
+                      <span class="pill num" id="labSpeedPill">等待发包</span>
+                    </div>
+                    <div class="timing-bar" id="labTimingBar"></div>
+                    <div class="timing-legend num" id="labTimingLegend">
+                      <span><i class="swatch-dot" style="background:var(--warning)" aria-hidden="true"></i> 连接 —</span>
+                      <span><i class="swatch-dot" style="background:var(--think)" aria-hidden="true"></i> 思考 —</span>
+                      <span><i class="swatch-dot" style="background:var(--accent)" aria-hidden="true"></i> 吐字 —</span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- View 2: Outbound Inspector -->
+                <div class="lab-subpanel" id="labView-inspect" role="tabpanel">
+                  <div class="inspect-grid" id="labInspectGrid"></div>
+                  <pre class="json-pre" id="labInspectJson"></pre>
+                </div>
+
+                <!-- View 3: Token Checkup -->
+                <div class="lab-subpanel" id="labView-tokens" role="tabpanel">
+                  <div class="mb-4">
+                    <div class="flex-between mb-3">
+                      <span class="field-label">单次 Token 结构占比</span>
+                      <span class="num secondary-note" id="labTokTotal">等待实测数据</span>
+                    </div>
+                    <div class="stacked-bar stacked-bar-lg" id="labTokBar"></div>
+                  </div>
+                  <div class="inspect-grid" id="labTokenGrid"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- =============================================================
+             TAB 3: 模型参数 (PARAMS)
+             ============================================================= -->
+        <section class="tab-panel" id="panel-params" aria-labelledby="title-params">
+          <div class="page-header">
+            <div class="page-title-wrap">
+              <h1 class="page-title" id="title-params">模型参数</h1>
+              <p class="page-desc">按模型精细控制思考强度、预填充与抗截断、生图参数及全局容灾；废弃采样参数由后端静默自动剥离。</p>
+            </div>
+            <div class="segmented" role="tablist" aria-label="参数分区切换">
+              <button type="button" role="tab" aria-selected="true" aria-controls="paramsSubModel" class="seg-btn active" id="subParamModelBtn" onclick="setParamsSub('model')">按模型参数配置</button>
+              <button type="button" role="tab" aria-selected="false" aria-controls="paramsSubGlobal" class="seg-btn" id="subParamGlobalBtn" onclick="setParamsSub('global')">运行设置</button>
+            </div>
+          </div>
+
+          <!-- Sub-tab A: Per-Model Config -->
+          <div id="paramsSubModel" role="tabpanel" aria-labelledby="subParamModelBtn">
+            <div class="console-controls view" id="view-params">
+            <button type="button" class="btn-ghost mb-3" onclick="jumpToModelTest()">实测当前模型</button>
      <div class="inline-notice hidden" id="params-load-error" role="alert">
       <span>
       </span>
@@ -1022,9 +1327,13 @@
       </div>
      <div class="model-save-footer"><span id="model-footer-scope">保存到：全局默认</span><button type="button" class="btn" onclick="runAction(this,saveModelOverride)">保存当前参数</button></div>
      </fieldset>
-    </section>
-    <section aria-labelledby="tab-runtime" class="view hidden" id="view-runtime" role="tabpanel" tabindex="0">
-     <div class="page-heading"><div><p class="eyebrow">WORKSPACE / RUNTIME</p><h2>运行设置</h2><p>按任务配置超时、交付与资源限制。修改后统一保存，对所有模型生效。</p></div></div>
+
+            </div>
+          </div>
+
+          <!-- Sub-tab B: Global Infrastructure -->
+          <div id="paramsSubGlobal" role="tabpanel" aria-labelledby="subParamGlobalBtn" class="is-hidden">
+            <div class="console-controls view" id="view-runtime">
      <div class="inline-notice hidden" id="runtime-load-error" role="alert"><span></span><button class="btn-ghost" onclick="runAction(this,loadParams)">重新加载配置</button></div>
      <nav class="settings-jump" aria-label="运行设置分区"><a href="#runtime-failed-request">失败诊断</a><a href="#runtime-network">上游区域</a><a href="#runtime-retry">重试</a><a href="#runtime-transport">超时与续传</a><a href="#runtime-delivery">交付开关</a><a href="#runtime-cookie-refresh">Cookie 续期</a><a href="#runtime-resources">图片压缩</a><a href="#runtime-keepalive">保活</a><a href="#runtime-compatibility">预填充兼容</a></nav>
      <div class="settings-divider" id="global-settings">
@@ -1577,16 +1886,85 @@
        <button class="btn px-5 py-2.5 text-sm" onclick="runAction(this,()=&gt;saveSettings())">保存全局设置</button>
       </div>
      </fieldset>
-    </section>
-    <!-- Request monitor -->
-    <section aria-labelledby="tab-requests" class="view hidden" id="view-requests" role="tabpanel" tabindex="0">
-     <div class="page-heading">
-      <div>
-       <p class="eyebrow">WORKSPACE / REQUESTS</p>
-       <h2>请求监控</h2>
-       <p>跟踪每次请求的阶段、首回复、重试与连接状态。</p>
+
+            </div>
+          </div>
+        </section>
+
+        <!-- =============================================================
+             TAB 4: 运行日志 (LOGS)
+             ============================================================= -->
+        <section class="tab-panel" id="panel-logs" aria-labelledby="title-logs">
+          <div class="page-header">
+            <div class="page-title-wrap">
+              <h1 class="page-title" id="title-logs">运行日志</h1>
+              <p class="page-desc">查看历史调用摘要、实时日志和请求诊断。</p>
+            </div>
+            <div class="segmented" role="tablist" aria-label="日志视图切换">
+              <button type="button" role="tab" aria-selected="true" aria-controls="logsSubTerminal" class="seg-btn active" id="logsSubTermBtn" onclick="setLogsSub('terminal')">实时终端</button>
+              <button type="button" role="tab" aria-selected="false" aria-controls="logsSubRecords" class="seg-btn" id="logsSubRecBtn" onclick="setLogsSub('records')">调用记录</button>
+              <button type="button" role="tab" aria-selected="false" aria-controls="logsSubRequests" class="seg-btn" id="logsSubReqBtn" tabindex="-1" onclick="setLogsSub('requests')">请求监控</button>
+            </div>
+          </div>
+
+          <!-- Sub-tab A: Live Terminal (Default First) -->
+          <div id="logsSubTerminal" role="tabpanel" aria-labelledby="logsSubTermBtn">
+            <div class="console-controls view" id="view-logs">
+     <div class="card logs-card glass-card">
+      <div class="log-toolbar">
+       <div class="log-title">
+        <span aria-hidden="true" class="status-dot pending" id="log-connection">
+        </span>
+        <strong>实时终端</strong>
+        <span class="lbl" id="log-state" role="status">连接中…</span>
+       </div>
+       <div class="log-actions">
+        <input aria-label="搜索日志" class="inp" id="log-search" placeholder="搜索日志内容 / 请求 ID" type="search"/>
+        <select aria-label="筛选日志级别" class="inp" id="log-level">
+         <option value="all">全部级别</option>
+         <option value="error">错误</option>
+         <option value="warning">警告 / 重试</option>
+        </select>
+        <button aria-pressed="true" class="btn-ghost" id="log-follow" type="button">自动滚动：开</button>
+        <button class="btn-ghost" id="log-clear" type="button">清空显示</button>
+        <button class="btn-ghost" id="log-copy" type="button">复制可见日志</button>
+       </div>
+      </div>
+      <div aria-label="实时运行日志" class="log log-window terminal-box" id="logwin" tabindex="0">
+      </div>
+      <div class="log-footer">
+       <span id="log-count">0 条日志</span>
+       <span>点击日志复制 · 最多显示 500 条</span>
       </div>
      </div>
+
+            </div>
+          </div>
+
+          <!-- Sub-tab B: Persistent Call Records -->
+          <div class="is-hidden" id="logsSubRecords" data-card="lg-records" role="tabpanel" aria-labelledby="logsSubRecBtn">
+            <div class="glass-card mb-4"><div class="log-toolbar">
+              <div class="segmented" role="group" aria-label="调用记录状态筛选">
+                <button type="button" class="seg-btn active" id="fltRecAll" data-recfilter="all" aria-pressed="true" onclick="setRecFilter('all')">全部 (0)</button>
+                <button type="button" class="seg-btn" id="fltRecOk" data-recfilter="ok" aria-pressed="false" onclick="setRecFilter('ok')">成功 (0)</button>
+                <button type="button" class="seg-btn" id="fltRecErr" data-recfilter="err" aria-pressed="false" onclick="setRecFilter('err')">失败 (0)</button>
+              </div>
+              <div class="flex-row rec-metrics-bar">
+                <span class="pill num" id="recAvgTtft">平均首字 —</span>
+                <span class="pill num" id="recAvgTps">平均速度 —</span>
+                <span class="pill success num" id="recAvgCache">平均缓存 —</span>
+                <button type="button" class="btn btn-danger-soft btn-sm" onclick="clearCallRecords()">清空记录</button>
+              </div>
+            </div>
+
+            <label class="record-search">搜索调用<input type="search" class="field-input" id="recordSearch" placeholder="模型或请求 ID"></label>
+            <div class="record-list" id="recordList"></div>
+            <button type="button" class="btn btn-ghost record-more is-hidden" id="recordMore">显示更多记录</button>
+            </div>
+          </div>
+          <div class="is-hidden" id="logsSubRequests" role="tabpanel" aria-labelledby="logsSubReqBtn">
+            <div class="console-controls view hidden" id="view-requests">
+              <h2 class="page-title mb-3">实时请求诊断</h2>
      <div class="stat-grid request-stats">
       <div class="card stat-card compact">
        <div class="lbl">前端连接</div>
@@ -1654,52 +2032,60 @@
       <summary>记录保留与诊断说明</summary>
       <p class="lbl mt-3">活跃请求置顶；已结束记录最多保留 500 条、1 小时，诊断文本预算 16 MiB，容量满时提前回收旧记录。每条保留最近 160 个阶段事件与 200 条关联日志。数据属于当前进程，重启后清空。</p>
      </details>
-    </section>
-    <!-- Logs -->
-    <section aria-labelledby="tab-logs" class="view hidden" id="view-logs" role="tabpanel" tabindex="0">
-     <div class="page-heading">
-      <div>
-       <p class="eyebrow">WORKSPACE / LOGS</p>
-       <h2>运行日志</h2>
-       <p>实时查看服务事件，点击请求 ID 可打开关联详情。</p>
+
+            </div>
+          </div>
+        </section>
+
       </div>
-     </div>
-     <div class="card logs-card">
-      <div class="log-toolbar">
-       <div class="log-title">
-        <span aria-hidden="true" class="status-dot pending" id="log-connection">
-        </span>
-        <strong>实时事件流</strong>
-        <span class="lbl" id="log-state" role="status">连接中…</span>
-       </div>
-       <div class="log-actions">
-        <input aria-label="搜索日志" class="inp" id="log-search" placeholder="搜索日志内容 / 请求 ID" type="search"/>
-        <select aria-label="筛选日志级别" class="inp" id="log-level">
-         <option value="all">全部级别</option>
-         <option value="error">错误</option>
-         <option value="warning">警告 / 重试</option>
-        </select>
-        <button aria-pressed="true" class="btn-ghost" id="log-follow" type="button">自动滚动：开</button>
-        <button class="btn-ghost" id="log-clear" type="button">清空显示</button>
-       </div>
-      </div>
-      <div aria-label="实时运行日志" class="log log-window" id="logwin" tabindex="0">
-      </div>
-      <div class="log-footer">
-       <span id="log-count">0 条日志</span>
-       <span>最多显示最近 500 条 · 清空仅影响本页显示</span>
-      </div>
-     </div>
-    </section>
-   </main>
-   <footer class="app-footer">
-    <span>agentplatform2api</span>
-    <span>运行数据仅属于当前进程 · 设置保存后立即生效</span>
-   </footer>
+    </main>
   </div>
-  <div aria-live="polite" class="toast" id="toast" role="status">
+
+  <!-- MOBILE 4-TAB BOTTOM NAV (<768px) -->
+  <nav class="mobile-bottom-nav" aria-label="移动端主导航">
+    <button type="button" class="mob-tab active" data-tab="overview" aria-current="page">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg>
+      <span class="mob-tab-label-row">概览<span class="mob-tab-live-wave is-hidden" id="mobLiveWave" aria-hidden="true"><i></i><i></i><i></i></span></span>
+    </button>
+    <button type="button" class="mob-tab" data-tab="channel">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+      <span class="mob-tab-label-row">通道<span class="mob-tab-quiet-num" id="mobKeyCount"></span></span>
+    </button>
+    <button type="button" class="mob-tab" data-tab="params">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+      <span class="mob-tab-label-row">参数</span>
+    </button>
+    <button type="button" class="mob-tab" data-tab="logs">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+      <span class="mob-tab-label-row">日志</span>
+    </button>
+  </nav>
+
+  <!-- FLOATING UNSAVED-CHANGES BAR -->
+
+
+  <!-- UNSAVED GUARD MODAL -->
+
+
+  <!-- DESTRUCTIVE CONFIRMATION MODAL (Key Delete / Clear Records / Clear Override) -->
+  <dialog class="native-modal" id="confirmModal" aria-labelledby="confirmModalTitle" closedby="any">
+    <div class="glass-card modal-card">
+      <h2 class="modal-title" id="confirmModalTitle">确认操作</h2>
+      <p class="modal-desc" id="confirmModalDesc"></p>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost btn-sm" id="confirmCancelBtn" onclick="closeConfirmModal()">取消</button>
+        <button type="button" class="btn btn-danger-soft btn-sm" id="confirmOkBtn" onclick="runConfirmModalAction()">确认执行</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Live Status Toast Host -->
+  <div class="toast-host" id="toastHost" role="status" aria-live="polite" aria-atomic="false"></div>
+
+<div class="console-controls">
+<div aria-live="polite" class="toast" id="toast" role="status">
   </div>
-  <dialog id="proxy-dialog" aria-labelledby="proxy-dialog-title" aria-describedby="proxy-dialog-hint">
+<dialog id="proxy-dialog" aria-labelledby="proxy-dialog-title" aria-describedby="proxy-dialog-hint">
    <div class="proxy-dialog-head"><div><h2 id="proxy-dialog-title">代理列表</h2><p id="proxy-dialog-hint"></p></div><button type="button" class="btn-ghost" id="proxy-dialog-close" aria-label="关闭代理编辑器">关闭</button></div>
    <div class="proxy-nav" role="tablist" aria-label="代理管理">
     <button type="button" id="proxy-tab-list" role="tab" aria-controls="proxy-panel-list" aria-selected="true" onclick="switchProxyView('list')">代理列表 <span id="proxy-editor-count">0 / 32</span></button>
@@ -1747,7 +2133,7 @@
    <div class="proxy-close-prompt hidden" id="proxy-close-prompt" role="alert"><span>有未保存的编辑，关闭后将丢弃。</span><button type="button" class="btn-ghost" onclick="document.getElementById('proxy-close-prompt').classList.add('hidden')">继续编辑</button><button type="button" class="btn-ghost" onclick="closeProxyEditor(true)">放弃并关闭</button></div>
    <div class="proxy-dialog-foot"><span id="proxy-save-hint">排序、删除和编辑仅修改当前草稿</span><div><button type="button" class="btn-ghost" id="proxy-dialog-cancel">放弃草稿</button><button type="button" class="btn-ghost" id="proxy-dialog-apply" onclick="runAction(this,()=>applyProxyEditor())">应用到页面草稿</button><button type="button" class="btn" id="proxy-dialog-save" onclick="runAction(this,()=>applyProxyEditor(true))">保存并生效</button></div></div>
   </dialog>
-  <dialog aria-describedby="request-detail-id" aria-labelledby="request-detail-title" id="request-dialog">
+<dialog aria-describedby="request-detail-id" aria-labelledby="request-detail-title" id="request-dialog">
    <div class="request-detail-head">
     <div>
      <h2 class="text-sm font-semibold" id="request-detail-title">请求详情</h2>
@@ -1759,6 +2145,11 @@
    <div class="request-detail-body">
     <div id="request-detail-state" role="status">
     </div>
+    <div class="toolbar-actions mt-2" id="request-live-actions" hidden>
+      <button class="btn-ghost" id="request-expedite" type="button" title="仅提前结束本地退避">提前重试</button>
+      <button class="btn-ghost" id="request-abort" type="button">中止续传任务</button>
+    </div>
+    <p class="lbl mt-2" id="request-action-result" role="status"></p>
     <div class="mt-3" id="request-raw-body-actions" hidden>
      <a class="btn-ghost" id="request-raw-body-download" download referrerpolicy="no-referrer" aria-describedby="request-raw-body-warning">下载原始请求体</a>
      <p class="lbl mt-2" id="request-raw-body-warning">文件未经脱敏，可能含敏感信息。下载的副本不会随服务端清理，请妥善保管。</p>
@@ -1767,5 +2158,18 @@
     </div>
    </div>
   </dialog>
- </body>
+</div>
+  <script src="/static/theme-fx.js"></script>
+  <script data-cfasync="false" defer="" src="/static/credential-list.js"></script>
+  <script data-cfasync="false" defer="" src="/static/dashboard.js"></script>
+  <script data-cfasync="false" defer="" src="/static/console-models.js"></script>
+  <script data-cfasync="false" defer="" src="/static/console-overview.js"></script>
+  <script data-cfasync="false" defer="" src="/static/console-logs.js"></script>
+  <script data-cfasync="false" defer="" src="/static/proxy-editor.js"></script>
+  <script data-cfasync="false" defer="" src="/static/channel-config.js"></script>
+  <script data-cfasync="false" defer="" src="/static/console-forms.js"></script>
+  <script data-cfasync="false" defer="" src="/static/request-monitor.js"></script>
+  <script data-cfasync="false" defer="" src="/static/console-bootstrap.js"></script>
+  <script data-cfasync="false" defer src="/static/app.js"></script>
+</body>
 </html>

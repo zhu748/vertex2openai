@@ -217,6 +217,14 @@ def create_generation_config(request: OpenAIRequest, *, settings: dict | None = 
             config["tool_config"] = tool_config
 
     mc.sanitize_sampling(config, profile)
+    if config.get("max_output_tokens") is not None and not profile["is_image"]:
+        fake_streaming = app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED)
+        real_stream = bool(getattr(request, "stream", False) and not fake_streaming)
+        clamped = mc.clamp_max_output_tokens(request.model or "", config["max_output_tokens"], real_stream)
+        if clamped is None:
+            config.pop("max_output_tokens", None)
+        else:
+            config["max_output_tokens"] = clamped
     if tools:
         config["tools"] = tools
     return config

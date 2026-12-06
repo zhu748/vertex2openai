@@ -18,7 +18,7 @@ from response_validation import AntiTruncationError, IncompleteResponseError
 from generation_policy import generation_setting, retry_settings_snapshot
 from runtime_state import app_state
 from upstream_errors import error_status
-from request_tracking import retry_wait
+from request_tracking import retry_expedited, retry_wait
 
 Number = TypeVar("Number", int, float)
 
@@ -329,7 +329,8 @@ def _retry_delay_value(retry_after: Optional[str], default: float, attempt: int 
 
 def retry_delay(retry_after: Optional[str], default: float, attempt: int = 0, jitter: float = 1.0, *, error=None, identity_rotates: bool = True) -> float:
     delay = _retry_delay_value(retry_after, default, attempt, jitter, identity_rotates=identity_rotates)
-    retry_wait(delay, error or "上游返回可重试错误或连接失败，详见关联日志。")
+    retry_wait(delay, error or "上游返回可重试错误或连接失败，详见关联日志。",
+               expedite_allowed=retry_after is None)
     return delay
 
 
@@ -349,6 +350,6 @@ async def wait_for_retry(request, delay: float) -> bool:
             except Exception:
                 pass
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if remaining <= 0 or retry_expedited():
             return True
         await asyncio.sleep(min(remaining, 0.5))

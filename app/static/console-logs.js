@@ -82,6 +82,29 @@
     logwin.replaceChildren();
     filterLogs();
   });
+  async function copyLogText(text) {
+    if (!text) return toast('当前没有可复制的日志');
+    try {
+      await navigator.clipboard.writeText(text);
+      toast('已复制日志');
+    } catch {
+      toast('复制失败，请选择日志文本后手动复制');
+    }
+  }
+  $('log-copy').addEventListener('click', () =>
+    copyLogText(
+      [...logwin.children]
+        .filter((row) => !row.hidden)
+        .map((row) => row.textContent)
+        .join('\n')
+    )
+  );
+  logwin.addEventListener('click', (event) => {
+    const row = event.target.closest('.log-line');
+    if (row && !event.target.closest('button') && !window.getSelection()?.toString()) {
+      copyLogText(row.textContent);
+    }
+  });
   try {
     const es = new EventSource('/stream-logs');
     es.onopen = () => {

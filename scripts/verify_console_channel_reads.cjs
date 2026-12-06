@@ -60,7 +60,7 @@ async function page(boot, setup) {
     };
     const test = setup({ w, el, d, requests, tick, plan, retry, select, shows, note, keyButton });
     return async () => {
-      d.querySelector('.tab[data-tab=channel]').click();
+      d.querySelector('#tab-channel').click();
       await test();
       for (const [id, remaining] of queues) assert.equal(remaining.length, 0, id + ' not requested');
     };

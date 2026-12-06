@@ -10,9 +10,10 @@ from starlette.convertors import PathConvertor, register_url_convertor
 
 import config
 import model_capabilities as mc
+from model_catalog import catalog_variant_ids
 from console_auth import require_auth
 from keepalive import keepalive_service
-from model_loader import get_express_models
+from model_loader import get_express_models, get_models_config
 from model_resource import parse_google_model_resource
 from model_settings import ModelSettingsBase, model_override_lookup_keys, model_override_receipt
 from runtime_state import app_state, SettingsConflictError
@@ -135,13 +136,18 @@ async def get_capabilities_api(_auth: bool = Depends(require_auth)):
     # 能力摘要要反映该模型生效的采样策略，否则控制台提示与实际下发不一致
     # （设置基底只取一次：旧实现每个模型都全量 deepcopy 整个设置树）
     settings_base, saved_overrides = app_state.get_model_editor_settings()
-    # 摘要只读取 sampling_policy；不要为每个模型复制无关的全局列表（如代理池）。
+    # 能力与实测目录只读取相关设置，避免每个模型复制代理池等全局列表。
     # 仍沿用同一快照的首个匹配覆盖记录，与生成请求的设置解析顺序一致。
     projection = ModelSettingsBase({
         "sampling_policy": settings_base.get("sampling_policy"),
+        "anti_truncation_mode": settings_base.get("anti_truncation_mode", "off"),
         "model_overrides": settings_base.get("model_overrides"),
     })
-    caps = {m: mc.capabilities_summary(m, projection.settings_for(m)) for m in models}
+    caps, lab_variants = {}, {}
+    for model in models:
+        settings = projection.settings_for(model)
+        caps[model] = mc.capabilities_summary(model, settings)
+        lab_variants[model] = catalog_variant_ids(model, settings)
     # 附带各模型是否已有专属参数覆盖，供前端标示
     overrides = settings_base["model_overrides"]
     # Fallback keys are presentation metadata, not owned override records.
@@ -153,7 +159,8 @@ async def get_capabilities_api(_auth: bool = Depends(require_auth)):
             capability["settings_read_only"] = True
         elif fallbacks := list(model_override_lookup_keys(m))[1:]:
             override_fallbacks[m] = fallbacks
-    return JSONResponse(content={"models": models, "capabilities": caps, "overrides": overrides,
+    categories = (await get_models_config()).get("categories", []) if models else []
+    return JSONResponse(content={"models": models, "categories": categories, "lab_variants": lab_variants, "capabilities": caps, "overrides": overrides,
                                  "saved_overrides": saved_overrides,
                                  "override_fallbacks": override_fallbacks,
                                  "builtin_overrides": config.DEFAULT_SETTINGS["model_overrides"]},

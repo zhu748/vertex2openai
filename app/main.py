@@ -21,6 +21,8 @@ from routes import (
     chat_api,
     claude_api,
     console,
+    console_lab,
+    console_metrics,
     credentials_api,
     gemini_native,
     generated_images,
@@ -112,6 +114,8 @@ async def _claude_error_handler(request, exc: ClaudeAPIError):
 
 for router in (
     console.router,
+    console_lab.router,
+    console_metrics.router,
     system_api.router,
     settings_api.router,
     credentials_api.router,

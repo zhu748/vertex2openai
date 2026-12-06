@@ -20,6 +20,7 @@ import upstream_errors
 import config
 from express_key_manager import ExpressKeyManager
 from logger import ProxyStats
+from request_tracking import RequestTrace, current_trace
 from retry_policy import retry_delay
 from upstreams import express_sdk
 from upstreams import cookie_transport, cookie_delivery, cookie_proxy
@@ -249,6 +250,30 @@ class StreamRetryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(calls, retries_at)
                 self.assertEqual(1 + remaining.count(": keep-alive\n\n"), heartbeat_count)
                 self.assertEqual(sum("answer" in frame for frame in remaining), int(not gone))
+
+    async def test_fake_stream_sends_heartbeats_until_console_expedites_backoff(self):
+        self.settings.update(retry_backoff_seconds=15, retry_jitter_seconds=0, fake_streaming_interval=0.01)
+        generate = mock.AsyncMock(side_effect=[api_error(503), text_response()])
+        client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+        obj = api_helpers.OpenAIRequest(model="gemini-3.6-flash", messages=[], stream=True)
+        trace = RequestTrace("/v1/chat/completions")
+        trace.start_generation()
+        token = current_trace.set(trace)
+        frames = api_helpers.gemini_fake_stream_generator(client, obj.model, [], {}, obj, False)
+
+        async def collect():
+            return "".join([frame async for frame in frames])
+
+        try:
+            self.assertEqual(await anext(frames), api_helpers.HEARTBEAT_FRAME)
+            self.assertEqual(await asyncio.wait_for(anext(frames), 3), api_helpers.HEARTBEAT_FRAME)
+            self.assertEqual(generate.await_count, 1)
+            self.assertTrue(trace.expedite_retry())
+            self.assertIn("answer", await asyncio.wait_for(collect(), 3))
+            self.assertEqual(generate.await_count, 2)
+        finally:
+            await frames.aclose()
+            current_trace.reset(token)
 
     async def test_nonstream_backoff_stops_on_disconnect(self):
         generate = mock.AsyncMock(side_effect=api_error(429))

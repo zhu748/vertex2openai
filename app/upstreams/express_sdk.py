@@ -16,6 +16,7 @@ from upstreams.request_preparation import prepare_messages
 from upstreams.express_pipeline import execute_gemini_call
 from message_processing import create_gemini_prompt
 from client_pool import get_pooled_express_client
+from credential_config import credential_target
 import model_capabilities as mc
 from runtime_state import app_state
 from proxy_resolver import ProxyResolveError
@@ -170,7 +171,7 @@ class ExpressSDKUpstream(BaseUpstream):
                 content=create_openai_error_response(400, model_error, "invalid_request_error"),
             )
 
-        if express_key_manager_instance.get_total_keys() == 0:
+        if credential_record is None and express_key_manager_instance.get_total_keys() == 0:
             error_msg = (
                 "未配置任何 Express API Key，无法调用 Gemini Express Mode"
                 "（请在控制台「通道与凭证」页添加，或设环境变量 VERTEX_EXPRESS_API_KEY）。"
@@ -197,7 +198,8 @@ class ExpressSDKUpstream(BaseUpstream):
         def pin_route_identity() -> object:
             return pin_identities[express_api_key]
 
-        track_configure(project_id=key_record.get("project_id", ""))
+        track_configure(project_id=key_record.get("project_id", ""),
+                        credential_target=credential_target("express", key_record))
         _inj_settings = app_state.get_model_settings(base_model_name)
         # 多账号：location 钉定用**这个 Key 自己的**项目，而不是 Cookie 通道的全局项目
         model_to_call = resolve_express_model_path(
@@ -343,7 +345,8 @@ class ExpressSDKUpstream(BaseUpstream):
             model_path = resolve_express_model_path(
                 base_model_name, _inj_settings, key_project_id=record.get("project_id", "")
             )
-            track_configure(project_id=record.get("project_id", ""))
+            track_configure(project_id=record.get("project_id", ""),
+                            credential_target=credential_target("express", record))
             return (
                 client_to_use,
                 model_path,

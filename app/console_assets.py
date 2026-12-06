@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import QueryParams
 
 STATIC_DIR = Path(__file__).parent / "static"
+ASSET_SUFFIXES = {".js", ".css", ".webp", ".json"}
 
 
 @lru_cache(maxsize=1)
@@ -17,7 +18,7 @@ def _asset_manifest(directory: Path) -> tuple[str, frozenset[str]]:
     digest = hashlib.sha256()
     names = set()
     for path in sorted(directory.iterdir()):
-        if path.suffix in (".js", ".css") and path.is_file():
+        if path.suffix in ASSET_SUFFIXES and path.is_file():
             digest.update(path.name.encode())
             digest.update(path.read_bytes())
             names.add(path.name)
@@ -26,7 +27,7 @@ def _asset_manifest(directory: Path) -> tuple[str, frozenset[str]]:
 
 def versioned_assets(template: str) -> str:
     version, _ = _asset_manifest(STATIC_DIR)
-    return re.sub(r'((?:src|href)="/static/[^"?]+\.(?:js|css))"',
+    return re.sub(r'((?:src|href)="/static/[^"?]+\.(?:js|css|webp|json))"',
                   lambda match: f'{match[1]}?v={version}"', template)
 
 

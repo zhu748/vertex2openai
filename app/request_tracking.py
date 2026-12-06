@@ -132,7 +132,7 @@ def _responses_sent_counts(payload: dict) -> tuple[int, int, bool]:
 
 
 class RequestTrace:
-    def __init__(self, path):
+    def __init__(self, path, on_completed=None):
         self.id = "trace-" + secrets.token_hex(8)
         self._lock = threading.RLock()
         self.started = time.monotonic()
@@ -150,7 +150,10 @@ class RequestTrace:
             "sent_content_chars": 0, "sent_reasoning_chars": 0,
             "usage": {}, "finish_reasons": [], "inspection_skipped_bytes": 0,
         }
+        self._on_completed = on_completed
         self._native_usage = False
+        self._retry_expedited = False
+        self._selected_credential = ""
         self.timings = {}
         self.events = deque(maxlen=160)
         self.logs = deque(maxlen=200)
@@ -169,6 +172,8 @@ class RequestTrace:
 
     def configure(self, **values):
         with self._lock:
+            if "credential_target" in values:
+                self._selected_credential = values["credential_target"]
             for key in ("model", "protocol", "channel", "stream", "mode", "generation_id", "parent_id", "detached",
                         "thinking_level", "include_thoughts", "max_output_tokens", "upstream_model", "project_id",
                         "thinking_source"):
@@ -213,16 +218,36 @@ class RequestTrace:
                 self.data["usage"] = {}
                 self._native_usage = False
             self.data["attempts"] += 1
+            self.data["credential_target"] = self._selected_credential
             attempt = self.data["attempts"]
             self.data["retry_at"] = None
+            self.data["can_expedite_retry"] = False
+            self._retry_expedited = False
         self.event("attempt", f"第 {attempt} 次上游调用已发起，等待响应。", phase="waiting_upstream")
 
-    def retry(self, delay, error):
+    def retry(self, delay, error, *, expedite_allowed=False):
         with self._lock:
             self.data["retry_at"] = time.time() + delay
+            self.data["can_expedite_retry"] = expedite_allowed and delay > 0
+            self._retry_expedited = False
             self.data["last_error"] = redact(str(error)[:2000])[:1200]
             self.data["first_reply_deadline"] = None
         self.event("retry_wait", f"上游失败，{delay:.1f} 秒后重试：{redact(str(error)[:600])[:400]}", phase="retry_wait")
+
+    def expedite_retry(self) -> bool:
+        with self._lock:
+            if (not self.data["generation_active"] or self.data["phase"] != "retry_wait"
+                    or not self.data.get("can_expedite_retry") or self.data["retry_at"] <= time.time()):
+                return False
+            self.data["can_expedite_retry"] = False
+            self.data["retry_at"] = time.time()
+            self._retry_expedited = True
+        self.event("console_retry", "管理员提前结束了本地退避等待。")
+        return True
+
+    @property
+    def retry_expedited(self) -> bool:
+        return self._retry_expedited
 
     def add_retry(self):
         with self._lock:
@@ -242,11 +267,15 @@ class RequestTrace:
                 self.data["error_code"] = code
 
     def fail(self, message, code=None):
+        if code == 499 and self.data.get("console_cancelled"):
+            return
         self.note_error(message, code)
         self.event("error", f"请求失败：{redact(str(message)[:900])[:600]}", phase="error")
 
-    def cancel(self, message):
+    def cancel(self, message, *, by_console=False):
         with self._lock:
+            if by_console:
+                self.data["console_cancelled"] = True
             self.data["outcome"] = "cancelled"
         self.event("cancelled", message, phase="cancelling" if self.data["generation_active"] else "cancelled")
 
@@ -269,15 +298,19 @@ class RequestTrace:
                           and self.data.get("error_code") != 499)
                 self._failed_bodies.finish(self.id, failed=failed)
                 self._failed_bodies = None
+            if self._on_completed is not None:
+                self._on_completed(self.data, self.timings, self.ended - self.started)
 
     def end_generation(self, outcome="succeeded", message=None):
         with self._lock:
             if not self.data["generation_active"]:
                 return
             self.data["generation_active"] = False
+            self._retry_expedited = False
+            self.data["can_expedite_retry"] = False
             self.data["retry_at"] = None
             self.data["first_reply_deadline"] = None
-            if self.data["outcome"] != "error":
+            if self.data["outcome"] != "error" and not self.data.get("console_cancelled"):
                 self.data["outcome"] = outcome
             if message:
                 self.data["last_error"] = redact(str(message)[:2000])[:1200]
@@ -318,7 +351,7 @@ class RequestTrace:
             previous = self.data["usage"] if self._native_usage else {}
             counts = {k: previous[k] for k in NATIVE_USAGE_COUNTERS.values() if k in previous}
             snapshot = merge_usage_metadata(counts, snapshot)
-        elif self.data["path"] == "/v1/chat/completions" and usage.get("estimated") is not True:
+        elif self.data["path"] in ("/v1/chat/completions", "/api/lab/run") and usage.get("estimated") is not True:
             # Only these measured leaves belong in translated Chat diagnostics.
             for group, counter in (("prompt_tokens_details", "cached_tokens"),
                                    ("completion_tokens_details", "reasoning_tokens")):
@@ -406,6 +439,7 @@ class RequestTrace:
     def snapshot(self, detail=False):
         with self._lock:
             result = dict(self.data)
+            result.pop("credential_target", None)
             result["active"] = result["http_active"] or result["generation_active"]
             result["status"] = "running" if result["active"] else result["outcome"]
             result["duration_ms"] = round(((self.ended or time.monotonic()) - self.started) * 1000)
@@ -414,6 +448,16 @@ class RequestTrace:
             if detail:
                 result["events"], result["logs"] = list(self.events), list(self.logs)
             return result
+
+
+
+def console_request_actions(row: dict) -> dict[str, bool]:
+    generating = row["generation_active"]
+    return {
+        "can_abort": bool(row["detached"] and row["generation_id"] and row["outcome"] is None
+                          and (generating or row["phase"] == "preparing")),
+        "can_retry": bool(generating and row["phase"] == "retry_wait" and row.get("can_expedite_retry")),
+    }
 
 
 class PayloadObserver:
@@ -564,6 +608,7 @@ class RequestRegistry:
         # 旧行为是每个请求 create()/get() 都扫全表 + 求和，高 RPS 下是纯
         # 浪费的锁内 O(N) 开销（2026-10 优化）。
         self._since_prune = 0
+        self.on_completed = None
 
     _PRUNE_EVERY = 8
 
@@ -599,7 +644,7 @@ class RequestRegistry:
                 self._records.pop(key, None)
 
     def create(self, path):
-        trace = RequestTrace(path)
+        trace = RequestTrace(path, self.on_completed)
         with self._lock:
             self._since_prune += 1
             if self._since_prune >= self._PRUNE_EVERY:
@@ -613,7 +658,7 @@ class RequestRegistry:
             self._prune()
             return self._records.get(request_id)
 
-    def list(self, *, status="all", query="", offset=0, limit=50):
+    def list(self, *, status="all", query="", offset=0, limit=50, recent_seconds=0):
         with self._lock:
             self._prune()
             records = list(reversed(self._records.values()))
@@ -621,6 +666,7 @@ class RequestRegistry:
         # full public snapshot for this page alone, outside the registry lock.
         summary = {key: 0 for key in ("connections", "generations", "background", "retry_wait", "active")}
         query = query.casefold()
+        recent_cutoff = time.time() - recent_seconds if recent_seconds > 0 else None
         matches = []
         for trace in records:
             with trace._lock:
@@ -633,7 +679,11 @@ class RequestRegistry:
                 summary["retry_wait"] += generating and data["phase"] == "retry_wait"
                 summary["active"] += active
                 state = "running" if active else data["outcome"]
-                if not (status == "all" or (status == "active" and active)
+                recently_finished = (recent_cutoff is not None and not active and
+                                     data["finished_at"] is not None and data["finished_at"] >= recent_cutoff)
+                if recent_cutoff is not None and (data["parent_id"] or not data["model"]):
+                    continue
+                if not (status == "all" or (status == "active" and (active or recently_finished))
                         or (status == "completed" and not active) or state == status):
                     continue
                 if query and query not in f"{data['id']} {data['model']} {data['generation_id'] or ''}".casefold():
@@ -736,9 +786,14 @@ def upstream_chunk():
         trace.upstream_chunk()
 
 
-def retry_wait(delay, error):
+def retry_wait(delay, error, *, expedite_allowed=False):
     if trace := current_trace.get():
-        trace.retry(delay, error)
+        trace.retry(delay, error, expedite_allowed=expedite_allowed)
+
+
+def retry_expedited() -> bool:
+    trace = current_trace.get()
+    return trace is not None and trace.retry_expedited
 
 
 def record_usage(usage):

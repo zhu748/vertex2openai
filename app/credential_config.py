@@ -1,5 +1,6 @@
 """Parse initial environment credentials without splitting Cookie header fields."""
 
+from hashlib import sha256
 import json
 import re
 
@@ -152,3 +153,14 @@ def mask_cookie(cookie_str: str) -> str:
         if name:
             names.append(name)
     return f"已配置（共 {len(names)} 个 cookie 字段，{len(cookie_str)} 字符）"
+
+
+def credential_target(channel: str, record: dict | None) -> str:
+    """Stable console reference without exposing a Key or a Cookie value."""
+    if not record:
+        return ""
+    if channel == "express" and (key := record.get("key")):
+        return "key:" + sha256(key.encode()).hexdigest()[:16]
+    if channel == "cookie" and (account_id := record.get("id")):
+        return "cookie:" + account_id
+    return ""

@@ -42,6 +42,7 @@ from wire_size import serialized_utf8_size
 from admission import GenerationCapacityError, limit_generation, run_with_image_limit
 from channel_capabilities import CookieModelScopeError, cookie_model_id, cookie_model_scope
 from cookie_auth import build_headers
+from credential_config import credential_target
 from credential_manager import credential_manager
 from impersonate import open_upstream_client
 from logger import stats
@@ -866,6 +867,7 @@ async def _events_with_retry(fastapi_request: Request, record: dict, body: dict,
             stats.add_retry()
         req_headers = build_headers(cookie_str)
         async with open_upstream_client(client_kwargs) as client:
+            track_configure(credential_target=credential_target("cookie", record))
             _track_native_cookie_delivery(fastapi_request, body)
             committed = False
             # The inner transport may flush a signed-empty or diagnostic prefix

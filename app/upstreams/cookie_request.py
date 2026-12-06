@@ -652,7 +652,11 @@ def build_request_body(
             if mv is None:
                 mv = settings.get("default_max_tokens")
             if mv is not None:
-                gen_config["maxOutputTokens"] = mv
+                fake_streaming = app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED)
+                real_stream = bool(getattr(request, "stream", False) and not fake_streaming)
+                clamped = mc.clamp_max_output_tokens(model_name or "", mv, real_stream)
+                if clamped is not None:
+                    gen_config["maxOutputTokens"] = clamped
 
         # These are accepted by the shared OpenAI contract. Unsupported private
         # protocol fields must fail explicitly rather than silently change it.

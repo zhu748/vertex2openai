@@ -642,7 +642,7 @@ def _relay_upstream_stream(response, request_obj, fastapi_request, deadline):
     return managed
 
 
-async def _dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Request):
+async def _dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Request, credential=None):
     """Select an enabled upstream credential using the saved channel mode."""
     deadline = note_retry_deadline(fastapi_request, time.monotonic() + request_timeout_seconds())
     # 本次请求选中的主通道（express / cookie）：跨通道兜底按它决定备用方向。
@@ -654,7 +654,10 @@ async def _dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Reques
 
     async def invoke_primary():
         kwargs = {}
-        if app_state.get_channel_mode() == "mixed":
+        if credential is not None:
+            channel, record = credential
+            kwargs["credential_record"] = record
+        elif app_state.get_channel_mode() == "mixed":
             # 结构化输出默认只选 Express（Cookie 私有协议未验证）；控制台
             # 打开 cookie_structured_output 后 Cookie 记录同样参与选择。
             structured = _structured_locks_express(request_obj)
@@ -687,7 +690,7 @@ async def _dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Reques
 
     def _primary_channel() -> str:
         # prepare() 异常或尚未执行时无主通道信息，返回空串禁用兜底
-        return selected_channel[0] if selected_channel else ""
+        return selected_channel[0] if selected_channel and credential is None else ""
 
     if request_obj.stream:
         # Start SSE promptly even if proxy startup or image preprocessing is
@@ -781,8 +784,9 @@ async def _dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Reques
 
 
 @limit_generation
-async def call_upstream(request_obj: OpenAIRequest, fastapi_request: Request) -> Response:
+async def call_upstream(request_obj: OpenAIRequest, fastapi_request: Request, *, credential=None) -> Response:
     """Generate through the selected channel under shared request and image limits."""
+    target = {"credential": credential} if credential is not None else {}
     return await run_with_image_limit(
-        request_obj.model, lambda: _dispatch_upstream(request_obj, fastapi_request)
+        request_obj.model, lambda: _dispatch_upstream(request_obj, fastapi_request, **target)
     )

@@ -58,6 +58,7 @@ class CatalogSourceAdvisories(IsolatedAsyncioTestCase):
         self.enterContext(patch.multiple(loader, DEFAULT_MODELS_CONFIG_URL=PRIMARY,
             FALLBACK_MODELS_CONFIG_URLS=[MIRROR], _model_cache={"models": CACHED},
             _cache_lock=asyncio.Lock(), _next_refresh_allowed=0., _refresh_task=None, _source_retry_deadlines={}))
+        self.enterContext(patch.object(loader, "_LOCAL_MODEL_FILE_CANDIDATES", []))
         self.enterContext(patch.object(loader.app_config, "MODELS_CONFIG_URL", ""))
         self.enterContext(patch.object(app.state.express_key_manager, "get_total_keys", return_value=1))
         self.reserve = self.enterContext(patch.object(app.state.express_key_manager, "get_express_record",

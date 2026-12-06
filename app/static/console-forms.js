@@ -95,9 +95,7 @@
       : JSON.stringify(field) === JSON.stringify(previous);
   }
   function layout() {
-    const nav = [...document.querySelectorAll('.tab-bar,.mobile-navigation')].find(
-      (el) => el.getClientRects().length
-    );
+    const nav = document.querySelector('.mobile-header');
     const scope = $('model-scope');
     const scopeHeight =
       document.body.dataset.view === 'params' && getComputedStyle(scope).position === 'sticky'

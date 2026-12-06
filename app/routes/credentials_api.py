@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 import express_key_probe
 from auth import constant_time_equal
-from credential_config import mask_cookie
+from credential_config import credential_target, mask_cookie
 from console_auth import (
     clear_login_failure,
     client_ip,
@@ -54,6 +54,7 @@ def _express_keys_payload(receipt: tuple[list, str] | None = None) -> dict:
     return {
         "revision": revision,
         "keys": records,
+        "lab_targets": [credential_target("express", rec) for rec in records],
         "total": len(records),
         "enabled": sum(1 for r in records if r.get("enabled", True)),
         "roundrobin": bool(app_state.get_committed_settings("roundrobin")["roundrobin"]),
@@ -147,7 +148,10 @@ def _cookie_accounts_payload(receipt: tuple[list, str] | None = None):
                  "cookie_configured": bool(rec["cookie"]), "cookie_preview": mask_cookie(rec["cookie"]),
                  "health": health.get(rec["id"], {"cooldown_remaining": 0.0, "failures": 0})}
                 for rec in records]
-    return {"revision": revision, "accounts": accounts, "total": len(accounts), "enabled": sum(r["enabled"] for r in accounts)}
+    return {"revision": revision, "accounts": accounts, "total": len(accounts),
+            "enabled": sum(r["enabled"] for r in accounts),
+            "lab_targets": [credential_target("cookie", rec) if rec["cookie"] and rec["project_id"] else ""
+                            for rec in records]}
 
 
 @router.get("/api/cookie-accounts")

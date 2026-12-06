@@ -183,6 +183,7 @@ class AuxiliaryIOTests(unittest.IsolatedAsyncioTestCase):
             return original_client(**kwargs, transport=httpx.MockTransport(
                 lambda request: httpx.Response(200, stream=source)))
         with mock.patch.object(model_loader.app_config, "MODELS_CONFIG_URL", "https://catalog.example/models"), \
+             mock.patch.object(model_loader, "_LOCAL_MODEL_FILE_CANDIDATES", []), \
              mock.patch.object(model_loader.httpx, "AsyncClient", side_effect=client), \
              mock.patch("proxy_failover.resolve_proxy_uri_async", mock.AsyncMock(return_value="")):
             self.assertEqual(await model_loader.fetch_and_parse_models_config(), {"models": ["a", "b"]})

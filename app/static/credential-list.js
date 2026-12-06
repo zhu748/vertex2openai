@@ -81,10 +81,18 @@
         error.ui = true;
         throw error;
       }
-      return { rows, revision };
+      const targets =
+        Array.isArray(data.lab_targets) && data.lab_targets.length === rows.length
+          ? data.lab_targets
+          : null;
+      return { rows, revision, targets };
     }
-    function publishList({ rows, revision }) {
-      const items = rows.map(credentialCopy);
+    function publishList({ rows, revision, targets }) {
+      const items = rows.map((row, index) => {
+        const item = credentialCopy(row);
+        if (typeof targets?.[index] === 'string') item.lab_target = targets[index];
+        return item;
+      });
       const saved = items.map(credentialCopy);
       cfg.setItems(items);
       cfg.setSaved(saved);

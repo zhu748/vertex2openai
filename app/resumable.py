@@ -263,7 +263,7 @@ def buffered_setup_result(buf, task):
     try:
         return task.result()
     except (asyncio.CancelledError, StreamDeadlineExceeded):
-        if buf._retired_by != "deadline":
+        if buf._retired_by not in ("deadline", "console"):
             raise
         return JSONResponse(status_code=buf.status_code, content=buf.payload,
                             headers={"X-Resume-Id": buf.id, **SSE_NO_BUFFER_HEADERS})
@@ -650,8 +650,8 @@ class ResumableBuffer:
         if self.owner_trace:
             token = current_trace.set(self.owner_trace)
             try:
-                if error_type == "superseded":
-                    self.owner_trace.cancel(message)
+                if error_type in ("superseded", "cancelled_by_console"):
+                    self.owner_trace.cancel(message, by_console=error_type == "cancelled_by_console")
                 else:
                     self.owner_trace.fail(message, code)
             finally:
@@ -1126,6 +1126,23 @@ class ResumableStore:
             if task and task is not asyncio.current_task() and not task.cancelling():
                 task.cancel()  # never interrupt an already-running cancellation's finally
         return self._draining(buf)
+
+    async def stop_for_console(self, trace) -> bool:
+        """Publish the cancellation receipt before stopping its owned producer."""
+        async with self._lock:
+            buf = self._buffers.get(trace.data.get("generation_id"))
+            if buf is None or buf.owner_trace is not trace:
+                return False
+            async with buf._cond:
+                task = self._live_pump(buf)
+                if (task is None or task.cancelling() or buf.done or buf._source_terminal is not None
+                        or time.monotonic() >= buf.deadline_monotonic):
+                    return False
+                buf._fail_locked("管理员已中止本轮生成。", 499, "cancelled_by_console")
+                buf._retired_by = "console"
+                buf._take_chat_origins()
+                task.cancel()
+                return True
 
     async def drop(self, stream_id: str, *, expected: Optional[ResumableBuffer] = None,
                    reason="响应缓冲已删除。") -> bool:

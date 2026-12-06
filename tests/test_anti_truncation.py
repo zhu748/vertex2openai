@@ -414,7 +414,8 @@ class PrepareTests(unittest.TestCase):
     def test_argument_stream_capability(self):
         for model in (MODEL, "gemini-3.1-pro-preview", "gemini-4-argon"):
             self.assertTrue(at.supports_argument_stream(model))
-        for model in ("gemini-2.5-pro", "gemini-3.1-flash-lite", "gemini-3.1-flash-lite-preview"):
+        for model in ("gemini-2.5-pro", "gemini-3.1-flash-lite", "gemini-3.1-flash-lite-preview",
+                      "gemini-live", "future-model"):
             self.assertFalse(at.supports_argument_stream(model))
 
     def test_settings_validation_inheritance_and_capabilities(self):

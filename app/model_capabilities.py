@@ -251,7 +251,7 @@ def get_profile(model_name: str) -> Dict[str, Any]:
     cached = _profile_cache.get(raw)
     if cached is not None:
         return cached
-    profile = _compute_profile(raw)
+    profile = _apply_config_capability_override(_compute_profile(raw), _strip_known_suffixes(raw))
     if len(_profile_cache) >= _PROFILE_CACHE_LIMIT:
         _profile_cache.clear()
     _profile_cache[raw] = profile
@@ -260,6 +260,41 @@ def get_profile(model_name: str) -> Dict[str, Any]:
 
 _PROFILE_CACHE_LIMIT = 512
 _profile_cache: Dict[str, Dict[str, Any]] = {}
+
+
+def clear_profile_cache() -> None:
+    _profile_cache.clear()
+
+
+def _apply_config_capability_override(profile: Dict[str, Any], name: str) -> Dict[str, Any]:
+    from model_loader import get_cached_model_capability_override
+
+    override = get_cached_model_capability_override(name)
+    if not override:
+        return profile
+
+    updated = dict(profile)
+    for key in ("family", "is_image", "max_nonstream_output_tokens", "supports_search",
+                "supports_stream_fc_args", "requires_user_last_turn"):
+        if key in override:
+            updated[key] = override[key]
+    if levels := override.get("thinking_levels"):
+        updated["thinking_levels"] = set(levels)
+    if "image_sizes" in override:
+        updated["image_sizes"] = set(override["image_sizes"])
+    if "image_aspect_ratios" in override:
+        updated["image_aspect_ratios"] = set(override["image_aspect_ratios"])
+    if "sampling_deprecated" in override and not updated.get("is_image"):
+        allowed = set(updated.get("allowed_sampling", set()))
+        if override["sampling_deprecated"]:
+            allowed -= {"temperature", "top_p", "top_k"}
+            updated["sampling_advice"] = "deprecated"
+        else:
+            allowed |= {"temperature", "top_p", "top_k"}
+            allowed.discard("candidate_count")
+            updated["sampling_advice"] = "recommend_default"
+        updated["allowed_sampling"] = allowed
+    return updated
 
 
 def _compute_profile(name: str) -> Dict[str, Any]:
@@ -297,6 +332,8 @@ def _compute_profile(name: str) -> Dict[str, Any]:
             "thinking_levels": thinking_levels,
             "default_level": "high",
             "allowed_sampling": set(),          # 生图剥离所有采样参数
+            "supports_stream_fc_args": False,
+            "max_nonstream_output_tokens": None,
             "image_aspect_ratios": ars,
             "image_sizes": sizes,
             "supports_search": True,
@@ -341,6 +378,9 @@ def _compute_profile(name: str) -> Dict[str, Any]:
         temp_dep = _temp_deprecated(name)
         if temp_dep:
             allowed -= {"temperature", "top_p", "top_k"}
+        max_nonstream_tokens = None
+        if major >= 4:
+            max_nonstream_tokens = 65536 if _supports_xhigh(name) else 32768
         return {
             "family": "g3",
             "is_image": False,
@@ -348,6 +388,10 @@ def _compute_profile(name: str) -> Dict[str, Any]:
             "thinking_levels": levels,
             "default_level": default_level,
             "allowed_sampling": allowed,
+            "supports_stream_fc_args": (
+                m is not None and major >= 3 and not (major == 3 and minor == 1 and "flash-lite" in name)
+            ),
+            "max_nonstream_output_tokens": max_nonstream_tokens,
             "sampling_advice": "deprecated" if temp_dep else "recommend_default",
             "supports_search": True,
             "requires_user_last_turn": True,
@@ -359,6 +403,7 @@ def _compute_profile(name: str) -> Dict[str, Any]:
         "is_image": False,
         "thinking_kind": None,
         "allowed_sampling": set(SAMPLING_KEYS) - PENALTY_KEYS,
+        "supports_stream_fc_args": False,
         "supports_search": True,
         "requires_user_last_turn": False,
     }
@@ -728,6 +773,23 @@ def validate_aspect_ratio(model_name: str, ar: Optional[str]) -> Optional[str]:
     return norm if norm in prof["image_aspect_ratios"] else None
 
 
+def clamp_max_output_tokens(model_name: str, max_tokens: Any, is_real_stream: bool) -> Optional[int]:
+    """Apply the model's single-response ceiling when the provider uses unary generation."""
+    if max_tokens is None:
+        return None
+    try:
+        value = int(max_tokens)
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    if not is_real_stream:
+        ceiling = get_profile(model_name).get("max_nonstream_output_tokens")
+        if isinstance(ceiling, int) and not isinstance(ceiling, bool) and value > ceiling:
+            return ceiling
+    return value
+
+
 def capabilities_summary(model_name: str, settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """给控制台前端用的精简能力描述（决定显示/禁用哪些控件）。
 
@@ -754,4 +816,5 @@ def capabilities_summary(model_name: str, settings: Optional[Dict[str, Any]] = N
         "image_sizes": sorted(prof.get("image_sizes", set())),
         "supports_search": prof["supports_search"],
         "supports_anti_truncation": supports_transport(model_name),
+        "max_nonstream_output_tokens": prof.get("max_nonstream_output_tokens"),
     }

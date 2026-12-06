@@ -44,12 +44,21 @@ class TransportSelectionError(ValueError):
 
 def supports_argument_stream(model: str) -> bool:
     """Official native stream: Gemini 3+, except 3.1 Flash-Lite."""
+    from model_capabilities import get_profile
+
     model = model_id_for_policy(model)
     if "/" in model:  # An opaque resource does not identify a typed model.
         return False
+    # Keep the supported-model boundary anchored to the Google model leaf.
+    # Profile lookup is intentionally permissive for forward compatibility,
+    # but a foreign model name containing "gemini-4" must not opt in.
     match = re.match(r"gemini-(\d+)(?=$|[.-])", model, re.I)
-    return bool(match and int(match[1]) >= 3
-                and not re.match(r"gemini-3\.1-flash-lite(?:$|-)", model, re.I)
+    if not match or int(match[1]) < 3:
+        return False
+    if re.match(r"gemini-3\.1-flash-lite(?:$|-)", model, re.I):
+        return False
+    profile = get_profile(model)
+    return bool(profile.get("supports_stream_fc_args", False)
                 and "stream_function_call_arguments" in types.FunctionCallingConfig.model_fields
                 and "partial_args" in types.FunctionCall.model_fields)
 

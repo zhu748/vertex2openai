@@ -122,11 +122,6 @@ function reloadConfiguration() {
 }
 // Read local state before initializing optional dialogs. An asset failure must
 // never hide the saved proxy or prevent the user from correcting it.
-navigateHash();
-fetchStats();
-setInterval(() => {
-  if (!document.hidden) fetchStats();
-}, 3000);
 loadRuntime();
 loadParams();
 loadExpressKeys();

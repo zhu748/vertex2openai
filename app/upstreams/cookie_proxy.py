@@ -23,6 +23,7 @@ from upstream_errors import create_openai_error_response
 from upstreams.base import BaseUpstream
 from channel_capabilities import (CookieModelScopeError, cookie_feature_error, cookie_model_id, cookie_model_scope,
                                   cookie_settings_model)
+from credential_config import credential_target
 from credential_manager import credential_manager
 from proxy_failover import ProxyChain
 from request_validation import validate_openai_request
@@ -168,7 +169,7 @@ def _prepare_cookie_generation(
         )
 
     project_id = record["project_id"] if record else _get_project_id()
-    track_configure(project_id=project_id)
+    track_configure(project_id=project_id, credential_target=credential_target("cookie", record))
     if not project_id:
         return JSONResponse(
             status_code=400,

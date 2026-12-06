@@ -1,37 +1,73 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="sky-day">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="theme-color" content="#f6f7fb">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#e8f7ff" />
+  <meta name="description" content="登录 agentplatform2api 控制台以管理双通道代理凭证与 Gemini 模型参数。" />
   <title>登录 · agentplatform2api</title>
-  <link rel="stylesheet" href="/static/dashboard.css">
-  <link rel="stylesheet" href="/static/console.css">
-  <script data-cfasync="false" src="/static/login.js" defer></script>
+  <link rel="icon" type="image/webp" href="/static/avatar.webp" />
+  <script>
+    (function () {
+      var valid = { "sky-day": "#e8f7ff", "paper-day": "#f5efe4", "pop-day": "#fffdf2", "star-night": "#070d19", "lacquer-night": "#0f0a0c", "vinyl-night": "#100f0d" };
+      var migrate = { "sakura-day": "paper-day", "sky-night": "star-night", "sakura-night": "lacquer-night", "hud-night": "lacquer-night" };
+      var saved = "";
+      try { saved = localStorage.getItem("ap2a_theme") || ""; } catch (e) {}
+      if (migrate[saved]) saved = migrate[saved];
+      if (!valid[saved]) {
+        try {
+          var legacy = localStorage.getItem("ap_theme");
+          if (legacy === "dark") saved = "vinyl-night";
+          else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) saved = "star-night";
+          else saved = "sky-day";
+        } catch (e) { saved = "sky-day"; }
+      }
+      document.documentElement.setAttribute("data-theme", saved);
+      try {
+        if (localStorage.getItem("ap2a_fx_paused") === "1") document.documentElement.setAttribute("data-fx-paused", "1");
+      } catch (e) {}
+      var tc = document.querySelector('meta[name="theme-color"]');
+      if (tc && valid[saved]) tc.setAttribute("content", valid[saved]);
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/app.css" />
 </head>
-<body class="login-page">
-  <main class="login-shell">
-    <div class="login-brand">
-      <svg width="40" height="40" viewBox="0 0 40 40" fill="none" aria-hidden="true">
-        <rect width="40" height="40" rx="11" fill="#6563dc"/>
-        <path d="M11 16H28M23 12L28 16L23 20M29 24H12M17 20L12 24L17 28" stroke="#fff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
-      </svg>
-      <strong>agentplatform<span>2api</span></strong>
-    </div>
-    <section class="card login-card" aria-labelledby="login-title">
-      <h1 id="login-title">登录控制台</h1>
-      <p class="login-description">请输入访问密码，管理通道、模型与请求。</p>
-      <form id="login-form">
-        <label for="pw">访问密码（API_KEY）</label>
-        <div class="password-wrap">
-          <input id="pw" name="password" type="password" class="inp" placeholder="请输入访问密码" autofocus required autocomplete="current-password" aria-describedby="err">
-          <button id="password-toggle" type="button" aria-label="显示密码" aria-pressed="false">显示</button>
+<body data-avatar-mood="idle">
+  <div class="theme-fx-bg" id="themeFxBg" aria-hidden="true"></div>
+  <div class="theme-fx" id="themeFx" aria-hidden="true"></div>
+
+  <main class="login-page">
+    <div class="glass-card login-card">
+      <span class="avatar-ring login-ring">
+        <img class="login-avatar" src="/static/avatar.webp" width="68" height="68" alt="429 娘头像" />
+      </span>
+      <h1 class="login-title" translate="no">agentplatform2api</h1>
+      <p class="login-subtitle">Vertex AI 双通道透明代理控制台</p>
+
+      <div class="login-themes" id="loginThemeGrid" role="group" aria-label="选择主题配色"></div>
+
+      <form id="loginForm" onsubmit="return handleLogin(event)" autocomplete="off">
+        <div class="field-group login-form-group">
+          <label class="field-label" for="loginPwd">控制台访问密码</label>
+          <div class="key-input-wrap">
+            <input id="loginPwd" name="password" type="password" autocomplete="current-password" class="field-input" placeholder="请输入访问密码" required />
+            <button type="button" class="key-eye" id="pwdEyeBtn" onclick="togglePwd()" aria-pressed="false" aria-label="显示密码">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
         </div>
-        <button id="login-submit" class="btn" type="submit">进入控制台 <span aria-hidden="true">→</span></button>
-        <p id="err" class="login-error" role="alert" aria-live="polite"></p>
+
+        <button type="submit" class="btn btn-primary full-btn" id="loginBtn">进入控制台</button>
+
+        <div class="login-error" id="loginErr" role="alert"></div>
       </form>
-    </section>
-    <p class="login-footer">OpenAI 兼容代理 · Gemini Agent Platform 双通道</p>
+
+      <div class="login-foot">登录页与控制台共享 6 套离线主题记忆</div>
+    </div>
   </main>
+
+  <script src="/static/theme-fx.js"></script>
+  <script data-cfasync="false" defer src="/static/login.js"></script>
 </body>
 </html>
