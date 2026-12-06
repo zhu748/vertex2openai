@@ -32,7 +32,7 @@ from google.genai import types
 from google.genai.errors import APIError
 
 # 引入报错重试统计器
-from logger import stats
+from logger import log, stats
 from json_encoding import LargeJSONResponse, StructuredCompletion
 from wire_size import serialized_utf8_size
 from media_tasks import prompt_needs_media_pool, run_media_task
@@ -725,12 +725,29 @@ def _first_prefill_part_text(prefills: ChoicePrefills, candidate: types.Candidat
     return text if type(text) is str and text and not text.isspace() else None
 
 
-def _arg_stream_rejected(exc: Exception, gen_config_dict: Dict[str, Any]) -> bool:
-    """上游拒绝预览版参数流字段（旧端点）：仅此场景允许降级重试一次。
+def has_builtin_tools(tools: Optional[List[Any]]) -> bool:
+    """生成配置的工具列表里是否含函数声明以外的内建工具（Google Search、代码执行等）。
 
-    判定与旧实现一致：请求携带 stream_function_call_arguments、上游
-    返回 400 且错误文案点名 streamFunctionCallArguments / partialArgs
-    （下划线归一后匹配）。字段由调用方摘除，只降级一次。
+    只看键是否出现，不看取值：搜索工具的线格式是 ``{"google_search": {}}``，
+    空字典为假值，按真值判断会漏掉它。
+    """
+    for tool in tools or ():
+        if isinstance(tool, dict):
+            entries = tool.items()
+        else:
+            # google.genai.types.Tool：只看显式设置的字段。
+            entries = ((key, getattr(tool, key)) for key in getattr(tool, "model_fields_set", ()))
+        if any(key != "function_declarations" and value is not None for key, value in entries):
+            return True
+    return False
+
+
+def _arg_stream_rejected(exc: Exception, gen_config_dict: Dict[str, Any]) -> bool:
+    """上游拒绝参数流字段：仅此场景允许降级重试一次。
+
+    请求携带 stream_function_call_arguments、上游返回 400 且错误文案点名
+    参数流（streamFunctionCallArguments / partialArgs / "Streaming function
+    call arguments"，忽略大小写、下划线与空格）。字段由调用方摘除，只降级一次。
     """
     if error_status(exc) != 400 or response_requests_delay(getattr(exc, "response", None)):
         return False
@@ -739,9 +756,12 @@ def _arg_stream_rejected(exc: Exception, gen_config_dict: Dict[str, Any]) -> boo
     )
     if not fcc.get("stream_function_call_arguments"):
         return False
+    wording = str(exc).lower()
+    for separator in ("_", " "):
+        wording = wording.replace(separator, "")
     return any(
-        term in str(exc).lower().replace("_", "")
-        for term in ("streamfunctioncallarguments", "partialargs")
+        term in wording
+        for term in ("streamfunctioncallarguments", "streamingfunctioncallarguments", "partialargs")
     )
 
 
@@ -850,14 +870,21 @@ class SDKGeneration:
                 pin_route_identity=self.pin_route_identity,
             )
         else:
+            tools = self.gen_config_dict.get("tools", [])
             # Ask for real generation progress even when a preset puts the
             # entire reply in a required tool call. Keep the first-reply window:
             # silent queueing still times out, native tool fragments do not.
             stream_arguments = self.text_transport.native_stream if self.text_transport is not None else (
                 supports_argument_stream(self.model_to_call)
-                and any(tool.get("function_declarations") for tool in self.gen_config_dict.get("tools", []))
+                and any(tool.get("function_declarations") for tool in tools)
                 and self.gen_config_dict.get("tool_config", {}).get("function_calling_config", {}).get("mode") != "NONE"
             )
+            if stream_arguments and has_builtin_tools(tools):
+                # Vertex 拒绝内建工具与参数流并用（400：Streaming function call
+                # arguments is not supported with Built-in tools）。搜索与函数
+                # 调用本身可以同时使用，这里只放弃增量参数分片。
+                stream_arguments = False
+                log.info("[工具参数流] 请求含内建工具（搜索、代码执行等），上游不支持与之并用的参数分片，本次按完整参数交付。")
             if stream_arguments:
                 fcc = self.gen_config_dict.setdefault("tool_config", {}).setdefault("function_calling_config", {})
                 fcc["stream_function_call_arguments"] = True

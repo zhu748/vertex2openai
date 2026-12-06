@@ -89,6 +89,10 @@ Vertex2OpenAI 是一个 **OpenAI API 兼容代理**。它对外提供 OpenAI 风
     仍可能在完成后整段显示。心跳、签名和用量不能结束首回复计时，真正无回复仍按原期限重试。
     端点明确拒绝参数流式开关时会移除该字段，保留原生工具、工具选择与首回复期限；
     这类端点无法仅凭静默等待区分排队和生成，可按模型单独调整期限。
+    请求同时携带内建工具（`-search` 别名或工具声明中的 Google Search、代码执行、URL 上下文等）时
+    不发送该开关：Vertex 拒绝内建工具与参数分片并用（400），搜索与函数调用本身仍可同时使用，
+    工具调用在参数完整后一次交付。此时长工具参数的生成无法提前结束首回复计时，
+    与上一条相同，可按模型单独调整期限。
     Cookie 私有 batchGraphql 接口经实测（2026-10-30）从不返回参数分片——正文逐块流式、
     工具对象仅在生成结束后整块到达；Cookie 通道不再请求该字段，完整工具调用到达即算首回复。
   - **预填充智能兼容**：自动处理"以 model 轮次结尾"被新模型拒绝（400）的问题（详见下文）。
@@ -1074,13 +1078,14 @@ Google Cloud 已于 2026-11-19 停止向新项目和非活跃项目提供 [Gemin
 | 请求路径/能力 | 流式抗截断的实际交付方式 |
 |---|---|
 | Express + 支持增量函数参数的 Gemini 3+ 文本模型 | 发送 `streamFunctionCallArguments`，直接读取 `partialArgs` 中的字符串片段并输出 `delta.content` |
+| 同上，但请求含内建工具（`-search` 别名、Google Search / 代码执行 / URL 上下文等） | 不发送参数流式开关；搜索与函数调用同时保留，工具调用在参数完整后一次交付 |
 | Gemini 3.1 Flash-Lite、旧模型、旧 SDK | 等完整函数参数返回后还原；不发送不支持的增量参数字段 |
 | Cookie / batchGraphql | 不发送参数流式字段（实测上游从不返回分片）；等完整函数对象到达后还原正文 |
 | 请求声明真实工具或携带工具历史 | 保留真实工具；正文传输函数仍完整还原。Express 的普通工具参数分片仅用于生成进度识别，完整校验后交付 |
 | 全局假流式、非流式抗截断模式 | 等上游完整响应后交付 |
 | `/v1beta/models/...`、`/v1/models/...` 原生 POST 透传 | 保持原始请求和响应，不应用此选项；原生模型目录不加入本地抗截断别名 |
 
-Google 的增量函数参数流有模型限制，详情见[官方说明](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/function-calling#streaming_function_call_arguments)。上游明确以 400 拒绝该字段时，且尚未交付内容，Express 会移除该字段再使用完整参数模式。
+Google 的增量函数参数流有模型限制，详情见[官方说明](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/tools/function-calling#streaming-fc)。Vertex 不支持该开关与内建工具并用（`400 INVALID_ARGUMENT: Streaming function call arguments is not supported with Built-in tools.`），代理在发送前按请求中的工具类型判断并省略该开关。若上游仍以 400 明确拒绝该字段且尚未交付内容，Express 会移除该字段再用完整参数模式重试一次。
 
 生图、音频、Live、嵌入等非文本生成模型不添加抗截断别名。搜索、结构化输出、多候选，以及显式 `tool_choice=none/required/指定函数` 的请求会自动跳过包装并记录原因，以保留客户端约定。搜索模型不再额外组合抗截断别名。
 

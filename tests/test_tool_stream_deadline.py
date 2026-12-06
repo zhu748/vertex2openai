@@ -18,6 +18,7 @@ import tool_stream
 from logger import ProxyStats
 from models import OpenAIRequest
 from response_validation import IncompleteResponseError
+from upstreams.express_pipeline import _arg_stream_rejected, has_builtin_tools
 from tool_stream import ToolStreamAssembler
 
 
@@ -256,8 +257,10 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    async def run_stream(self, generate, *, model="gemini-4-argon", client=None, stream=True, choice="required"):
-        config = {"tools": [{"function_declarations": [{"name": "reply", "parameters": {"type": "object"}}]}],
+    async def run_stream(self, generate, *, model="gemini-4-argon", client=None, stream=True, choice="required",
+                         extra_tools=()):
+        config = {"tools": [*extra_tools,
+                           {"function_declarations": [{"name": "reply", "parameters": {"type": "object"}}]}],
                   "tool_config": {"function_calling_config": {"mode": "NONE" if choice == "none" else "ANY",
                                                               "allowed_function_names": ["reply"]}}}
         if client is None:
@@ -363,6 +366,57 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[1]["tool_config"]["function_calling_config"]["mode"], "ANY")
         self.assertEqual(len(tool_calls(body)), 1)
 
+    async def test_builtin_tool_keeps_search_and_the_call_but_skips_argument_stream(self):
+        # Vertex rejects "Built-in tools" combined with streamFunctionCallArguments,
+        # so the flag must never be sent next to a built-in tool.
+        seen = []
+        async def generate(**kwargs):
+            seen.append(copy.deepcopy(kwargs["config"]))
+            async def source():
+                yield chunk(call(name="reply", args={"text": "grounded"}), finish="STOP")
+            return source()
+        body = await self.run_stream(generate, extra_tools=[{"google_search": {}}])
+        self.assertEqual(len(seen), 1)
+        self.assertEqual([sorted(tool) for tool in seen[0]["tools"]], [["google_search"], ["function_declarations"]])
+        self.assertEqual(seen[0]["tools"][1]["function_declarations"][0]["name"], "reply")
+        fcc = seen[0]["tool_config"]["function_calling_config"]
+        self.assertEqual(fcc, {"mode": "ANY", "allowed_function_names": ["reply"]})
+        self.assertNotIn("stream_function_call_arguments", fcc)
+        self.assertNotIn("automatic_function_calling", seen[0])
+        self.assertEqual(json.loads(tool_calls(body)[0]["function"]["arguments"]), {"text": "grounded"})
+        self.assertNotIn('"error"', body)
+
+    async def test_builtin_tool_wording_degrades_once_when_the_flag_was_sent(self):
+        # A built-in tool can also appear without being listed in tools; the
+        # reactive fallback must understand the spaced upstream wording.
+        seen = []
+        async def generate(**kwargs):
+            seen.append(copy.deepcopy(kwargs["config"]))
+            if len(seen) == 1:
+                raise errors.ClientError(400, {"error": {
+                    "message": "Streaming function call arguments is not supported with Built-in tools.",
+                    "status": "INVALID_ARGUMENT"}})
+            async def source():
+                yield chunk(call(name="reply", args={"text": "fallback"}), finish="STOP")
+            return source()
+        body = await self.run_stream(generate)
+        self.assertEqual(len(seen), 2)
+        self.assertNotIn("stream_function_call_arguments", seen[1]["tool_config"]["function_calling_config"])
+        self.assertEqual(json.loads(tool_calls(body)[0]["function"]["arguments"]), {"text": "fallback"})
+        self.assertNotIn('"error"', body)
+
+    def test_rejection_matcher_only_accepts_this_feature_own_400(self):
+        config = {"tool_config": {"function_calling_config": {"stream_function_call_arguments": True}}}
+        wording = "Streaming function call arguments is not supported with Built-in tools."
+        self.assertTrue(_arg_stream_rejected(errors.ClientError(
+            400, {"error": {"message": wording, "status": "INVALID_ARGUMENT"}}), config))
+        self.assertFalse(_arg_stream_rejected(errors.ClientError(
+            400, {"error": {"message": "Function reply is not declared in the request tools."}}), config))
+        self.assertFalse(_arg_stream_rejected(errors.ClientError(
+            503, {"error": {"message": wording}}), config))
+        self.assertFalse(_arg_stream_rejected(errors.ClientError(
+            400, {"error": {"message": wording}}), {"tool_config": {"function_calling_config": {}}}))
+
     async def test_actual_sdk_serializes_flag_and_parses_native_fragments(self):
         captured = []
         def respond(req):
@@ -391,6 +445,21 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.aio.aclose()
             client.close()
+
+    def test_builtin_detection_counts_a_declared_key_even_when_its_value_is_empty(self):
+        declared = {"function_declarations": [{"name": "reply"}]}
+        for tools in ([{"google_search": {}}], [declared, {"url_context": {}}],
+                      [{**declared, "code_execution": {}}],
+                      [types.Tool(code_execution=types.ToolCodeExecution())],
+                      [types.Tool(function_declarations=[], google_search=types.GoogleSearch())]):
+            with self.subTest(tools=tools):
+                self.assertTrue(has_builtin_tools(tools))
+        for tools in (None, [], [declared], [declared, {"function_declarations": []}],
+                      [{"function_declarations": [], "google_search": None}],
+                      [types.Tool(function_declarations=[types.FunctionDeclaration(name="reply")])],
+                      [types.Tool(google_search=None)]):
+            with self.subTest(tools=tools):
+                self.assertFalse(has_builtin_tools(tools))
 
     async def test_fake_stream_parallel_call_string_deltas_match_nonstream(self):
         self.settings["fake_streaming"] = True

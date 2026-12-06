@@ -142,11 +142,13 @@ class CapAssemblerIsolation(unittest.TestCase):
 
 
 class ExpressToolCapRoutes(NativeSDKHarness):
-    async def request_case(self, api, records, finish, *last_parts, visible_prefix=True, prefill=None):
+    async def request_case(self, api, records, finish, *last_parts, visible_prefix=True, prefill=None, model=MODEL,
+                          tool_choice=None, argument_stream=True):
         self.settings.update(fake_streaming=False, retry_max=1, request_diagnostics=True)
         sent = asyncio.Event() if visible_prefix else None
         physical = PhysicalBody(records, {**result(*last_parts, finish=finish), "usageMetadata": USAGE}, sent)
         outbound = []
+        self.wire = None
 
         def upstream(request):
             outbound.append(request)
@@ -162,13 +164,15 @@ class ExpressToolCapRoutes(NativeSDKHarness):
         sdk = genai.Client(enterprise=True, api_key="offline-fixture", http_options=options)
         self.addCleanup(sdk.close)
         self.addAsyncCleanup(sdk.aio.aclose)
-        body = {"model": MODEL, "stream": True, "messages": [{"role": "user", "content": "Find Paris."}]}
+        body = {"model": model, "stream": True, "messages": [{"role": "user", "content": "Find Paris."}]}
         if prefill:
             body["messages"].append({"role": "assistant", "content": prefill})
         if api == "chat":
             path = "/v1/chat/completions"
             body.update(max_completion_tokens=18, stream_options={"include_usage": True},
                         tools=[{"type": "function", "function": TOOL}])
+            if tool_choice:
+                body["tool_choice"] = tool_choice
         else:
             path = "/v1/messages"
             body.update(max_tokens=18, tools=[{"name": TOOL["name"], "description": TOOL["description"],
@@ -182,8 +186,9 @@ class ExpressToolCapRoutes(NativeSDKHarness):
         self.assertEqual((reply.status_code, len(outbound), physical.closes), (200, 1, 1))
         self.assertTrue(outbound[0].url.path.endswith(":streamGenerateContent"))
         wire = json.loads(outbound[0].content)
-        flags = wire["toolConfig"]["functionCallingConfig"]
-        self.assertIs(flags.get("streamFunctionCallArguments", flags.get("stream_function_call_arguments")), True)
+        self.wire = wire
+        flags = wire.get("toolConfig", {}).get("functionCallingConfig", {})
+        self.assertIs(bool(flags.get("streamFunctionCallArguments", flags.get("stream_function_call_arguments"))), argument_stream)
         self.assertEqual(wire["generationConfig"]["maxOutputTokens"], 18)
         trace = request_registry.get(reply.headers["x-trace-id"]).snapshot()
         self.assertEqual((trace["attempts"], trace["retries"]), (1, 0))
@@ -209,6 +214,25 @@ class ExpressToolCapRoutes(NativeSDKHarness):
             if not errors:
                 self.assertEqual(frames[-1]["type"], "message_stop")
         return reply, trace, text, finals, errors, usages, [item["id"] for item in calls], tokens.call_args_list
+
+    async def test_search_alias_keeps_grounding_and_the_call_without_argument_stream(self):
+        # "gemini-x-search" adds a Google Search tool. Vertex refuses built-in tools
+        # together with the stream flag; grounding and function calls stay.
+        complete = tool("city-1", name=TOOL["name"], args={"query": "Paris"}, signed="AwQ=")
+        for api, choice in (("chat", None), ("chat", "required"), ("claude", None)):
+            with self.subTest(api=api, choice=choice):
+                reply, trace, text, finals, errors, usages, calls, tokens = await self.request_case(
+                    api, [result(complete)], "STOP", visible_prefix=False, model=MODEL + "-search", tool_choice=choice,
+                    argument_stream=False)
+                self.assertEqual((finals, errors, usages, calls), (["tool_calls" if api == "chat" else "tool_use"], [], [18], ["city-1"]))
+                self.assertEqual(trace["outcome"], "succeeded")
+                self.assertEqual(sorted(map(sorted, self.wire["tools"])), [["functionDeclarations"], ["googleSearch"]])
+                config = self.wire.get("toolConfig", {}).get("functionCallingConfig", {})
+                if choice:
+                    self.assertEqual(config.get("mode"), "ANY")
+                for spelling in ("streamFunctionCallArguments", "stream_function_call_arguments"):
+                    self.assertNotIn(spelling, config)
+                self.assertNotIn(TOKEN, reply.text)
 
     async def test_known_cap_retains_only_the_prior_signed_visible_text(self):
         for api in ("chat", "claude"):

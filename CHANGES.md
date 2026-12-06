@@ -2,6 +2,13 @@
 
 基于原版 `vertex2openai-main`（2026-09-01），持续完善兼容性、可靠性和代码组织。
 
+## 未发布：修复搜索别名与函数工具并用时 Express 真流式返回 400
+
+- 现象：`gemini-*-search` 别名（或请求自带 Google Search 等内建工具）与函数工具同时声明、走 Express 真流式时，上游返回 `400 INVALID_ARGUMENT: Streaming function call arguments is not supported with Built-in tools.`，请求直接失败（trace `trace-396a46b0ab0c4b3f`）。
+- 原因：Express 真流式对支持参数分片的 Gemini 3+ 模型一律附加 `stream_function_call_arguments`，没有区分请求里是否有内建工具；Vertex 拒绝该开关与内建工具并用。发送后的兜底只识别不带空格的字段名，未能匹配这条带空格的错误文案，所以没有出现降级日志。
+- 修复：请求含函数声明以外的工具（搜索、代码执行、URL 上下文等）时，发送前即不附加参数分片开关，并记录 `[工具参数流] 请求含内建工具……本次按完整参数交付。`；搜索与函数调用同时保留，函数调用在参数完整后一次交付，首回复期限、工具选择与原生工具不变。兜底匹配同时识别带空格与不带空格的文案，仍只降级一次。
+- 回归：`tests/test_tool_stream_deadline.py` 新增 4 项（内建工具并存时不发送开关、错误文案降级一次、匹配范围、内建工具识别），`tests/test_express_tool_caps.py` 新增 3 种入口/工具选择的搜索别名路由用例。
+
 ## 未发布：复核上游控制台功能与旧版独立入口
 
 - 补齐按已保存凭证实测、调用归属计数、模型分组与公开变体。恢复手机六视图选择器、概览快捷操作及带模型作用域的链接。
