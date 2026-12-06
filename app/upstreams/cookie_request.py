@@ -567,12 +567,12 @@ async def build_request_body_async(
     prefill_active: bool = False,
     force_search: bool = False,
     native_tools: bool = True,
-    *, resolved_thinking: dict | None = None, settings: dict | None = None,
+    *, resolved_thinking: dict | None = None, settings: dict | None = None, real_stream: bool | None = None,
 ) -> dict:
     """在线程里构建请求体：内部有远程图片下载与 PIL 压缩，不能阻塞事件循环（P1-2）。"""
     return await run_media_task(
         build_request_body, project_id, model_name, request, prefill_active, force_search, native_tools,
-        resolved_thinking=resolved_thinking, settings=settings,
+        resolved_thinking=resolved_thinking, settings=settings, real_stream=real_stream,
         heavy=bool(request.tools or request.response_format) or prompt_needs_media_pool(request.messages, plain_only=True),
     )
 
@@ -603,7 +603,8 @@ def _image_generation_config(model_name: str, request: OpenAIRequest, settings: 
     return gen_config
 
 
-def _text_generation_config(model_name: str, request: OpenAIRequest, profile: dict, settings: dict) -> dict:
+def _text_generation_config(model_name: str, request: OpenAIRequest, profile: dict, settings: dict,
+                           real_stream: bool | None = None) -> dict:
     """文本/多模态档案：仅注入该模型支持且被显式设置（请求或控制台）的采样参数、结构化输出与 topK/seed/candidateCount。"""
     gen_config: dict = {}
     allowed = profile["allowed_sampling"]
@@ -631,8 +632,9 @@ def _text_generation_config(model_name: str, request: OpenAIRequest, profile: di
         if mv is None:
             mv = settings.get("default_max_tokens")
         if mv is not None:
-            fake_streaming = app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED)
-            real_stream = bool(getattr(request, "stream", False) and not fake_streaming)
+            if real_stream is None:  # Standalone builders have no selected delivery yet.
+                real_stream = bool(getattr(request, "stream", False) and not app_state.get_setting(
+                    "fake_streaming", app_config.FAKE_STREAMING_ENABLED))
             clamped = mc.clamp_max_output_tokens(model_name or "", mv, real_stream)
             if clamped is not None:
                 gen_config["maxOutputTokens"] = clamped
@@ -737,7 +739,7 @@ def build_request_body(
     prefill_active: bool = False,
     force_search: bool = False,
     native_tools: bool = True,
-    *, resolved_thinking: dict | None = None, settings: dict | None = None,
+    *, resolved_thinking: dict | None = None, settings: dict | None = None, real_stream: bool | None = None,
 ) -> dict:
     error = cookie_feature_error(request, structured_output=app_state.get_setting("cookie_structured_output", False))
     if error:
@@ -760,7 +762,7 @@ def build_request_body(
     if profile["is_image"]:
         gen_config = _image_generation_config(model_name, request, settings)
     else:
-        gen_config = _text_generation_config(model_name, request, profile, settings)
+        gen_config = _text_generation_config(model_name, request, profile, settings, real_stream=real_stream)
 
     thinking_config = _build_thinking_config(
         model_name, request, prefill_active=prefill_active, settings=settings, resolved=resolved_thinking

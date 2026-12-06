@@ -346,20 +346,20 @@
         .toLowerCase(),
       status = $(kind + '-filter').value;
     let visible = 0;
+    const prefix = kind === 'keys' ? 'k' : 'c';
     for (const row of $(kind + '-list').children) {
-      const prefix = kind === 'keys' ? 'k' : 'c';
-      const enabled = row.querySelector('.' + prefix + '-enabled').checked;
-      const text = [
-        row.querySelector('.' + prefix + '-note').value,
-        row.querySelector('.' + prefix + '-project').value,
-        kind === 'keys' ? row.querySelector('.k-key').value.slice(-6) : ''
-      ]
-        .join(' ')
-        .toLowerCase();
-      row.hidden = !(
-        text.includes(query) &&
-        (status === 'all' || enabled === (status === 'enabled'))
-      );
+      row.hidden =
+        (status !== 'all' &&
+          row.querySelector('.' + prefix + '-enabled').checked !== (status === 'enabled')) ||
+        (!!query &&
+          ![
+            row.querySelector('.' + prefix + '-note').value,
+            row.querySelector('.' + prefix + '-project').value,
+            kind === 'keys' ? row.querySelector('.k-key').value.slice(-6) : ''
+          ]
+            .join(' ')
+            .toLowerCase()
+            .includes(query));
       if (!row.hidden) visible++;
     }
     $(kind + '-visible').textContent = `显示 ${visible} / ${$(kind + '-list').children.length} 个`;

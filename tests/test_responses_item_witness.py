@@ -578,3 +578,53 @@ class ResponsesItemWitnessTests(SchemaRouteHarness):
                         await self.assert_replay(prompt, [thin_item(i) for i in abandoned], (None, None))
                         await self.assert_replay(prompt, first, FIRST)
                         await self.assert_replay(prompt, [no_item_id(i) for i in first], FIRST)
+
+
+def test_parallel_receipt_packs_the_original_slots_without_an_extra_batch_copy(monkeypatch):
+    import tracemalloc
+
+    originals = (b"\x00A" * 96_000, None, b"\xffB" * 96_000)
+    keys = (b"first", b"unsigned", b"third")
+    destination = b"fixture-destination"
+    records = []
+
+    def register(observed, signatures, target):
+        assert observed is keys and signatures is originals and target is destination
+
+    sink = SimpleNamespace(register_origin_batch=register, put_record=lambda key, record: records.append(record))
+    monkeypatch.setattr(signature_origin, "signature_store", sink)
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        reference = tracemalloc.get_traced_memory()[0]
+        tracemalloc.reset_peak()
+        signature_origin.publish_responses_item_origins(
+            keys, originals, destination, b"witness", lineage=signature_origin.ResponsesLineage(), ordinary=b"")
+        peak = tracemalloc.get_traced_memory()[1] - reference
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+    receipt, = records
+    assert receipt.state is signature_store.SignatureState.SIGNED and receipt.destination is destination
+    expected = b"".join(len(raw or b"").to_bytes(4, "big") + (raw or b"") for raw in originals)
+    assert receipt.signature == expected
+    assert peak < len(expected) * 3 // 2
+
+
+def test_receipt_preserves_nonbuiltin_payload_concatenation(monkeypatch):
+    class Tagged(bytes):
+        def __radd__(self, header):
+            calls.append(header)
+            return header + b"q"
+
+    calls, records = [], []
+    sink = SimpleNamespace(register_origin_batch=lambda *args: None,
+                           put_record=lambda key, record: records.append(record))
+    monkeypatch.setattr(signature_origin, "signature_store", sink)
+    plain = b"x" * 24_000
+    signature_origin.publish_responses_item_origins(
+        (b"a", b"b"), (plain, Tagged(b"p")), b"local", b"witness",
+        lineage=signature_origin.ResponsesLineage(), ordinary=b"")
+    assert calls == [b"\x00\x00\x00\x01"]
+    assert records[0].signature == len(plain).to_bytes(4, "big") + plain + calls[0] + b"q"

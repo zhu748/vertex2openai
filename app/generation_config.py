@@ -158,7 +158,8 @@ def _configure_images(config: dict, request: OpenAIRequest, settings: dict, prof
 
 
 def create_generation_config(request: OpenAIRequest, *, settings: dict | None = None,
-                             sampling: dict | None = None) -> dict[str, Any]:
+                             sampling: dict | None = None,
+                             defer_stream_ceiling: bool = False) -> dict[str, Any]:
     """请求值优先于控制台默认值，最后按模型能力剥离不支持的参数。"""
     if settings is None:
         settings = app_state.get_model_settings(request.model)
@@ -219,8 +220,11 @@ def create_generation_config(request: OpenAIRequest, *, settings: dict | None = 
 
     mc.sanitize_sampling(config, profile)
     if config.get("max_output_tokens") is not None and not profile["is_image"]:
-        fake_streaming = app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED)
-        real_stream = bool(getattr(request, "stream", False) and not fake_streaming)
+        # The mounted SDK route chooses its real method after preparing the prompt.
+        # Preserve the requested value until then; standalone builders retain their existing behavior.
+        real_stream = bool(getattr(request, "stream", False) and (
+            defer_stream_ceiling or not app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED)
+        ))
         clamped = mc.clamp_max_output_tokens(request.model or "", config["max_output_tokens"], real_stream)
         if clamped is None:
             config.pop("max_output_tokens", None)

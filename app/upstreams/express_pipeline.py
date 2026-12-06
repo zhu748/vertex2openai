@@ -641,6 +641,12 @@ class SDKGeneration:
             or is_image
             or (self.text_transport and self.text_transport.mode == "nonstream")
         )
+        if buffered and not is_image and (maximum := self.gen_config_dict.get("max_output_tokens")) is not None:
+            # Prompt preparation may span a settings edit; the selected method
+            # owns the ceiling, not the earlier requested stream or alias.
+            capped = mc.clamp_max_output_tokens(self.request_obj.model, maximum, is_real_stream=False)
+            if capped is not None:
+                self.gen_config_dict["max_output_tokens"] = capped
         thinking = self.gen_config_dict.get("thinking_config") or {}
         tracking = {
             "mode": "fake_stream" if buffered else "stream",

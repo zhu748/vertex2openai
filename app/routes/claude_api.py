@@ -269,10 +269,10 @@ class _ClaudeStreamLifecycle:
 
     async def _bytes_source(self) -> AsyncIterator[bytes]:
         async for chunk in self.upstream_iterator:
-            if isinstance(chunk, str):
-                yield chunk.encode("utf-8")
-            else:
-                yield chunk
+            try:
+                yield chunk.encode("utf-8") if isinstance(chunk, str) else chunk
+            finally:
+                del chunk  # the framing reader may wait indefinitely for the next chunk
 
     async def _produce_frames(self) -> None:
         async for frame in sse_frames(self._bytes_source()):

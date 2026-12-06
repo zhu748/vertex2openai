@@ -508,6 +508,20 @@ async function main(beforeBootstrap){
   w.consoleForms.discard('keys');assert.equal(el('key-note-0').value,'主账号');
   edit('keys-search','missing');assert.equal(el('keys-list').firstElementChild.hidden,true);
   edit('keys-search','');assert.equal(el('keys-list').firstElementChild.hidden,false);
+  for(const [kind,prefix] of [['keys','k'],['cookies','c']]){
+   const row=el(kind+'-list').firstElementChild,note=row.querySelector('.'+prefix+'-note');
+   const nativeValue=Object.getOwnPropertyDescriptor(w.HTMLInputElement.prototype,'value').get;
+   let reads=0;
+   Object.defineProperty(note,'value',{configurable:true,get(){reads++;return nativeValue.call(this);}});
+   try{
+    el(kind+'-search').value='  ';el(kind+'-filter').value='disabled';
+    w.consoleForms.filterAccounts(kind);assert(row.hidden);assert.equal(reads,0);
+    el(kind+'-filter').value='all';w.consoleForms.filterAccounts(kind);
+    assert(!row.hidden);assert.equal(reads,0);assert.equal(el(kind+'-visible').textContent,'显示 1 / 1 个');
+    el(kind+'-search').value=nativeValue.call(note);w.consoleForms.filterAccounts(kind);
+    assert(!row.hidden);assert(reads>0);
+   }finally{delete note.value;el(kind+'-search').value='';w.consoleForms.filterAccounts(kind);}
+  }
   w.addKeyRow();assert.equal(el('keys-list').lastElementChild.querySelector('details').open,true);
   w.consoleForms.discard('keys');assert.equal(el('keys-list').children.length,1);
   edit('credential-strategy','roundrobin');await tick();assert.equal(settings.roundrobin,true);assert.equal(w.consoleForms.dirty(),false);
@@ -540,11 +554,13 @@ async function main(beforeBootstrap){
    const base={key:'fixture-A',project_id:'old-project',project_source:'auto',detected_at:123,note:'keep note',proxies:['http://local.test:80']};
    const sibling={key:'fixture-B',project_id:'sibling',project_source:'auto',detected_at:234};
    keys=[sibling,base];await w.loadExpressKeys();
+   const projectLabel=i=>el('key-'+i).closest('[data-i]').querySelector('.account-project').textContent;
    edit('key-1','new-key');
+   assert.equal(projectLabel(1),'尚未设置项目');assert.equal(projectLabel(0),sibling.project_id);
    assert.equal(el('project-1').value,'');assert.equal(el('key-1').closest('[data-i]').querySelector('[data-detected]').hidden,true);
    w.removeKeyRow(0); // saved origin must follow the draft, never its index
    edit('key-0',base.key);
-   assert.equal(el('project-0').value,base.project_id);
+   assert.equal(el('project-0').value,base.project_id);assert.equal(projectLabel(0),base.project_id);
    assert.equal(w.collectKeys()[0].detected_at,123);assert.equal(w.collectKeys()[0].project_source,'auto');
    edit('key-0','new-key');w.addKeyRow();await w.saveExpressKeys();
    assert.deepEqual([keys[0].key,keys[0].project_id,keys[0].project_source,keys[0].detected_at],['new-key','','',0]);

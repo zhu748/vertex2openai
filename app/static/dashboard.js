@@ -399,7 +399,11 @@
       rec.detected_at = 0;
     }
     rec.key = key;
-    if ((rec.project_id || '') !== pid) projectInput.value = rec.project_id || '';
+    if ((rec.project_id || '') !== pid) {
+      projectInput.value = rec.project_id || '';
+      const summary = row.querySelector('.account-project');
+      if (summary) summary.textContent = projectInput.value || '尚未设置项目';
+    }
     const badge = row.querySelector('[data-project-source]');
     if (badge) badge.outerHTML = keySrcPill(rec);
     const detected = row.querySelector('[data-detected]');

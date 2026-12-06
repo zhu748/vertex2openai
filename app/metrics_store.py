@@ -216,7 +216,11 @@ class MetricsStore:
                     (max(1, int(limit)),),
                 ).fetchall()
                 out: List[Dict[str, Any]] = []
-                for r in rows:
+                # Finish the SQLite snapshot before decoding, but drop each
+                # encoded payload as its public summary takes its place.
+                rows.reverse()
+                while rows:
+                    r = rows.pop()
                     try:
                         item = json.loads(r["payload_json"])
                         if isinstance(item, dict):

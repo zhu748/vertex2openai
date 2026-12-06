@@ -665,8 +665,16 @@ def publish_responses_item_origins(keys: tuple[bytes, ...], signatures: tuple[by
         return
     # OriginBatch already bounded each original and the total. One TTL/LRU
     # entry holds every ordered slot, including genuinely unsigned slots.
-    packed = b"".join(len(raw or b"").to_bytes(_RECEIPT_LENGTH_BYTES, "big") + (raw or b"")
-                      for raw in signatures)
+    # Directly join headers and originals for a large, ordinary primary
+    # signature. For small batches of bytes the extra join slices cost more.
+    if (type(signatures) is tuple and 1 < len(signatures) <= MAX_CALLS
+            and type(signatures[0]) is bytes and len(signatures[0]) >= 8192
+            and all(raw is None or type(raw) is bytes for raw in signatures)):
+        packed = b"".join(piece for raw in signatures
+                          for piece in (len(raw or b"").to_bytes(_RECEIPT_LENGTH_BYTES, "big"), raw or b""))
+    else:
+        packed = b"".join(len(raw or b"").to_bytes(_RECEIPT_LENGTH_BYTES, "big") + (raw or b"")
+                          for raw in signatures)
     signature_store.put_record(key, SignatureRecord(SignatureState.SIGNED, packed, destination))
 
 

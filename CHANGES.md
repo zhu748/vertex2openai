@@ -2,6 +2,11 @@
 
 基于原版 `vertex2openai-main`（2026-09-01），持续完善兼容性、可靠性和代码组织。
 
+## 未发布：合并远端 main（输出上限按最终调用方式裁剪、帧与状态释放）
+
+- 同步远端 3 个提交（c94774f、f92515f、b89816e）：生成参数的输出上限延迟到最终调用方式确定后再裁剪（`defer_stream_ceiling`、Cookie `real_stream`）、已交付的回退帧与读取到的分块及时释放、历史浏览与代理导入改进。
+- 与本地重构重叠的 4 个文件（`channel_dispatch`、`routes/claude_api`、`upstreams/cookie_request`、`upstreams/express_sdk`）按重构后的结构保留双方改动，并把远端新增代码里的 3 处旧私有名改为现有名称。
+
 ## 未发布：修复搜索别名与函数工具并用时 Express 真流式返回 400
 
 - 现象：`gemini-*-search` 别名（或请求自带 Google Search 等内建工具）与函数工具同时声明、走 Express 真流式时，上游返回 `400 INVALID_ARGUMENT: Streaming function call arguments is not supported with Built-in tools.`，请求直接失败（trace `trace-396a46b0ab0c4b3f`）。

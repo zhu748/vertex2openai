@@ -2183,6 +2183,13 @@
     renderCallRecords();
   };
 
+  window.resetRecordFilters = function () {
+    const search = $('recordSearch');
+    search.value = '';
+    window.setRecFilter('all');
+    search.focus();
+  };
+
   function renderRecordFinishPill(r) {
     const rawFr = String(r.raw_finish_reason || r.finish_reason || '').toUpperCase();
     const rt = Number(r.retries || 0);
@@ -2246,7 +2253,7 @@
       } else {
         box.innerHTML = `<div class="empty-state" data-empty="records">
           <p>当前筛选条件下没有匹配的调用记录。</p>
-          <button type="button" class="btn btn-ghost btn-sm" onclick="setRecFilter('all')">显示全部记录</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="resetRecordFilters()">显示全部记录</button>
         </div>`;
       }
       return;

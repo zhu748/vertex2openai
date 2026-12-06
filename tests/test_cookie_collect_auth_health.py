@@ -21,7 +21,7 @@ class CookieCollectAuthHealthUnitTests(unittest.IsolatedAsyncioTestCase):
             project_id=record["project_id"], account_id=record["id"], record=record,
             base_model_name=MODEL, start_time=0, request_obj=None, force_builtin_search=False,
             prefill_active=False, fastapi_request=SimpleNamespace(is_disconnected=AsyncMock(return_value=False)),
-            retry_max=0, backoff_sec=0, jitter_sec=0, resolved_thinking=None, sampling_settings=None,
+            retry_max=0, backoff_sec=0, jitter_sec=0, resolved_thinking=None, sampling_settings=None, is_stream=False,
         )
         with (
             patch.object(cookie_delivery, "_attempt_context", return_value=({}, None, {})),

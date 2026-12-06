@@ -3,6 +3,7 @@
 import asyncio
 import json
 import threading
+import tracemalloc
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -25,6 +26,22 @@ class ImportPreviewTests(unittest.TestCase):
         self.assertNotIn("secret", rows[0]["label"])
         with self.assertRaises(ProxyFormatError):
             parse_proxy_list(text)  # Persistence must remain strict.
+
+    def test_exact_ascii_preview_size_does_not_copy_the_entire_import(self):
+        from proxy_import import MAX_IMPORT_BYTES
+
+        text = " " * MAX_IMPORT_BYTES
+        tracing = tracemalloc.is_tracing()
+        if not tracing:
+            tracemalloc.start()
+        try:
+            with self.assertRaisesRegex(ProxyFormatError, "先粘贴"):
+                preview_proxy_import(text)
+            if not tracing:
+                self.assertLess(tracemalloc.get_traced_memory()[1], len(text) // 2)
+        finally:
+            if not tracing:
+                tracemalloc.stop()
 
     def test_candidates_can_exceed_saved_limit_but_are_bounded(self):
         text = "\n".join(f"http://node-{i}.example:8080" for i in range(200))
