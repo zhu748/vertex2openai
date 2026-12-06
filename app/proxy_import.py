@@ -23,7 +23,8 @@ def proxy_identity(uri):
 
 
 def preview_proxy_import(text, *, default_scheme="socks5", existing=()):
-    if len(text.encode("utf-8")) > MAX_IMPORT_BYTES:
+    size = len(text) if type(text) is str and text.isascii() else len(text.encode("utf-8"))
+    if size > MAX_IMPORT_BYTES:
         raise ProxyFormatError("导入内容不能超过 256 KiB。")
     if not text.strip():
         raise ProxyFormatError("请先粘贴代理地址。")

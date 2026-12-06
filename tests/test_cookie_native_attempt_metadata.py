@@ -165,6 +165,44 @@ class GroundedMetadata(unittest.IsolatedAsyncioTestCase):
         _, frames = await request([[block({"finishReason": "STOP", "citationMetadata": ml})]], MODES[0])
         assert frames[-1]["candidates"][0]["citationMetadata"] == {"citationSources": CITES["citations"]}
 
+    def test_finished_metadata_wire_is_released_before_sizing_the_next_field(self):
+        from upstreams import cookie_candidate_metadata as metadata
+
+        import sys
+        from weakref import ref
+        from google.genai import types
+
+        released, models = [], []
+
+        class FirstWire(bytes):
+            def __del__(self):
+                released.append(True)
+
+        def checked(raw):
+            if raw is GROUND:
+                return FirstWire(original(raw))
+            self.assertIs(raw, CITES)
+            self.assertTrue(released)
+            self.assertIsNone(models[0]())
+            return original(raw)
+
+        def observed(cls, wire, **kwargs):
+            # A lazy SDK schema can inspect its caller's locals on the first call.
+            # Recreate the observation without retaining the frame or the wire in
+            # the test itself, even when another test already warmed the SDK.
+            _ = sys._getframe(1).f_locals
+            model = validate(wire, **kwargs)
+            models.append(ref(model))
+            return model
+
+        original = metadata._bounded_wire
+        validate = types.GroundingMetadata.model_validate_json
+        with (patch.object(metadata, "_bounded_wire", checked),
+              patch.object(types.GroundingMetadata, "model_validate_json", classmethod(observed))):
+            self.assertEqual(metadata.native_candidate_metadata(
+                {"groundingMetadata": GROUND, "citationMetadata": CITES}),
+                {"groundingMetadata": GROUND, "citationMetadata": CITES})
+
     def test_official_citations_validate_the_original_budget_once_without_renaming_data(self):
         from response_validation import IncompleteResponseError
         from upstreams import cookie_candidate_metadata as metadata

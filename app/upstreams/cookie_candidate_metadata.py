@@ -94,30 +94,37 @@ def native_candidate_metadata(candidate: dict) -> dict:
         raw = candidate.get(field)
         if raw is None or raw == {}:
             continue
-        # The Gemini API and Vertex use different public names for this list.
-        # Validate the content with the same model but retain the source spelling.
-        mldev = field == "citationMetadata" and isinstance(raw, dict) and "citationSources" in raw
-        wire = _bounded_wire(raw)
-        if mldev:
-            if "citations" in raw:
-                raise IncompleteResponseError("上游 citationMetadata 同时包含两种引用列表。")
-            if type(raw) is dict and wire.startswith(b'{"citationSources":'):
-                # Only rename the first top-level key. Its shorter spelling already fits the original bounds.
-                wire = wire.replace(b'{"citationSources":', b'{"citations":', 1)
-            else:
-                wire = _bounded_wire({("citations" if k == "citationSources" else k): v for k, v in raw.items()})
-        # No schema compilation/SDK initialization on ordinary ungrounded requests.
-        from google.genai import types
-        try:
-            model = getattr(types, schema).model_validate_json(wire, strict=True, extra="ignore")
-        except ValidationError as exc:
-            raise IncompleteResponseError(f"上游 {field} 格式无效。") from exc
-        public = model.model_dump(mode="json", by_alias=True, exclude_none=True, exclude_unset=True)
-        if mldev and "citations" in public:
-            public["citationSources"] = public.pop("citations")
+        public = _public_metadata_field(field, schema, raw)
         if any(public.values()):
             result[field] = public
     return result
+
+
+def _public_metadata_field(field: str, schema: str, raw: Any) -> dict:
+    """Keep each field's validated model and encoded input local to its projection."""
+    # The Gemini API and Vertex use different public names for this list.
+    # Validate the content with the same model but retain the source spelling.
+    mldev = field == "citationMetadata" and isinstance(raw, dict) and "citationSources" in raw
+    wire = _bounded_wire(raw)
+    if mldev:
+        if "citations" in raw:
+            raise IncompleteResponseError("上游 citationMetadata 同时包含两种引用列表。")
+        if type(raw) is dict and wire.startswith(b'{"citationSources":'):
+            # Only rename the first top-level key. Its shorter spelling already fits the original bounds.
+            wire = wire.replace(b'{"citationSources":', b'{"citations":', 1)
+        else:
+            wire = _bounded_wire({("citations" if k == "citationSources" else k): v for k, v in raw.items()})
+    # No schema compilation/SDK initialization on ordinary ungrounded requests.
+    from google.genai import types
+    try:
+        model = getattr(types, schema).model_validate_json(wire, strict=True, extra="ignore")
+    except ValidationError as exc:
+        raise IncompleteResponseError(f"上游 {field} 格式无效。") from exc
+    del wire  # The validated model, not its encoded input, owns the projection.
+    public = model.model_dump(mode="json", by_alias=True, exclude_none=True, exclude_unset=True)
+    if mldev and "citations" in public:
+        public["citationSources"] = public.pop("citations")
+    return public
 
 
 def _check_span(span: dict) -> None:

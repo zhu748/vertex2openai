@@ -540,11 +540,13 @@ async function main(beforeBootstrap){
    const base={key:'fixture-A',project_id:'old-project',project_source:'auto',detected_at:123,note:'keep note',proxies:['http://local.test:80']};
    const sibling={key:'fixture-B',project_id:'sibling',project_source:'auto',detected_at:234};
    keys=[sibling,base];await w.loadExpressKeys();
+   const projectLabel=i=>el('key-'+i).closest('[data-i]').querySelector('.account-project').textContent;
    edit('key-1','new-key');
+   assert.equal(projectLabel(1),'尚未设置项目');assert.equal(projectLabel(0),sibling.project_id);
    assert.equal(el('project-1').value,'');assert.equal(el('key-1').closest('[data-i]').querySelector('[data-detected]').hidden,true);
    w.removeKeyRow(0); // saved origin must follow the draft, never its index
    edit('key-0',base.key);
-   assert.equal(el('project-0').value,base.project_id);
+   assert.equal(el('project-0').value,base.project_id);assert.equal(projectLabel(0),base.project_id);
    assert.equal(w.collectKeys()[0].detected_at,123);assert.equal(w.collectKeys()[0].project_source,'auto');
    edit('key-0','new-key');w.addKeyRow();await w.saveExpressKeys();
    assert.deepEqual([keys[0].key,keys[0].project_id,keys[0].project_source,keys[0].detected_at],['new-key','','',0]);
