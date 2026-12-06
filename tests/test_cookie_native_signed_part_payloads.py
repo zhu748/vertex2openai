@@ -3,7 +3,7 @@
 from copy import deepcopy
 from unittest.mock import patch
 
-from test_req_round15_contracts import chunks
+from sse_payloads import chunks
 from test_schema_contract_fidelity import SchemaRouteHarness
 from upstreams import cookie_native
 

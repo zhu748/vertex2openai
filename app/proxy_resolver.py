@@ -28,7 +28,7 @@ from config import env_float, env_str, state_dir  # QUA-P2-7：集中读取层
 
 from proxies.protocols import (
     ALL_PROXY_SCHEMES,
-    _uri_scheme,
+    uri_scheme,
 )
 from proxies.protocols import (
     ProxyResolveError as ProxyResolveError,
@@ -52,6 +52,7 @@ from proxy_config import (
     normalize_proxy_uri,
     parse_bridge_proxy_uri,
 )
+from logger import log
 
 current_proxy_usage = ContextVar("current_proxy_usage", default=None)
 _resolved_proxy = ContextVar("resolved_proxy", default=None)
@@ -655,7 +656,7 @@ class SingboxManager(ProxyProcessManager):
             else:
                 detail = f"sing-box 启动后端口 {port} 未就绪。日志尾部：{tail or '（无输出）'}"
             raise ProxyResolveError(f"代理「{mask_proxy_uri(uri)}」转换失败：{detail}")
-        print(f"🛰️ [代理转换] sing-box 已启动：{mask_proxy_uri(uri)} → 127.0.0.1:{port}")
+        log.info(f"[代理转换] sing-box 已启动：{mask_proxy_uri(uri)} → 127.0.0.1:{port}")
         return inst
 
 
@@ -915,7 +916,7 @@ class ProxyBridgeManager(ProxyProcessManager):
                     os.unlink(path)
                 except OSError:
                     pass
-        print(
+        log.info(
             f"🛰️ [代理转换] {config['scheme'].upper()} 已启动：{mask_proxy_uri(uri)} → 127.0.0.1:{port}"
         )
         return inst
@@ -933,11 +934,11 @@ def _reaper_loop() -> None:
             try:
                 n = manager.reap_idle()
                 if n:
-                    print(
+                    log.info(
                         f"♻️ [代理转换] 已回收 {n} 个空闲/已退出的 {manager.engine_name} 实例。"
                     )
             except Exception as e:
-                print(
+                log.warn(
                     f"⚠️ [代理转换] {manager.engine_name} 空闲回收异常（已忽略）："
                     f"{type(e).__name__}: {e}"
                 )
@@ -1027,7 +1028,7 @@ def resolve_proxy_uri(uri: Optional[str]) -> str:
         _warn_sync_resolve_blocked_loop("proxybridge", _started)
         ensure_reaper()
         return url
-    scheme = _uri_scheme(value)
+    scheme = uri_scheme(value)
     raise ProxyResolveError(
         f"不支持的代理协议「{scheme or '（无协议）'}」。"
         f"支持：{'/'.join(sorted(ALL_PROXY_SCHEMES))} 或 direct（强制直连）。"

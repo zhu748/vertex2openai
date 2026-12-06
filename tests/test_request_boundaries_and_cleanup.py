@@ -415,7 +415,7 @@ class HotPathOptimizationTests(unittest.TestCase):
     def test_sse_frame_kind_fast_path_matches_parsed_semantics(self):
         # O-7：子串快筛与完整解析口径一致——内容帧零解析直通，空串内容
         # 帧（Express 真实存在）不得误判为内容（否则锁死跨通道兜底）。
-        from routes.chat_api import _sse_frame_kind
+        from channel_dispatch import sse_frame_kind
         cases = [
             ('data: {"choices":[{"delta":{"content":"hello"}}]}\n\n', "content"),
             ('data: {"choices":[{"delta":{"content":""}}]}\n\n', "other"),
@@ -435,9 +435,9 @@ class HotPathOptimizationTests(unittest.TestCase):
         ]
         for frame, expected in cases:
             with self.subTest(frame=frame[:60]):
-                self.assertEqual(_sse_frame_kind(frame)[0], expected)
+                self.assertEqual(sse_frame_kind(frame)[0], expected)
                 # bytes 帧归一化后同口径。
-                self.assertEqual(_sse_frame_kind(frame.encode())[0], expected)
+                self.assertEqual(sse_frame_kind(frame.encode())[0], expected)
 
     def test_proxy_list_parse_cache_follows_value_changes(self):
         # O-3：按输入值缓存，保存设置 / 运行期改写环境值都要立即生效。

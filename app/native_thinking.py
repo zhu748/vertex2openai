@@ -115,7 +115,7 @@ def _tokens(raw: bytes, start: int, end: int) -> Iterator[tuple[int, int]]:
         start = stop
 
 
-def _members(raw: bytes, opening: int, end: int, *, unique: bool = False) -> Iterator[_Member]:
+def members(raw: bytes, opening: int, end: int, *, unique: bool = False) -> Iterator[_Member]:
     """Yield direct object-member spans. Optionally reject duplicates at *any* depth."""
     objects = [set()] if unique else None
     depth, delimiter = 0, opening
@@ -159,7 +159,7 @@ def _members(raw: bytes, opening: int, end: int, *, unique: bool = False) -> Ite
 def _find_member(raw: bytes, opening: int, end: int, aliases: tuple[str, ...],
                  *, unique: bool = False) -> _Member | None:
     found = None
-    for member in _members(raw, opening, end, unique=unique):
+    for member in members(raw, opening, end, unique=unique):
         if _short_string(raw, member.key_start, member.key_end) in aliases:
             if found is not None:
                 raise SchemaValidationError(f"原生请求重复声明 {aliases[0]}。")
@@ -294,7 +294,7 @@ def rewrite_native_generation(raw: bytes, gen_key: str, gen: dict, *, has_member
 
     edits = []
     controlled = False
-    for member in _members(raw, tc.start, tc.end):
+    for member in members(raw, tc.start, tc.end):
         key = _short_string(raw, member.key_start, member.key_end)
         if key not in _CONTROLLED:
             continue

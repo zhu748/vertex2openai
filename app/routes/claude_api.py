@@ -37,10 +37,10 @@ import asyncio
 import json
 import threading
 import time
-from typing import Optional
+from typing import Any, AsyncIterator, Optional
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from google.genai import types
 from starlette.background import BackgroundTask
 from starlette.requests import ClientDisconnect
@@ -66,7 +66,7 @@ from catalog_availability import CatalogAvailability
 from protocol_errors import ClaudeAPIError as ClaudeAPIError, claude_error
 from express_endpoint import resolve_express_model_path
 from generation_config import function_tools, system_instruction
-from logger import stats
+from logger import log, stats
 from json_encoding import LargeJSONResponse
 from media_tasks import prompt_needs_media_pool, run_media_task
 from message_processing import create_gemini_prompt
@@ -229,47 +229,65 @@ def _claude_stream_response(response: StreamingResponse, display_model: str, *,
                            connection: Optional[ClientConnection] = None) -> ManagedStreamingResponse:
     """把上游 OpenAI SSE 流翻译成 Anthropic 事件流（claude_messages 的流式段）。
 
+    生命周期与保活策略见 _ClaudeStreamLifecycle；本函数只负责装配。
+    """
+    if state is None:
+        state = ClaudeStreamState(display_model, omit_thinking=omit_thinking)
+    translated = _ClaudeStreamLifecycle(
+        response, display_model, state=state, started_at=started_at, connection=connection
+    ).translated_response()
+    translated.client_connection = connection
+    return translated
+
+
+class _ClaudeStreamLifecycle:
+    """Claude 流式翻译的生命周期（拆自 _claude_stream_response）。
+
     职责与保活策略（详见模块 docstring 与 IDLE_PING_SECONDS 注释）：
     - message_start 先行（不等上游首字节）；
     - 10s 空闲补 ping、上游心跳注释帧转 ping；
     - 有界帧队列背压防慢客户端堆内存；生产者/消费者生命周期与上游
       关闭均在 finally 中收尾，客户端断开不泄漏任务与连接。
     """
-    if state is None:
-        state = ClaudeStreamState(display_model, omit_thinking=omit_thinking)
-    upstream_iterator = response.body_iterator
-    proof = state.projection if state.projection is not None else state.delivered_origin
-    serialized = wire_done = False
 
-    async def _bytes_source():
-        async for chunk in upstream_iterator:
+    def __init__(self, response: StreamingResponse, display_model: str, *, state: ClaudeStreamState,
+                 started_at: Optional[float], connection: Optional[ClientConnection]) -> None:
+        self.response = response
+        self.display_model = display_model
+        self.state = state
+        self.started_at = started_at
+        self.connection = connection
+        self.upstream_iterator = response.body_iterator
+        self.proof = state.projection if state.projection is not None else state.delivered_origin
+        self.serialized = self.wire_done = False
+        self.closing: Optional[asyncio.Future] = None
+        # Text retains the existing 128-frame read-ahead, while image slices have
+        # a 2 MiB byte budget (128 x 256 KiB would otherwise retain 32 MiB).
+        # Cancelling the producer also interrupts a blocked byte-budget wait.
+        self.frame_queue = ByteBoundedQueue(maxsize=128, max_bytes=2 * 1024 * 1024)
+        self.ready = asyncio.Event()
+
+    async def _bytes_source(self) -> AsyncIterator[bytes]:
+        async for chunk in self.upstream_iterator:
             if isinstance(chunk, str):
                 yield chunk.encode("utf-8")
             else:
                 yield chunk
 
-    # Text retains the existing 128-frame read-ahead, while image slices have
-    # a 2 MiB byte budget (128 x 256 KiB would otherwise retain 32 MiB).
-    # Cancelling the producer also interrupts a blocked byte-budget wait.
-    frame_queue = ByteBoundedQueue(maxsize=128, max_bytes=2 * 1024 * 1024)
+    async def _produce_frames(self) -> None:
+        async for frame in sse_frames(self._bytes_source()):
+            await self.frame_queue.put(frame)
+            self.ready.set()
 
-    ready = asyncio.Event()
-
-    async def _produce_frames():
-        async for frame in sse_frames(_bytes_source()):
-            await frame_queue.put(frame)
-            ready.set()
-
-    async def event_stream():
-        nonlocal serialized, wire_done
+    async def event_stream(self) -> AsyncIterator[str]:
         failed = False
-        producer = asyncio.create_task(_produce_frames())
-        producer.add_done_callback(lambda _: ready.set())
+        producer = asyncio.create_task(self._produce_frames())
+        producer.add_done_callback(lambda _: self.ready.set())
         try:
             # message_start 先行：不等上游首字节，客户端连接立刻建立
-            yield state.message_start_event()
-            async for item in _claude_frames(frame_queue, producer, ready):
-                terminal, frames, status = _translate_openai_sse_frame(state, item)
+            yield self.state.message_start_event()
+            async for item in _claude_frames(self.frame_queue, producer, self.ready):
+                terminal, frames, status = _translate_openai_sse_frame(self.state, item)
                 del item
                 # The list contains only this translated chunk; retire each
                 # rendered event once offered to the consumer.
@@ -278,83 +296,153 @@ def _claude_stream_response(response: StreamingResponse, display_model: str, *,
                     # The optional advisory precedes the typed error. Do not
                     # classify a buffered error if the peer stops at the hint.
                     if status is not None and len(frames) == 1:
-                        _note_claude_stream_error(connection, status)
+                        _note_claude_stream_error(self.connection, status)
                     yield frames.pop()
                 if terminal:
                     failed = terminal == "error"
-                    wire_done = terminal == "done"
+                    self.wire_done = terminal == "done"
                     break
             if not failed:
-                if not state.finish:
+                if not self.state.finish:
                     raise IncompleteResponseError("上游 OpenAI 流缺少结束原因，回复可能不完整。")
-                for event in state.finish_events():
+                for event in self.state.finish_events():
                     yield event
-                serialized = True
+                self.serialized = True
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             code, message = extract_upstream_error(exc)
             stats.add_error()
-            print(f"❌ [Claude] 模型 {display_model} 流式转发失败 | HTTP {code} | {message[:200]}")
+            log.error(f"[Claude] 模型 {self.display_model} 流式转发失败 | HTTP {code} | {message[:200]}")
             yield error_event(anthropic_error_type(code), message[:1024])
         finally:
-            if proof is not None and not (serialized and wire_done):
-                proof.discard()
+            if self.proof is not None and not (self.serialized and self.wire_done):
+                self.proof.discard()
             # This is a translation milestone, not proof of successful ASGI
             # delivery. Keep the existing iterator-level log and token usage.
-            if serialized:
-                elapsed = time.monotonic() - started_at if started_at is not None else 0.0
-                usage = state.usage or {}
-                tokens = ""
-                if usage.get("input_tokens") or usage.get("output_tokens"):
-                    tokens = f" | 输入 {usage.get('input_tokens', 0)} / 输出 {usage.get('output_tokens', 0)} tokens"
-                print(f"✅ [Claude] 模型 {display_model} | 流式翻译完成 | 耗时 {elapsed:.1f}s{tokens}")
+            if self.serialized:
+                self._log_completion()
             # Drain the producer in a separate owned task. Its expected
             # cancellation must not consume an independent server cancellation.
-            await await_owned_close(stop_producer(producer))
+            await await_owned_close(self.stop_producer(producer))
 
-    async def after_send():
+    def _log_completion(self) -> None:
+        elapsed = time.monotonic() - self.started_at if self.started_at is not None else 0.0
+        usage = self.state.usage or {}
+        tokens = ""
+        if usage.get("input_tokens") or usage.get("output_tokens"):
+            tokens = f" | 输入 {usage.get('input_tokens', 0)} / 输出 {usage.get('output_tokens', 0)} tokens"
+        log.info(f"[Claude] 模型 {self.display_model} | 流式翻译完成 | 耗时 {elapsed:.1f}s{tokens}")
+
+    async def after_send(self) -> None:
         # The iterator can end before the final ASGI body is sent. A silent
         # disconnect during that write also makes an otherwise complete reply
         # ineligible, even when the server's send() did not raise.
-        if serialized and wire_done and proof is not None:
-            await _publish_delivered_signature(proof, connection)
+        if self.serialized and self.wire_done and self.proof is not None:
+            await _publish_delivered_signature(self.proof, self.connection)
 
-    async def stop_producer(producer):
+    async def stop_producer(self, producer: "asyncio.Task[None]") -> None:
         producer.cancel()
         try:
             await producer
         except (asyncio.CancelledError, Exception):
             pass
-        await cleanup()
+        await self.cleanup()
 
-    closing = None
-
-    async def cleanup():
-        nonlocal closing
-        close = getattr(response, "aclose", None) or getattr(upstream_iterator, "aclose", None)
+    async def cleanup(self) -> None:
+        close = getattr(self.response, "aclose", None) or getattr(self.upstream_iterator, "aclose", None)
         if close is not None:
-            if closing is None:
-                closing = asyncio.ensure_future(close())
+            if self.closing is None:
+                self.closing = asyncio.ensure_future(close())
             try:
-                await await_owned_close(closing)
+                await await_owned_close(self.closing)
             except Exception:
                 pass
 
-    async def close_public_response():
-        if proof is not None:
-            proof.discard()
-        await cleanup()
+    async def close_public_response(self) -> None:
+        if self.proof is not None:
+            self.proof.discard()
+        await self.cleanup()
 
-    translated = ManagedStreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers=SSE_NO_BUFFER_HEADERS,
-        cleanup=close_public_response,
-        background=BackgroundTask(after_send) if proof is not None else None,
-    )
-    translated.client_connection = connection
-    return translated
+    def translated_response(self) -> ManagedStreamingResponse:
+        return ManagedStreamingResponse(
+            self.event_stream(),
+            media_type="text/event-stream",
+            headers=SSE_NO_BUFFER_HEADERS,
+            cleanup=self.close_public_response,
+            background=BackgroundTask(self.after_send) if self.proof is not None else None,
+        )
+
+
+def _bind_claude_signature_delivery(request_obj: Any, body: dict, api_key: str) -> tuple:
+    """把签名来源绑定到本次请求，并决定公开响应是否省略思考（claude_messages 拆分）。
+
+    返回 (omit_thinking, projection, delivered_origin)：显式省略时走
+    OmittedClaudeProjection；否则在有签名前缀时登记 DeliveredOrigin，
+    供非流式/流式交付确认使用。
+    """
+    # Explicit opt-outs suppress public thinking even if the provider returns it.
+    # The actual provider usage remains unchanged.
+    bind_signature_origins(request_obj, api_key)
+    disabled = request_obj._claude_disable_thinking
+    omit_thinking = disabled or anthropic_omit_thinking(body)
+    projection = None
+    delivered_origin = None
+    if omit_thinking:
+        projection = OmittedClaudeProjection(
+            request_obj._signature_output_prefix, body.get("metadata"), disabled=disabled)
+        request_obj._signature_output_destination = projection.set_destination
+        # The OpenAI wire projection contains reasoning the public Claude
+        # response has explicitly omitted. Never register it as delivered.
+        request_obj._signature_output_prefix = None
+        bind_omitted_claude_projection(request_obj, body.get("metadata"), disabled=disabled)
+    elif request_obj._signature_output_prefix:
+        # Unlike the internal Chat delivery, this translator can still refuse
+        # or abandon a reply before a real public Messages result exists.
+        delivered_origin = DeliveredOrigin()
+        request_obj._stage_signature_origin = delivered_origin.stage
+    return omit_thinking, projection, delivered_origin
+
+
+def _claude_upstream_failure(exc: Exception, display_model: str) -> Response:
+    """上游调用异常 → Anthropic 形状错误体（保留 advisory 头）。"""
+    code, message = extract_upstream_error(exc)
+    log.error(f"[Claude] 模型 {display_model} 调用失败 | HTTP {code} | {message[:200]}")
+    failure = claude_error(code, anthropic_error_type(code), message[:1024])
+    failure.headers.update(advisory_headers(exc))
+    return failure
+
+
+def _claude_json_response(response, payload, display_model: str, request_started: float, *,
+                          omit_thinking: bool, projection, delivered_origin, connection) -> Response:
+    """非流式成功响应：OpenAI JSON → Anthropic 消息体，并安排签名交付确认（claude_messages 拆分）。"""
+    # The parsed content owns the image now. Release the intermediate
+    # OpenAI JSON body before encoding its Anthropic representation.
+    body_size = len(getattr(response, "body", b""))
+    response = None
+    try:
+        anthropic_payload = openai_completion_to_anthropic(
+            payload, display_model, new_message_id(), omit_thinking=omit_thinking)
+    except IncompleteResponseError as exc:
+        return claude_error(502, "api_error", str(exc))
+    # 与 OpenAI 通道的完成日志同构：显示模型 | 耗时 | tokens
+    usage = (anthropic_payload.get("usage") or {}) if isinstance(anthropic_payload, dict) else {}
+    tokens = ""
+    if usage.get("input_tokens") or usage.get("output_tokens"):
+        tokens = f" | 输入 {usage.get('input_tokens', 0)} / 输出 {usage.get('output_tokens', 0)} tokens"
+    log.info(f"[Claude] 模型 {display_model} | 非流式响应完成 | "
+          f"耗时 {time.monotonic() - request_started:.1f}s{tokens}")
+    response_class = LargeJSONResponse if body_size > 1024 * 1024 else JSONResponse
+    background = None
+    if projection is not None:
+        projection.prepare_json(payload, anthropic_payload)
+    elif delivered_origin is not None:
+        delivered_origin.confirm_batch(payload["choices"][0]["finish_reason"],
+                                      sum(block["type"] == "tool_use" for block in anthropic_payload["content"]))
+    proof = projection if projection is not None else delivered_origin
+    if proof is not None and proof.ready:
+        background = BackgroundTask(_publish_delivered_signature, proof, connection)
+    return response_class(content=anthropic_payload, background=background)
 
 
 # ============================================================
@@ -392,26 +480,7 @@ async def claude_messages(fastapi_request: Request, api_key: str = Depends(get_c
     except SchemaValidationError as exc:
         return claude_error(400, "invalid_request_error", str(exc))
 
-    # Explicit opt-outs suppress public thinking even if the provider returns it.
-    # The actual provider usage remains unchanged.
-    bind_signature_origins(request_obj, api_key)
-    disabled = request_obj._claude_disable_thinking
-    omit_thinking = disabled or anthropic_omit_thinking(body)
-    projection = None
-    delivered_origin = None
-    if omit_thinking:
-        projection = OmittedClaudeProjection(
-            request_obj._signature_output_prefix, body.get("metadata"), disabled=disabled)
-        request_obj._signature_output_destination = projection.set_destination
-        # The OpenAI wire projection contains reasoning the public Claude
-        # response has explicitly omitted. Never register it as delivered.
-        request_obj._signature_output_prefix = None
-        bind_omitted_claude_projection(request_obj, body.get("metadata"), disabled=disabled)
-    elif request_obj._signature_output_prefix:
-        # Unlike the internal Chat delivery, this translator can still refuse
-        # or abandon a reply before a real public Messages result exists.
-        delivered_origin = DeliveredOrigin()
-        request_obj._stage_signature_origin = delivered_origin.stage
+    omit_thinking, projection, delivered_origin = _bind_claude_signature_delivery(request_obj, body, api_key)
     # Translation and signature binding have finished reading the original
     # tree. Keep discarded history (e.g. old thinking text) out of provider I/O.
     del body
@@ -425,7 +494,7 @@ async def claude_messages(fastapi_request: Request, api_key: str = Depends(get_c
 
     track_configure(model=display_model, protocol="claude",
                     stream=bool(request_obj.stream), channel=app_state.configured_channel_label())
-    print(f"🔵 [Claude] 模型 {display_model} → {internal_model} | "
+    log.info(f"[Claude] 模型 {display_model} → {internal_model} | "
           f"{'流式' if request_obj.stream else '非流式'} | max_tokens={request_obj.max_tokens}")
 
     try:
@@ -435,11 +504,7 @@ async def claude_messages(fastapi_request: Request, api_key: str = Depends(get_c
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        code, message = extract_upstream_error(exc)
-        print(f"❌ [Claude] 模型 {display_model} 调用失败 | HTTP {code} | {message[:200]}")
-        failure = claude_error(code, anthropic_error_type(code), message[:1024])
-        failure.headers.update(advisory_headers(exc))
-        return failure
+        return _claude_upstream_failure(exc, display_model)
 
     if not isinstance(response, StreamingResponse):
         # 非流式 / 流式快速失败：真实 HTTP 状态码 + Anthropic 错误体
@@ -453,33 +518,11 @@ async def claude_messages(fastapi_request: Request, api_key: str = Depends(get_c
             if hint is not None:
                 failure.headers["retry-after"] = hint
             return failure
-        # The parsed content owns the image now. Release the intermediate
-        # OpenAI JSON body before encoding its Anthropic representation.
-        body_size = len(getattr(response, "body", b""))
-        response = None
-        try:
-            anthropic_payload = openai_completion_to_anthropic(
-                payload, display_model, new_message_id(), omit_thinking=omit_thinking)
-        except IncompleteResponseError as exc:
-            return claude_error(502, "api_error", str(exc))
-        # 与 OpenAI 通道的完成日志同构：显示模型 | 耗时 | tokens
-        usage = (anthropic_payload.get("usage") or {}) if isinstance(anthropic_payload, dict) else {}
-        tokens = ""
-        if usage.get("input_tokens") or usage.get("output_tokens"):
-            tokens = f" | 输入 {usage.get('input_tokens', 0)} / 输出 {usage.get('output_tokens', 0)} tokens"
-        print(f"✅ [Claude] 模型 {display_model} | 非流式响应完成 | "
-              f"耗时 {time.monotonic() - request_started:.1f}s{tokens}")
-        response_class = LargeJSONResponse if body_size > 1024 * 1024 else JSONResponse
-        background = None
-        if projection is not None:
-            projection.prepare_json(payload, anthropic_payload)
-        elif delivered_origin is not None:
-            delivered_origin.confirm_batch(payload["choices"][0]["finish_reason"],
-                                          sum(block["type"] == "tool_use" for block in anthropic_payload["content"]))
-        proof = projection if projection is not None else delivered_origin
-        if proof is not None and proof.ready:
-            background = BackgroundTask(_publish_delivered_signature, proof, connection)
-        return response_class(content=anthropic_payload, background=background)
+        return _claude_json_response(
+            response, payload, display_model, request_started,
+            omit_thinking=omit_thinking, projection=projection, delivered_origin=delivered_origin,
+            connection=connection,
+        )
 
     # ---- 流式：OpenAI SSE 帧 → Anthropic SSE 事件 ----
     # The adapter, rather than its upstream iterator, owns the actual ASGI send.
@@ -604,7 +647,7 @@ async def _count_exact_input_tokens(request_obj, fastapi_request: Request,
     except ProxyResolveError:
         return None
     except Exception as exc:
-        print(f"⚠️ [Claude] count_tokens 精确计数失败：{type(exc).__name__}: {exc}")
+        log.warn(f"[Claude] count_tokens 精确计数失败：{type(exc).__name__}: {exc}")
         return None
 
 
@@ -646,12 +689,12 @@ async def claude_count_tokens(fastapi_request: Request, api_key: str = Depends(g
     except ClaudeRequestError as exc:
         return claude_error(exc.status, exc.err_type, str(exc))
     if exact is not None:
-        print(f"🔢 [Claude] count_tokens 模型 {display_model} → {internal_model}："
+        log.info(f"[Claude] count_tokens 模型 {display_model} → {internal_model}："
               f"精确 {exact} tokens（Express 分词器）")
         result = exact
     else:
         result = estimate_request_tokens(body)
-        print(f"🔢 [Claude] count_tokens 模型 {display_model} → {internal_model}：估算 ~{result} tokens")
+        log.info(f"[Claude] count_tokens 模型 {display_model} → {internal_model}：估算 ~{result} tokens")
 
     async def record_delivered_count():
         # Middleware owns totals and HTTP errors. Count a successful helper

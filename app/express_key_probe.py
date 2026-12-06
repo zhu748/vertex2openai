@@ -30,6 +30,7 @@ from proxy_resolver import resolve_proxy_uri
 from proxy_failover import PROXY_FAILURE_STATUSES, ProxyChain
 from http_io import read_limited_bytes
 from proxy_tls import build_httpx_proxy
+from logger import log
 
 # 调模型的正确 URL（Express 全局端点格式），{model} 处填一个不存在的模型名来探测
 GENERATE_CONTENT_URL = (
@@ -144,9 +145,9 @@ async def probe_and_store(key: str, *, force: bool = False) -> dict:
             return {"key": key, "ok": bool(current.get("project_id")),
                     "project_id": current.get("project_id", ""),
                     "message": "探测期间配置已更新，保留当前配置。"}
-        print(f"🔎 [密钥探测] Key {mask_key(key)} 归属项目：{project_id}")
+        log.info(f"[密钥探测] Key {mask_key(key)} 归属项目：{project_id}")
         return {"key": key, "ok": True, "project_id": project_id, "message": message}
-    print(f"⚠️ [密钥探测] Key {mask_key(key)} 未能自动探测到 Project ID：{message}")
+    log.warn(f"[密钥探测] Key {mask_key(key)} 未能自动探测到 Project ID：{message}")
     return {"key": key, "ok": False, "project_id": "", "message": message}
 
 
@@ -170,5 +171,5 @@ async def probe_all(*, force: bool = False, keys: Optional[list] = None) -> list
 
     await asyncio.gather(*(worker() for _ in range(min(MAX_CONCURRENT_PROBES, len(targets)))))
     ok = sum(1 for r in out if r.get("ok"))
-    print(f"🔎 [密钥探测] 共探测 {len(out)} 个 Key，成功 {ok} 个，耗时 {time.time() - started:.1f}s。")
+    log.info(f"[密钥探测] 共探测 {len(out)} 个 Key，成功 {ok} 个，耗时 {time.time() - started:.1f}s。")
     return out

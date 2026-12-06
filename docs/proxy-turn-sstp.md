@@ -101,7 +101,7 @@ PROXY_URLS='["turns://user:pass@turn.example.com:5349","sstp://user:pass@vpn.exa
 | `sni` | TURNS / SSTP | 使用服务器主机名校验证书 |
 | `ca` | TURNS / SSTP | 使用系统信任；可指定进程可读的 PEM 文件路径 |
 | `insecure=true` | TURNS / SSTP | 默认 `false`；设为 `true` 才跳过证书验证 |
-| `mtu` | SSTP | 1400，可指定 576–9000，作为内部 MTU 上限 |
+| `mtu` | SSTP | 1400，可指定 576–1400，作为内部 MTU 上限（与 Go 网关一致） |
 
 重复参数、未知参数及不支持的传输方式会在保存时拒绝；SSTP 缺少凭据同样拒绝，TURN / TURNS 允许无凭据。自定义 CA 需要挂载到应用容器，例如将宿主机证书目录以只读方式挂载到 `/app/certificates`，然后填写 `/app/certificates/company.pem`。SSTP 自定义 CA 目前支持 Linux。
 

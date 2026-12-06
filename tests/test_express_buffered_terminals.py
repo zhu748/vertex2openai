@@ -4,10 +4,11 @@ from unittest import mock
 
 from google.genai import types
 
-from test_req_round15_contracts import Round15Harness, chunks, content, request, response
+from response_harness import DualChannelHarness, request, response
+from sse_payloads import chunks, content
 
 
-class BufferedTerminalTests(Round15Harness):
+class BufferedTerminalTests(DualChannelHarness):
     async def test_file_reference_and_filtered_terminal_survive_delivery(self):
         for source, reason, text in [
             (response(types.Part(file_data=types.FileData(file_uri="gs://test/doc",

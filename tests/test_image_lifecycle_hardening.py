@@ -4,7 +4,7 @@
 - 切片惰性化：iter_giant_content / iter_openai_content_chunks 与既有
   list 版逐字节等价，但按需产出（发射阶段峰值 2×content → 1×+256KiB，
   实测 24MB base64 发射增量 +48MB → +1MB）；
-- 真流式巨帧防护：split_giant_chunk_payload 把 >1MiB 的 delta.content
+- 真流式巨帧防护：iter_giant_chunk_payload 把 >1MiB 的 delta.content
   拆成 256KiB 增量帧，finish_reason 只挂尾帧，其余 delta 键保留首帧
   （实测单帧全量路径峰值 78MB → 54MB）；
 - 生图绕过续传缓冲：image_bypass_enabled 默认对生图模型返回 True
@@ -34,9 +34,11 @@ from routes import chat_api  # noqa: E402
 from upstreams.cookie_response import (  # noqa: E402
     iter_openai_content_chunks,
 )
-from upstreams.express_response import (  # noqa: E402
-    split_giant_chunk_payload,
-)
+from upstreams.express_response import iter_giant_chunk_payload  # noqa: E402
+
+
+def split_giant_chunk_payload(payload):
+    return list(iter_giant_chunk_payload(payload))
 
 IMAGE_MODEL = "gemini-nano-banana-2.1"
 TEXT_MODEL = "gemini-2.5-flash"
@@ -158,8 +160,8 @@ class ImageConcurrencyGateTests(unittest.IsolatedAsyncioTestCase):
             seen_active.append(chat_api.image_limiter.active)
             return plain
 
-        with mock.patch.object(channel_dispatch, "_dispatch_upstream", fake_dispatch):
-            resp = await chat_api._call_upstream(
+        with mock.patch.object(channel_dispatch, "dispatch_upstream", fake_dispatch):
+            resp = await chat_api.call_upstream(
                 OpenAIRequest(model=IMAGE_MODEL, messages=[]), None
             )
         self.assertEqual(seen_active, [1])
@@ -177,8 +179,8 @@ class ImageConcurrencyGateTests(unittest.IsolatedAsyncioTestCase):
         async def fake_dispatch(request_obj, fastapi_request):
             return StreamingResponse(frames(), media_type="text/event-stream")
 
-        with mock.patch.object(channel_dispatch, "_dispatch_upstream", fake_dispatch):
-            resp = await chat_api._call_upstream(
+        with mock.patch.object(channel_dispatch, "dispatch_upstream", fake_dispatch):
+            resp = await chat_api.call_upstream(
                 OpenAIRequest(model=IMAGE_MODEL, messages=[], stream=True), None
             )
             self.assertEqual(chat_api.image_limiter.active, 1)
@@ -192,9 +194,9 @@ class ImageConcurrencyGateTests(unittest.IsolatedAsyncioTestCase):
         async def boom(request_obj, fastapi_request):
             raise RuntimeError("上游炸了")
 
-        with mock.patch.object(channel_dispatch, "_dispatch_upstream", boom), \
+        with mock.patch.object(channel_dispatch, "dispatch_upstream", boom), \
                 self.assertRaises(RuntimeError):
-            await chat_api._call_upstream(
+            await chat_api.call_upstream(
                 OpenAIRequest(model=IMAGE_MODEL, messages=[]), None
             )
         self.assertEqual(chat_api.image_limiter.active, 0)
@@ -204,8 +206,8 @@ class ImageConcurrencyGateTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(chat_api.image_limiter.active, 0)
             return JSONResponse(content={"ok": True})
 
-        with mock.patch.object(channel_dispatch, "_dispatch_upstream", fake_dispatch):
-            await chat_api._call_upstream(
+        with mock.patch.object(channel_dispatch, "dispatch_upstream", fake_dispatch):
+            await chat_api.call_upstream(
                 OpenAIRequest(model=TEXT_MODEL, messages=[]), None
             )
         self.assertEqual(chat_api.image_limiter.active, 0)
@@ -223,9 +225,9 @@ class ImageConcurrencyGateTests(unittest.IsolatedAsyncioTestCase):
                 called.append(1)
                 return JSONResponse(content={})
 
-            with mock.patch.object(channel_dispatch, "_dispatch_upstream", fake_dispatch), \
+            with mock.patch.object(channel_dispatch, "dispatch_upstream", fake_dispatch), \
                     self.assertRaises(GenerationCapacityError) as ctx:
-                await chat_api._call_upstream(
+                await chat_api.call_upstream(
                     OpenAIRequest(model=IMAGE_MODEL, messages=[]), None
                 )
             self.assertEqual(called, [])

@@ -14,6 +14,7 @@ import hashlib
 import time
 import re
 from typing import Optional, Dict
+from logger import log
 
 
 # batchGraphql 固定端点与参数
@@ -118,7 +119,7 @@ def build_headers(cookie_str: str) -> Optional[Dict[str, str]]:
 
     auth = build_authorization_header(cookie_str)
     if not auth:
-        print("⚠️ [Cookie 认证] Cookie 中未找到 SAPISID 族字段，无法计算认证头")
+        log.warn("[Cookie 认证] Cookie 中未找到 SAPISID 族字段，无法计算认证头")
         return None
 
     headers = apply_browser_headers({

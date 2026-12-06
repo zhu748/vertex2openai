@@ -276,7 +276,7 @@ class ChatSignatureDeliveryRoutes(SchemaRouteHarness):
                     if loss == "deadline":
                         async def too_late(*_args, **_kwargs):
                             await asyncio.Future()
-                        with (patch.object(chat_api, "_call_upstream", side_effect=too_late),
+                        with (patch.object(chat_api, "call_upstream", side_effect=too_late),
                               patch.object(resumable, "request_timeout_seconds", return_value=0.04)):
                             peer = Peer(path, payload=body)
                             await asyncio.wait_for(peer.run(), 2)

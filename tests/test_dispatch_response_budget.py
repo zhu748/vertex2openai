@@ -30,7 +30,7 @@ class DispatchResponseBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(app.state.express_key_manager, "get_total_keys", return_value=1))
         self.enterContext(patch.object(gemini_native, "request_timeout_seconds", return_value=.02))
         self.enterContext(patch.object(dispatch, "request_timeout_seconds", return_value=.02))
-        self.enterContext(patch.object(dispatch, "_other_channel", return_value=None))
+        self.enterContext(patch.object(dispatch, "other_channel", return_value=None))
         late = []
 
         async def translated(*args, **kwargs):
@@ -43,7 +43,7 @@ class DispatchResponseBudgetTests(unittest.IsolatedAsyncioTestCase):
                 return JSONResponse({"choices": [{"message": {"content": "late"}, "finish_reason": "stop"}]})
 
         self.enterContext(patch.object(dispatch.express_upstream, "chat_completions", translated))
-        self.enterContext(patch.object(gemini_native, "_passthrough_request", translated))
+        self.enterContext(patch.object(gemini_native, "passthrough_request", translated))
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local",
                                      headers={"authorization": "Bearer test-key", "x-resumable": "false"}) as client:
             cases = (
@@ -90,7 +90,7 @@ class DispatchResponseBudgetTests(unittest.IsolatedAsyncioTestCase):
         now = [time.monotonic()]
         self.enterContext(patch.object(dispatch, "time", SimpleNamespace(monotonic=lambda: now[0])))
         self.enterContext(patch.object(dispatch, "request_timeout_seconds", return_value=1))
-        self.enterContext(patch.object(dispatch, "_other_channel", return_value="cookie"))
+        self.enterContext(patch.object(dispatch, "other_channel", return_value="cookie"))
         alt = self.enterContext(patch.object(dispatch, "_invoke_channel", new=AsyncMock()))
 
         async def primary(*_):
@@ -99,19 +99,19 @@ class DispatchResponseBudgetTests(unittest.IsolatedAsyncioTestCase):
 
         self.enterContext(patch.object(dispatch.express_upstream, "chat_completions", primary))
         with self.assertRaises(StreamDeadlineExceeded):
-            await dispatch._dispatch_upstream(self.model, self.request)
+            await dispatch.dispatch_upstream(self.model, self.request)
         alt.assert_not_awaited()
 
     async def test_alternate_cannot_start_even_one_tick_past_the_deadline(self):
         alt = self.enterContext(patch.object(dispatch, "_invoke_channel", new=AsyncMock()))
         with self.assertRaises(StreamDeadlineExceeded):
-            await dispatch._try_channel_fallback(
+            await dispatch.try_channel_fallback(
                 self.model, self.request, "cookie", "primary", "busy", time.monotonic())
         alt.assert_not_awaited()
 
     async def test_fast_and_slow_sse_fallback_discard_a_late_alternate(self):
         self.enterContext(patch.object(dispatch, "SETUP_FAST_WINDOW_SECONDS", .004))
-        self.enterContext(patch.object(dispatch, "_other_channel", return_value="cookie"))
+        self.enterContext(patch.object(dispatch, "other_channel", return_value="cookie"))
         self.enterContext(patch.object(dispatch, "request_timeout_seconds", return_value=2))
         self.model.stream = True
         for slow in (False, True):
@@ -132,7 +132,7 @@ class DispatchResponseBudgetTests(unittest.IsolatedAsyncioTestCase):
                 with (patch.object(dispatch, "time", SimpleNamespace(monotonic=lambda: now[0])),
                       patch.object(dispatch.express_upstream, "chat_completions", primary),
                       patch.object(dispatch, "_invoke_channel", new=AsyncMock(side_effect=alt)) as alternative):
-                    response = await dispatch._dispatch_upstream(self.model, self.request)
+                    response = await dispatch.dispatch_upstream(self.model, self.request)
                     try:
                         frames = [frame async for frame in response.body_iterator]
                     finally:
@@ -160,7 +160,7 @@ class DispatchResponseBudgetTests(unittest.IsolatedAsyncioTestCase):
             except asyncio.CancelledError:
                 return ManagedStreamingResponse(unused(), cleanup=cleanup)
         with patch.object(dispatch, "_invoke_channel", alternate):
-            task = asyncio.create_task(dispatch._try_channel_fallback(
+            task = asyncio.create_task(dispatch.try_channel_fallback(
                 self.model, self.request, "cookie", "primary", "busy", time.monotonic() + 30))
             try:
                 await asyncio.wait_for(entered.wait(), 1)
@@ -177,5 +177,5 @@ class DispatchResponseBudgetTests(unittest.IsolatedAsyncioTestCase):
         cause = TimeoutError("upstream pool timeout")
         with patch.object(dispatch.express_upstream, "chat_completions", AsyncMock(side_effect=cause)):
             with self.assertRaises(TimeoutError) as caught:
-                await dispatch._dispatch_upstream(self.model, self.request)
+                await dispatch.dispatch_upstream(self.model, self.request)
         self.assertIs(caught.exception, cause)

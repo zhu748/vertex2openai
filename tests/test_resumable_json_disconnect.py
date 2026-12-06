@@ -73,7 +73,7 @@ class BufferedJSONDisconnectTests(unittest.IsolatedAsyncioTestCase):
 
         self.enterContext(patch.object(chat_api, "resumable_store", self.store))
         self.enterContext(patch.object(chat_api, "resumable_enabled", return_value=True))
-        self.enterContext(patch.object(chat_api, "_call_upstream", upstream))
+        self.enterContext(patch.object(chat_api, "call_upstream", upstream))
 
     def buffer(self):
         buf, = self.store._buffers.values()

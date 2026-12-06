@@ -29,7 +29,7 @@ import upstreams.cookie_delivery as cookie_delivery
 from upstreams.cookie_native import NativeAssembler
 from upstreams.cookie_request import _convert_messages_to_contents
 from upstreams.cookie_response import extract_events
-from upstreams.express_response import _build_chunk_payload
+from upstreams.express_response import build_chunk_payload
 from usage import map_usage, merge_usage_metadata
 
 
@@ -68,7 +68,7 @@ class FinishReasonTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 source = response(types.Part(text="filtered"), finish=reason)
                 full = process_gemini_response_to_openai_dict(source, "model")
-                streamed = _build_chunk_payload(source, "model", "id")
+                streamed = build_chunk_payload(source, "model", "id")
                 self.assertEqual(full["choices"][0]["finish_reason"], "content_filter")
                 self.assertEqual(streamed["choices"][0]["finish_reason"], "content_filter")
                 self.assertEqual(cp.openai_completion_to_anthropic(full, "model", "id")["stop_reason"], "refusal")
@@ -81,7 +81,7 @@ class FinishReasonTests(unittest.TestCase):
             source = response(types.Part(function_call=types.FunctionCall(name="write", args={"text": "x"})), finish=reason)
             for convert in (lambda: map_finish_reason_to_openai(reason),
                             lambda: process_gemini_response_to_openai_dict(source, "model"),
-                            lambda: _build_chunk_payload(source, "model", "id"),
+                            lambda: build_chunk_payload(source, "model", "id"),
                             lambda: list(extract_events(wire({"functionCall": {"name": "write", "args": {}}}, finish=reason)))):
                 with self.subTest(reason=reason), self.assertRaises(IncompleteResponseError):
                     convert()
@@ -99,7 +99,7 @@ class CandidateIndexTests(unittest.TestCase):
             response(types.Part(text="first"), index=0).candidates[0]])
         full = process_gemini_response_to_openai_dict(source, "gemini-2.5-flash")
         self.assertEqual([choice["index"] for choice in full["choices"]], [2, 0])
-        self.assertEqual([_build_chunk_payload(source, "model", "id", i)["choices"][0]["index"]
+        self.assertEqual([build_chunk_payload(source, "model", "id", i)["choices"][0]["index"]
                           for i in range(2)], [2, 0])
 
     def test_missing_index_still_uses_position(self):
@@ -125,8 +125,8 @@ class PartialUsageTests(unittest.TestCase):
         self.assertEqual(zero, {"prompt_tokens": 100, "completion_tokens": 0, "total_tokens": 100})
 
     def test_cookie_native_and_rest_diagnostics_preserve_partial_usage(self):
-        from routes.gemini_native import _NativeStreamState
-        bridge, inspector = NativeAssembler("model"), _NativeStreamState()
+        from upstreams.native_passthrough import NativeStreamState
+        bridge, inspector = NativeAssembler("model"), NativeStreamState()
         for usage in ({"promptTokenCount": 100, "cachedContentTokenCount": 20},
                       {"candidatesTokenCount": 5, "totalTokenCount": 105}):
             bridge.feed("usage", usage)
@@ -277,7 +277,7 @@ class FileReferenceTests(unittest.TestCase):
                 self.assertEqual(cookie, [expected])
                 source = response(types.Part(file_data=types.FileData(mime_type=mime, file_uri=uri)))
                 self.assertEqual(process_gemini_response_to_openai_dict(source, "model")["choices"][0]["message"]["content"], expected)
-                self.assertEqual(_build_chunk_payload(source, "model", "id")["choices"][0]["delta"]["content"], expected)
+                self.assertEqual(build_chunk_payload(source, "model", "id")["choices"][0]["delta"]["content"], expected)
 
     def test_empty_optional_blob_scalars_are_absent_but_bad_types_are_still_invalid(self):
         for preserve in (False, True):

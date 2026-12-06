@@ -25,7 +25,6 @@ from claude_protocol import (
     anthropic_to_openai_request,
     error_event,
     estimate_request_tokens,
-    estimate_text_tokens,
     openai_completion_to_anthropic,
     resolve_claude_model,
     thinking_signature,
@@ -590,9 +589,6 @@ class CountTokensTests(unittest.TestCase):
         total = estimate_request_tokens(body)
         # 中文 5 字 ≈ 5 token，其余内容至少 > 0
         self.assertGreaterEqual(total, 5)
-        self.assertEqual(estimate_text_tokens(""), 0)
-        self.assertEqual(estimate_text_tokens("ABCD"), 1)  # 4 字符 ≈ 1 token
-        self.assertEqual(estimate_text_tokens("你好"), 2)
         # 无效输入不抛异常
         self.assertIsInstance(estimate_request_tokens({}), int)
         self.assertIsInstance(estimate_request_tokens(
@@ -850,7 +846,7 @@ class EffortChainTests(unittest.TestCase):
 
     def test_collapse_table_matches_vertex_master(self):
         """档位折叠表逐行对齐 vertex-master supportedThinkingLevel。"""
-        collapse = mc._collapse_level
+        collapse = mc.collapse_level
         # LevelsLowHigh（gemini-3-pro：LOW/HIGH）
         low_high = {"low", "high"}
         self.assertEqual(collapse("medium", low_high), "high")

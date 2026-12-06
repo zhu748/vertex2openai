@@ -1,6 +1,5 @@
 import copy
 import json
-import math
 import os
 import tempfile
 import threading
@@ -10,7 +9,6 @@ from contextlib import contextmanager
 import config as app_config
 from config import state_dir as _state_dir_env  # QUA-P2-7：STATE_DIR 单点定义
 import state_crypto
-from credential_config import mask_cookie
 from credential_repository import (
     CookieAccountConflictError as CookieAccountConflictError,
     CredentialRevisionConflictError as CredentialRevisionConflictError,
@@ -18,10 +16,19 @@ from credential_repository import (
 )
 from failed_request_bodies import FailedRequestBodies, SETTING as FAILED_BODY_SETTING
 from model_settings import (
-    ModelOverlay, ModelSettingsBase, ModelSettingsRevision,
-    model_override_lookup_keys as model_override_lookup_keys, model_override_receipt,
+    ModelSettingsRevision,
+    model_override_lookup_keys as model_override_lookup_keys,
 )
 from proxy_config import parse_proxy_list
+from state_channel_mode import ChannelModeMixin
+from state_credentials import CredentialsMixin
+from state_settings import (
+    ModelOverridesMixin,
+    same_settings_tree as _same_settings_tree,  # 测试经 runtime_state._same_settings_tree 替换
+    SettingsConflictError as SettingsConflictError,
+    SettingsMixin,
+)
+from logger import log
 
 # S-3：允许把状态落到挂载卷，避免 docker compose 重建后设置与 Cookie 全部丢失。
 STATE_DIR = _state_dir_env()  # QUA-P2-7：默认值与解析口径收敛到 config.state_dir
@@ -33,60 +40,13 @@ class StatePersistenceError(RuntimeError):
     """A management update could not be durably committed."""
 
 
-class SettingsConflictError(ValueError):
-    def __init__(self, field):
-        self.field = field
-        super().__init__(f"{field} 已被另一页面修改，请重新加载后检查草稿再保存。")
 
 
-def _saved_model_map(state: dict) -> dict:
-    settings = state.get("settings")
-    overrides = settings.get("model_overrides") if isinstance(settings, dict) else None
-    return overrides if isinstance(overrides, dict) else {}
 
 
-def _same_editor_value(left: object, right: object) -> bool:
-    """JSON editor baselines distinguish booleans, not int/float or signed zero."""
-    if isinstance(left, dict) and isinstance(right, dict):
-        return left.keys() == right.keys() and all(_same_editor_value(v, right[k]) for k, v in left.items())
-    if isinstance(left, list) and isinstance(right, list):
-        return len(left) == len(right) and all(_same_editor_value(a, b) for a, b in zip(left, right, strict=False))
-    return isinstance(left, bool) == isinstance(right, bool) and left == right
 
 
-def _check_expected_settings(current, expected):
-    if expected is None:
-        return
-    for key, snapshot in expected.items():
-        present = key in current
-        if present != snapshot["present"] or (present and not _same_editor_value(current[key], snapshot.get("value"))):
-            raise SettingsConflictError(key)
-
-
-_MISSING_SETTING = object()
-
-
-def _same_settings_tree(before, after) -> bool:
-    """Exact durable JSON equality for caches and receipts, not editor CAS."""
-    if before is after:
-        return True
-    if type(before) is not type(after):
-        return False
-    if isinstance(before, dict):
-        # JSON object keys are strings; changing their order is not a settings edit.
-        return len(before) == len(after) and all(
-            _same_settings_tree(v, after.get(k, _MISSING_SETTING)) for k, v in before.items())
-    if isinstance(before, (list, tuple)):
-        return len(before) == len(after) and all(_same_settings_tree(a, b) for a, b in zip(before, after, strict=False))
-    if isinstance(before, float):
-        if before == after == 0.0:
-            return math.copysign(1.0, before) == math.copysign(1.0, after)
-        if math.isnan(before):
-            return math.isnan(after)  # unchanged values in legacy files
-    return before == after
-
-
-class AppState:
+class AppState(ChannelModeMixin, CredentialsMixin, SettingsMixin, ModelOverridesMixin):
     """运行态管理器（内存优先 + 写时落盘）。
 
     P1-4 的改动要点：
@@ -153,7 +113,7 @@ class AppState:
         # 启动自检：已设密钥但缺 cryptography 时尽早失败，别等到第一次保存。
         _crypto_error = state_crypto.self_check()
         if _crypto_error is not None:
-            print(f"⛔ [状态管理器] {_crypto_error}")
+            log.info(f"[状态管理器] {_crypto_error}")
             raise RuntimeError(_crypto_error)
         # Do not infer absence from a stat that can fail (or race with open).
         try:
@@ -179,7 +139,7 @@ class AppState:
                 # The envelope is not disposable just because we cannot decrypt it.
                 raise RuntimeError(str(exc)) from exc
         elif state_crypto.encryption_enabled():
-            print("🔐 [状态管理器] 已设置 STATE_ENCRYPTION_KEY：本次保存起 "
+            log.info("[状态管理器] 已设置 STATE_ENCRYPTION_KEY：本次保存起 "
                   "web_state.json 将以密文落盘（旧明文文件会在首次保存时被替换）。")
         try:
             os.chmod(STATE_FILE, 0o600)
@@ -224,7 +184,7 @@ class AppState:
             except OSError as exc:
                 raise StatePersistenceError("无法安全备份损坏的状态文件；请检查存储后重试，未覆盖原文件。") from exc
             self._prune_corrupt_backups(backup)
-            print(f"⚠️ [状态管理器] 配置文件内容无效，已备份为 {os.path.basename(backup)}，本次使用内存模式。")
+            log.warn(f"[状态管理器] 配置文件内容无效，已备份为 {os.path.basename(backup)}，本次使用内存模式。")
 
     def _prune_corrupt_backups(self, keep: str, limit: int = 2) -> None:
         """只保留最近 limit 份损坏备份：状态卷持续故障时会半写入循环，
@@ -259,6 +219,31 @@ class AppState:
                         pass
         except OSError:
             pass
+
+    # ---- 供 CredentialsRepository 使用的宿主协议（仓储不直接触碰私有成员） ----
+    @property
+    def live_state(self) -> dict:
+        """当前（可能含未保存修改）的状态字典；每次都现取，因为重载会替换对象。"""
+        return self._state
+
+    @property
+    def committed_state(self) -> dict:
+        """最后一次成功落盘的状态快照。"""
+        return self._committed
+
+    @property
+    def state_lock(self) -> threading.RLock:
+        """读写状态字典时持有的可重入锁。"""
+        return self._lock
+
+    @property
+    def has_inflight_save(self) -> bool:
+        """是否有尚未写完的落盘任务。"""
+        return bool(self._inflight)
+
+    def write_transaction(self, *, on_saved=None):
+        """与 `_write_transaction` 相同的落盘事务，供仓储以公开接口进入。"""
+        return self._write_transaction(on_saved=on_saved)
 
     @contextmanager
     def _write_transaction(self, *, on_saved=None):
@@ -321,7 +306,7 @@ class AppState:
             except Exception as exc:
                 with self._lock:
                     self._state = copy.deepcopy(self._committed)
-                print(f"⚠️ [状态管理器] 无法保存状态到磁盘: {exc}")
+                log.warn(f"[状态管理器] 无法保存状态到磁盘: {exc}")
                 raise StatePersistenceError(
                     "配置保存失败，请检查状态目录权限和磁盘空间；本次更新已回滚。") from exc
             finally:
@@ -383,409 +368,13 @@ class AppState:
                 # PRF-P1-3：磁盘重载可能换了整套设置，作废每模型缓存。
                 self._invalidate_effective_cache_locked()
 
-    def set_cookie_credentials(self, cookie: str = "", project_id: str = "") -> bool:
-        return self._credentials.set_legacy_cookie(cookie, project_id)
-
     # ---------- 通道开关与凭证 ----------
-
-    def enable_web_proxy(self, enabled: bool):
-        self.set_channel_mode("web_proxy" if enabled else "api_key")
-
-    def set_channel_mode(self, mode: str) -> str:
-        return self._set_channel_mode(mode, initialize=False)
-
-    def _set_channel_mode(self, mode: str, *, initialize: bool) -> str:
-        if mode not in ("api_key", "web_proxy", "mixed"):
-            raise ValueError("通道必须是 api_key、web_proxy 或 mixed。")
-        saved = []
-        with self._write_transaction(on_saved=saved.append) as commit:
-            if initialize and ("upstream_mode" in self._state or "use_web_proxy" in self._state):
-                return self._stored_channel_mode(self._state)
-            self._state["upstream_mode"] = mode
-            self._state["use_web_proxy"] = mode == "web_proxy"
-            commit()
-        applied = self._stored_channel_mode(saved[0])
-        print(f"🔄 [状态管理器] 当前上游调度模式：{applied}")
-        return applied
-
-    @staticmethod
-    def _stored_channel_mode(state: dict) -> str:
-        mode = state.get("upstream_mode")
-        if mode in ("api_key", "web_proxy", "mixed"):
-            return mode
-        if "use_web_proxy" in state:
-            return "web_proxy" if state["use_web_proxy"] else "api_key"
-        return app_config.UPSTREAM_MODE
-
-    def get_channel_mode(self, *, committed=True) -> str:
-        with self._lock:
-            return self._stored_channel_mode(self._committed if committed else self._state)
-
-    def get_runtime_panel_summary(self) -> dict:
-        """Masked console fields from one committed publication, never a pending edit."""
-        with self._lock:
-            state = self._committed
-            mode = self._stored_channel_mode(state)
-            accounts = self._credentials._cookie_records(state)
-            active = next((r for r in accounts if r["enabled"]), None)
-            # Empty project on an active row is authoritative. Only an absent
-            # active row uses the legacy project (even for old, non-string JSON).
-            project = active["project_id"] if active else copy.deepcopy(
-                state.get("google_project_id", app_config.GOOGLE_PROJECT_ID or ""))
-        cookie = active["cookie"] if active else ""
-        return {
-            "use_web_proxy": mode == "web_proxy",
-            "mode": mode,
-            "cookie_accounts": {"total": len(accounts), "enabled": sum(r["enabled"] for r in accounts)},
-            "google_cookie": mask_cookie(cookie),
-            "google_cookie_configured": bool(cookie),
-            "google_project_id": project,
-        }
-
-    def get_catalog_routing_inputs(self) -> tuple[str, object, frozenset[str], str | None]:
-        """Project catalog routing fields from one publication; never return a credential."""
-        with self._lock:
-            state = self._committed
-            mode = self._stored_channel_mode(state)
-            fallback = self._setting_from(state, "cross_channel_fallback", False)
-            # Same detached, normalized records as get_cookie_accounts; reduce
-            # them after releasing the lock, never returning rows or secrets.
-            rows = self._credentials._cookie_records(state)
-            legacy = state.get("google_project_id", app_config.GOOGLE_PROJECT_ID or "")
-            legacy = legacy if isinstance(legacy, str) else None
-        projects = frozenset(row["project_id"] for row in rows if row["enabled"])
-        return mode, fallback, projects, legacy if projects == {""} else None
-
-    def configured_channel_label(self) -> str:
-        """Display the configured mode, not the provider selected for an attempt."""
-        mode = self.get_channel_mode()
-        return "mixed" if mode == "mixed" else "cookie" if mode == "web_proxy" else "express"
-
-    def initialize_channel_mode_once(self):
-        self._set_channel_mode(app_config.UPSTREAM_MODE, initialize=True)
-
-    def is_web_proxy_enabled(self) -> bool:
-        with self._lock:
-            return self.get_channel_mode() == "web_proxy"
-
-    def set_google_cookie(self, cookie_str: str):
-        self._credentials.set_legacy_cookie(cookie_str, clear=not cookie_str)
-        print("🔄 [状态管理器] 谷歌独立 Cookie 已保存到运行状态")
-
-    def get_google_cookie(self) -> str:
-        with self._lock:
-            return next((r["cookie"] for r in self.get_cookie_accounts() if r["enabled"]), "")
-
-    def set_project_id(self, project_id: str):
-        with self._write_transaction() as commit:
-            self._state["google_project_id"] = project_id
-            commit()
-        print(f"🔄 [状态管理器] 项目 ID 已保存: {project_id}")
-
-    def get_project_id(self, *, committed=True) -> str:
-        with self._lock:
-            state = self._committed if committed else self._state
-            return state.get("google_project_id", app_config.GOOGLE_PROJECT_ID or "")
 
     # ---------- 凭证 CRUD（QUA-P2-6：实现拆至 CredentialsRepository，此处委托转发） ----------
 
-    def get_express_keys(self) -> list:
-        return self._credentials.get_express_keys()
-
-    def credential_snapshot(self, kind: str, *, committed=True) -> tuple[list, str]:
-        return self._credentials.credential_snapshot(kind, committed=committed)
-
-    def set_express_keys(self, records: list, *, expected_revision: str | None = None,
-                         with_revision: bool = False) -> list | tuple[list, str]:
-        receipt = self._credentials.set_express_keys(records, expected_revision=expected_revision)
-        return receipt if with_revision else receipt[0]
-
-    def update_express_key_project(self, key: str, project_id: str, source: str = "auto", *,
-                                   expected: dict | None = None, with_revision: bool = False) -> bool | tuple[list, str]:
-        return self._credentials.update_express_key_project(
-            key, project_id, source, expected=expected, with_revision=with_revision)
-
-    def import_env_express_keys_once(self, env_keys: list) -> int:
-        return self._credentials.import_env_express_keys_once(env_keys)
-
-    def get_cookie_accounts(self, *, committed=True) -> list:
-        return self._credentials.get_cookie_accounts(committed=committed)
-
-    def get_cookie_dispatch_account(self, account_id: str) -> dict | None:
-        return self._credentials.get_cookie_dispatch_account(account_id)
-
-    def get_cookie_refresh_account(self, account_id: str) -> dict | None:
-        return self.get_cookie_dispatch_account(account_id)
-
-    def set_cookie_accounts(self, records: list, *, preserve_cookie_ids: set[str] | None = None,
-                            expected_revision: str | None = None, with_revision: bool = False) -> list | tuple[list, str]:
-        receipt = self._credentials.set_cookie_accounts(
-            records, preserve_cookie_ids=preserve_cookie_ids, expected_revision=expected_revision)
-        return receipt if with_revision else receipt[0]
-
-    def import_env_cookie_accounts_once(self) -> int:
-        return self._credentials.import_env_cookie_accounts_once()
-
-    def update_cookie_account_cookie(self, account_id: str, new_cookie: str,
-                                     *, expected_cookie: str | None = None) -> bool:
-        return self._credentials.update_cookie_account_cookie(
-            account_id, new_cookie, expected_cookie=expected_cookie)
-
-    @staticmethod
-    def _normalize_express_record(item) -> dict:
-        # 类级静态别名：tests/test_wire_and_startup_audit 直接经
-        # AppState._normalize_express_record 调用（QUA-P2-6 拆分保兼容）。
-        return CredentialsRepository._normalize_express_record(item)
-
-    @staticmethod
-    def _normalize_cookie_record(item) -> dict:
-        # 保留既有类级归一化接口。
-        return CredentialsRepository._normalize_cookie_record(item)
-
     # ---------- 控制台可调设置 ----------
 
-    def get_settings(self, *, committed=True) -> dict:
-        """完整设置（内置默认 + 持久化覆盖），保证所有键都存在；返回深拷贝。"""
-        with self._lock:
-            return self._merged_settings(self._committed if committed else self._state)
-
-    @staticmethod
-    def _merged_settings(state: dict) -> dict:
-        merged = copy.deepcopy(app_config.DEFAULT_SETTINGS)
-        stored = state.get("settings")
-        if isinstance(stored, dict):
-            for k, v in stored.items():
-                if k in merged:
-                    if k == "model_overrides":
-                        # Saved model settings override individual built-in
-                        # fields. A legacy override map (or an unrelated
-                        # sampling override) must not erase model defaults.
-                        if isinstance(v, dict):
-                            for model, override in v.items():
-                                if isinstance(override, dict):
-                                    merged[k].setdefault(model, {}).update(copy.deepcopy(override))
-                    else:
-                        merged[k] = copy.deepcopy(v)
-            if "proxy_urls" not in stored and "proxy_url" in stored:
-                merged["proxy_urls"] = parse_proxy_list(stored["proxy_url"])
-            # Migrate legacy switches before model overrides are applied.
-            # An explicitly saved modern mode always wins, including request.
-            if "native_thinking_mode" not in stored:
-                if stored.get("hide_thoughts"):
-                    merged["native_thinking_mode"] = "off"
-                elif stored.get("thinking_force_console"):
-                    merged["native_thinking_mode"] = "console"
-        return merged
-
-    @staticmethod
-    def _setting_from(state, key, default=None):
-        stored = state.get("settings")
-        value = (stored.get(key, app_config.DEFAULT_SETTINGS.get(key, default))
-                 if isinstance(stored, dict) else app_config.DEFAULT_SETTINGS.get(key, default))
-        # Fast scalar path for hot runtime controls; never lend a mutable tree.
-        return value if value is None or isinstance(value, (str, int, float, bool)) else copy.deepcopy(value)
-
-    def get_setting(self, key: str, default=None, *, committed=True):
-        with self._lock:
-            return self._setting_from(self._committed if committed else self._state, key, default)
-
-    def get_committed_setting(self, key: str, default=None):
-        """Live runtime control; never expose a draft awaiting disk I/O."""
-        with self._lock:
-            return self._setting_from(self._committed, key, default)
-
-    def get_committed_settings(self, *keys: str, when_enabled: str | None = None) -> dict:
-        """Read one durable view; a disabled feature need not copy its other fields."""
-        with self._lock:
-            if when_enabled is not None and not self._setting_from(self._committed, when_enabled):
-                return {}
-            return {key: self._setting_from(self._committed, key) for key in keys}
-
-    def get_raw_stored_setting(self, key: str, default=None, *, fallback_key: str | None = None):
-        """只取**用户在控制台持久化保存过**的原始值。
-
-        指定旧字段时，仅在新值缺失或为 None 时，从同一已提交版本读取旧值。
-
-        与 get_setting 的区别：get_setting 在“从未保存过”时会落回
-        DEFAULT_SETTINGS（其初始值可能来自环境变量），无法区分
-        “保存为空”和“从未保存”。出站代理必须区分这两种情况：
-        用户清空代理保存 = 明确要直连，绝不能被环境变量 PROXY_URL 抢回。
-        从未保存过（返回 default/None）= 跟随环境变量初始值。
-        """
-        with self._lock:
-            stored = self._committed.get("settings")
-            if not isinstance(stored, dict):
-                return default
-            if fallback_key is not None and stored.get(key) is None:
-                key = fallback_key
-            return copy.deepcopy(stored[key]) if key in stored else default
-
-    def update_settings(self, patch: dict, *, expected=None) -> dict:
-        """合并更新设置，只接受已知键，返回更新后的完整设置。"""
-        updated, _ = self.update_settings_with_changes(patch, (), expected=expected)
-        return updated
-
-    def update_settings_with_changes(self, patch: dict, watch, *, expected=None) -> tuple[dict, bool]:
-        """Compare selected settings at serialized admission and durable completion."""
-        if not isinstance(patch, dict):
-            return self.get_settings(), False
-        # Return this write's durable view, never a subsequently staged draft.
-        saved = []
-        with self._write_transaction(on_saved=saved.append) as commit:
-            # Only None and a plain empty dict are guaranteed to have no checks.
-            if expected is not None and (type(expected) is not dict or expected):
-                _check_expected_settings(self.get_settings(committed=False), expected)
-            previous = self.get_committed_settings(*watch) if watch else {}
-            current = self._state.get("settings")
-            current = dict(current) if isinstance(current, dict) else {}
-            accepted = []
-            for k, v in patch.items():
-                if k in app_config.DEFAULT_SETTINGS and k != "model_overrides":
-                    # 深拷贝入参：写侧存引用、读侧深拷贝的不对称会让复用可变
-                    # dict/list 的调用方静默污染内存态（不触发落盘），防御性
-                    # 对齐读侧口径（2026-10 补齐）。
-                    current[k] = copy.deepcopy(v)
-                    accepted.append(k)
-            if "proxy_urls" in patch or "proxy_url" in patch:
-                proxies = parse_proxy_list(patch.get("proxy_urls") if "proxy_urls" in patch else patch["proxy_url"])
-                current["proxy_urls"] = proxies
-                current["proxy_url"] = proxies[0] if proxies else ""
-            intended = {key: current[key] for key in accepted} if expected is not None else {}
-            self._state["settings"] = current
-            commit()
-        applied = saved[0]
-        stored = applied.get("settings")
-        # If a reload won before I/O, a guarded edit may acknowledge only the
-        # actual accepted values (including canonicalized proxies). Defaults
-        # in the merged response do not stand in for explicitly saved fields.
-        for key, value in intended.items():
-            if (not isinstance(stored, dict)
-                    or not _same_settings_tree(stored.get(key, _MISSING_SETTING), value)):
-                raise SettingsConflictError(key)
-        # A legacy-only edit writes the entire fallback order, not just its first-entry alias.
-        if ("proxy_url" in intended and "proxy_urls" not in intended
-                and not _same_settings_tree(stored.get("proxy_urls", _MISSING_SETTING), current["proxy_urls"])):
-            raise SettingsConflictError("proxy_url")
-        updated = self._merged_settings(applied)
-        print(f"🔧 [状态管理器] 已更新 {len(accepted)} 项运行时设置。")
-        return updated, any(updated[key] != value for key, value in previous.items())
-
     # ---------- 按模型参数覆盖 ----------
-
-    def get_model_overrides(self) -> dict:
-        """Model-specific built-ins plus saved field overrides, matching execution/UI."""
-        return self.get_settings()["model_overrides"]
-
-    def get_saved_model_overrides(self) -> dict:
-        """User-owned fields only; distinguish inheritance from built-in defaults."""
-        with self._lock:
-            return copy.deepcopy(_saved_model_map(self._committed))
-
-    def get_model_editor_settings(self) -> tuple[dict, dict]:
-        """Capabilities and both override maps must describe the same durable settings."""
-        with self._lock:
-            return self.get_settings(committed=True), copy.deepcopy(_saved_model_map(self._committed))
-
-    def get_model_override_receipt(self, model_name: str) -> dict:
-        with self._lock:
-            saved = _saved_model_map(self._committed).get(model_name.strip(), {})
-            return model_override_receipt(model_name, saved)
-
-    def set_model_override(self, model_name: str, patch: dict, *, inherit=(), expected=None) -> dict:
-        """Existing in-process callers expect just the merged override map."""
-        return self.save_model_override(model_name, patch, inherit=inherit, expected=expected)["override"]
-
-    def save_model_override(self, model_name: str, patch: dict, *, inherit=(), expected=None) -> dict:
-        model_name = (model_name or "").strip()
-        if not model_name or not isinstance(patch, dict):
-            return model_override_receipt("", {})
-        clean = {k: v for k, v in patch.items() if k in app_config.PER_MODEL_KEYS}
-        applied = []
-        with self._write_transaction(on_saved=applied.append) as commit:
-            settings = self._state.get("settings")
-            settings = dict(settings) if isinstance(settings, dict) else {}
-            overrides = settings.get("model_overrides")
-            overrides = dict(overrides) if isinstance(overrides, dict) else {}
-            previous = overrides.get(model_name)
-            previous = dict(previous) if isinstance(previous, dict) else {}
-            _check_expected_settings(previous, expected)
-            # Removal is explicit: null remains a valid 'do not inject' value.
-            for key in inherit:
-                if key in app_config.PER_MODEL_KEYS:
-                    previous.pop(key, None)
-            previous.update(copy.deepcopy(clean))
-            if previous:
-                overrides[model_name] = previous
-            else:
-                overrides.pop(model_name, None)
-            settings["model_overrides"] = overrides
-            self._state["settings"] = settings
-            commit()
-        saved_rows = _saved_model_map(applied[0])
-        saved_row = saved_rows.get(model_name, {})
-        receipt = model_override_receipt(model_name, saved_row)
-        if expected is not None:
-            # The public receipt flattens absent and empty rows, but an empty
-            # row still owns its key and prevents selecting a fallback.
-            matches = _same_settings_tree(saved_row, previous) if previous else model_name not in saved_rows
-        else:
-            matches = receipt["saved_override"] == previous
-        if not matches:
-            # Explicit reload won before I/O. Keep the editor's draft and require
-            # a fresh comparison instead of acknowledging a write that never landed.
-            raise SettingsConflictError(model_name)
-        print(f"🔧 [状态管理器] 已保存模型 {model_name} 的专属参数（{len(clean)} 项）。")
-        return receipt
-
-    def clear_model_override(self, model_name: str, *, expected: dict | None = None) -> bool:
-        model_name = (model_name or "").strip()
-        applied = []
-        with self._write_transaction(on_saved=applied.append) as commit:
-            settings = self._state.get("settings")
-            overrides = settings.get("model_overrides") if isinstance(settings, dict) else None
-            # A whole-model reset must also notice fields *added* after the
-            # editor loaded. Compare user-owned values, not merged defaults.
-            saved = overrides.get(model_name, {}) if isinstance(overrides, dict) else {}
-            if expected is not None and not _same_editor_value(saved, expected):
-                raise SettingsConflictError(model_name)
-            if not isinstance(overrides, dict) or model_name not in overrides:
-                return False
-            overrides.pop(model_name, None)
-            settings["model_overrides"] = overrides
-            self._state["settings"] = settings
-            commit()
-        saved_rows = _saved_model_map(applied[0])
-        retained = model_name in saved_rows if expected is not None else bool(saved_rows.get(model_name))
-        if retained:
-            raise SettingsConflictError(model_name)
-        print(f"🔧 [状态管理器] 已清除模型 {model_name} 的专属参数。")
-        return True
-
-    def _model_view(self, model_name: str, base: dict | None) -> tuple[ModelSettingsBase, ModelOverlay]:
-        key = (model_name or "").strip()
-        if base is not None:
-            # Catalog loops own one coherent settings snapshot; don't consult
-            # (or seed) the live cache with values from that caller's snapshot.
-            supplied = ModelSettingsBase(base)
-            return supplied, supplied.select(key)
-        with self._lock:
-            revision, committed = self._model_settings_revision, self._committed
-        return revision.lookup(key, committed, self._merged_settings)
-
-    def get_model_settings(self, model_name: str, base: dict | None = None) -> dict:
-        """Detached runtime policy: global settings + the first matching row, without the override catalog."""
-        settings, overlay = self._model_view(model_name, base)
-        return settings.project(overlay)
-
-    def get_model_settings_with_owner(self, model_name: str, base: dict | None = None) -> tuple[dict, bool]:
-        """A policy and its exact-row ownership from the same snapshot (qualified Search)."""
-        settings, overlay = self._model_view(model_name, base)
-        return settings.project(overlay), overlay.exact
-
-    def get_effective_settings(self, model_name: str, base: dict | None = None) -> dict:
-        """Complete caller-owned settings, including all override rows. Runtime callers need only get_model_settings."""
-        settings, overlay = self._model_view(model_name, base)
-        return copy.deepcopy(settings.full | overlay.fields)
 
 
 # 单例模式导出

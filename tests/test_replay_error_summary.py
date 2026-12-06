@@ -26,7 +26,7 @@ class ReplaySummaryTests(unittest.IsolatedAsyncioTestCase):
         message = "offline fixture " + "detail " * 1200
         async def fail(*_):
             raise RuntimeError(message)
-        with patch.object(chat_api, "_call_upstream", fail):
+        with patch.object(chat_api, "call_upstream", fail):
             result = await self.client.post("/v1/chat/completions", json={"model": "gemini-test", "messages": []})
         self.assertEqual(result.status_code, 500)
         body = result.json()
@@ -43,7 +43,7 @@ class ReplaySummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(buf.bytes_stored, 2048)
 
         success = {"choices": [{"message": {"content": message}}]}
-        with patch.object(chat_api, "_call_upstream", return_value=JSONResponse(success)):
+        with patch.object(chat_api, "call_upstream", return_value=JSONResponse(success)):
             good = await self.client.post("/v1/chat/completions", json={"model": "gemini-test", "messages": []})
         self.assertEqual(good.json(), success)
         self.assertIsNone((await self.store.get_exact(good.headers["x-resume-id"])).error)
@@ -56,7 +56,7 @@ class ReplaySummaryTests(unittest.IsolatedAsyncioTestCase):
             yield frame
         self.enterContext(patch.object(app.state.express_key_manager, "get_total_keys", return_value=1))
         self.enterContext(patch.object(gemini_native, "resumable_enabled", return_value=True))
-        with patch.object(native_passthrough, "_passthrough_request",
+        with patch.object(native_passthrough, "passthrough_request",
                           return_value=StreamingResponse(frames(), media_type="text/event-stream")):
             result = await self.client.post("/v1beta/models/gemini-test:streamGenerateContent?alt=sse",
                                             json={"contents": []}, headers={"X-Resumable": "true"})

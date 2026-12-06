@@ -15,7 +15,7 @@ class DirectStreamSendTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(patch.object(channel_dispatch.app_state, "get_channel_mode", return_value="api_key"))
         self.enterContext(patch.object(channel_dispatch.app_state, "is_web_proxy_enabled", return_value=False))
-        self.enterContext(patch.object(channel_dispatch, "_other_channel", return_value=None))
+        self.enterContext(patch.object(channel_dispatch, "other_channel", return_value=None))
 
     async def exercise(self, dialect, spec, send_part, *, cancel=False):
         entered, closing, can_close, send_allowed, can_read = (asyncio.Event() for _ in range(5))

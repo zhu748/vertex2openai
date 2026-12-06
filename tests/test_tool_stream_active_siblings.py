@@ -9,7 +9,7 @@ from google.genai import types
 
 from models import OpenAIRequest
 from response_validation import ToolStreamError
-from test_req_round15_contracts import Round15Harness
+from response_harness import DualChannelHarness
 from test_tool_stream_deadline import call, chunk, fragment, parts
 from tool_stream import ToolStreamAssembler
 
@@ -74,7 +74,7 @@ class ActiveCallSiblings(unittest.TestCase):
             with self.subTest(end=end), self.assertRaises(ToolStreamError):
                 stream.restore_sdk(chunk(end, finish="STOP"))
 
-class ActiveCallDelivery(Round15Harness):
+class ActiveCallDelivery(DualChannelHarness):
     async def test_real_stream_exposes_only_completed_call_then_separate_signed_text_on_both_model_families(self):
         self.settings["fake_streaming"] = False
         for model in ("gemini-2.5-flash", "gemini-3-flash-preview"):

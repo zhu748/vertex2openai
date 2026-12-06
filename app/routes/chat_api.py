@@ -24,7 +24,8 @@ from runtime_state import app_state
 from credential_manager import credential_manager  # noqa: F401  # 测试 seam：对象属性 patch 的访问面
 from retry_policy import advisory_headers, bounded_sse_advisory, response_retry_after
 from upstream_errors import error_status, extract_upstream_error, create_openai_error_response
-from logger import stats
+from channel_dispatch import call_upstream  # 路由层唯一的上游入口；测试替换 chat_api.call_upstream 隔离上游
+from logger import log, stats
 from streaming import SSE_NO_BUFFER_HEADERS
 from admission import ManagedStreamingResponse, image_limiter as image_limiter, SETUP_FAST_WINDOW_SECONDS
 from response_validation import IncompleteResponseError
@@ -51,33 +52,6 @@ from resumable import (
 )
 
 router = APIRouter()
-
-
-
-# Compatibility exports for direct callers of the old Chat dispatch module.
-from channel_dispatch import (  # noqa: F401
-    call_upstream as _call_upstream,
-    cookie_upstream,
-    express_upstream,
-    _apply_json_fallback,
-    _apply_stream_fallback,
-    _channel_label,
-    _dispatch_upstream,
-    _express_manager,
-    _fallback_eligible_code,
-    _invoke_channel,
-    _other_channel,
-    _sse_frame_kind,
-    _stream_fallback_candidate,
-    _stream_with_fallback_frames,
-    _structured_locks_express,
-    _try_channel_fallback,
-)
-
-
-call_upstream = _call_upstream
-
-
 
 
 # 取真实已接收字节数而不是客户端 Content-Length；长文本和内嵌图片的完整摘要
@@ -176,7 +150,7 @@ async def _resumable_stream(fastapi_request: Request, request_obj: OpenAIRequest
     if not is_new:
         # 命中在用的缓冲：重放已缓冲的部分并继续跟随上游直到本轮结束，不再请求上游。
         age = round(time.monotonic() - buf.started_monotonic, 1)
-        print(f"↩️ [续传命中] {stream_id}（{id_src}）：直接重放/续传，不再请求上游。"
+        log.info(f"[续传命中] {stream_id}（{id_src}）：直接重放/续传，不再请求上游。"
               f"状态={buf.status}，已运行 {age} 秒，已缓冲 {buf.next_seq} 个事件。"
               "取消前端不会停止后台生成；需要重新生成可为新请求更换 Idempotency-Key，"
               "或使用 X-Resumable: false 关闭本次续传。")
@@ -191,7 +165,7 @@ async def _resumable_stream(fastapi_request: Request, request_obj: OpenAIRequest
 
     async def start_stream():
         try:
-            resp = await _call_upstream(request_obj, detached)
+            resp = await call_upstream(request_obj, detached)
         except asyncio.CancelledError:
             if proof is not None:
                 proof.discard()
@@ -292,7 +266,7 @@ async def _resumable_json(fastapi_request: Request, request_obj: OpenAIRequest, 
     stream_id = buf.id
     if not is_new:
         # 命中在用的缓冲：已出结果的直接重放；上游还在算的，等同一个后台泵的结果。
-        print(f"↩️ [重放命中] {stream_id}（{id_src}）：直接返回已缓冲的完整回复，不再请求上游。")
+        log.info(f"[重放命中] {stream_id}（{id_src}）：直接返回已缓冲的完整回复，不再请求上游。")
         return await _json_from_buffer(fastapi_request, buf, replay=True)
 
     detached = _detach_chat_request(fastapi_request)
@@ -301,12 +275,12 @@ async def _resumable_json(fastapi_request: Request, request_obj: OpenAIRequest, 
     async def _produce_json():
         # 后台跑上游调用：这条前端连接断了，Google 的回复也要收完进缓冲。
         try:
-            resp = await _call_upstream(request_obj, detached)
+            resp = await call_upstream(request_obj, detached)
         except asyncio.CancelledError:
             raise
         except Exception as e:
             code, msg = extract_upstream_error(e)
-            print(f"❌ [响应缓冲] {stream_id} 上游调用失败：{msg[:200]}")
+            log.error(f"[响应缓冲] {stream_id} 上游调用失败：{msg[:200]}")
             await buf.finish("error", error=msg,
                              payload=create_openai_error_response(code, msg[:1024], "upstream_error"),
                              status_code=code,
@@ -332,7 +306,7 @@ async def _resumable_json(fastapi_request: Request, request_obj: OpenAIRequest, 
         del body, resp
         await buf.finish("done" if 200 <= status < 300 else "error", payload=payload, status_code=status,
                          retry_after=retry_after, chat_origins=origins)
-        print(f"📦 [响应缓冲] {stream_id}（{id_src}）：非流式完整回复已落缓冲（HTTP {buf.status_code}）。")
+        log.info(f"[响应缓冲] {stream_id}（{id_src}）：非流式完整回复已落缓冲（HTTP {buf.status_code}）。")
 
     async def _pump_json():
         try:
@@ -395,12 +369,12 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
                         raise
                     unbuffered = True
             elif not explicit:
-                print(f"🖼️ [生图直通] {request.model}：绕过续传缓冲（resumable_image_streams=false），降低内存驻留。")
+                log.info(f"[生图直通] {request.model}：绕过续传缓冲（resumable_image_streams=false），降低内存驻留。")
         if explicit:
             raise ResumeRequestError(409, "当前请求不支持续传；如需重新生成，请移除续传 ID 与游标。")
         # Direct public send, including the implicit capacity fallback.
         proof = _begin_chat_origin_delivery(request)
-        response = await _call_upstream(request, fastapi_request)
+        response = await call_upstream(request, fastapi_request)
         if unbuffered:
             response.headers["X-Resumable"] = "false"
         connection = ClientConnection.for_request(fastapi_request)
@@ -424,14 +398,14 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
         # 续传参数错误是客户端 400，不是上游错误：单独分支保持
         # invalid_resume_request 分类（与 _resumable_stream 同口径），
         # 避免被兜底 except 重写成误导性的 upstream_error。
-        print(f"⚠️ [路由兜底] 模型 {request.model} 续传参数无效 | HTTP {exc.code} | {str(exc)[:200]}")
+        log.warn(f"[路由兜底] 模型 {request.model} 续传参数无效 | HTTP {exc.code} | {str(exc)[:200]}")
         return JSONResponse(status_code=exc.code, content=create_openai_error_response(
             exc.code, str(exc), "invalid_resume_request"))
     except Exception as e:
         # 兜底 except 会把编程错误（AttributeError/TypeError 等）也归类成
         # 上游错误；留下 traceback 才能定位真正的缺陷。
         code, msg = extract_upstream_error(e)
-        print(f"❌ [路由兜底] 模型 {request.model} 调用失败 | HTTP {code} | {msg[:200]}")
+        log.error(f"[路由兜底] 模型 {request.model} 调用失败 | HTTP {code} | {msg[:200]}")
         traceback.print_exc()
         return JSONResponse(status_code=code, content=create_openai_error_response(code, msg, "upstream_error"),
                             headers=advisory_headers(e))

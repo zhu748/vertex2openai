@@ -98,7 +98,7 @@ class CookieRetryBackoffTests(unittest.IsolatedAsyncioTestCase):
                 await cookie_transport.cookie_retry_backoff(
                     _Request(), retry_after="8", backoff_sec=5, attempt=0, jitter_sec=0,
                     error="HTTP 429: busy", label="HTTP 429（生图）")
-            self.assertIn("⚠️ [Studio] HTTP 429（生图）（尝试 1）", buffer.getvalue())
+            self.assertIn("[WARN] [Studio] HTTP 429（生图）（尝试 1）", buffer.getvalue())
             self.assertIn("| 8.0s 后重试...", buffer.getvalue())
 
             buffer = io.StringIO()
@@ -106,7 +106,7 @@ class CookieRetryBackoffTests(unittest.IsolatedAsyncioTestCase):
                 await cookie_transport.cookie_retry_backoff(
                     _Request(), retry_after="8", backoff_sec=5, attempt=2, jitter_sec=0,
                     error="quota", label="限流/拥堵", log_tag="[Cookie 原生桥]")
-            self.assertIn("⚠️ [Cookie 原生桥] 限流/拥堵（尝试 3）", buffer.getvalue())
+            self.assertIn("[WARN] [Cookie 原生桥] 限流/拥堵（尝试 3）", buffer.getvalue())
 
 
 class CookieRetryBackoffHeartbeatTests(unittest.TestCase):

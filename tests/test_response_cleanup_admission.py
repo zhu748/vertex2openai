@@ -15,7 +15,7 @@ from routes import chat_api
 from proxy_resolver import current_proxy_usage
 from request_tracking import RequestTrace, current_trace
 from asgi_peer import Peer
-from upstreams.native_passthrough import _passthrough_once, _relay_stream
+from upstreams.native_passthrough import passthrough_once, relay_stream
 
 
 class ResponseCleanupAdmissionTests(unittest.IsolatedAsyncioTestCase):
@@ -85,7 +85,7 @@ class ResponseCleanupAdmissionTests(unittest.IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
             async def operation():
                 upstream = await client.send(client.build_request("POST", "http://offline/"), stream=True)
-                return await _relay_stream(upstream)
+                return await relay_stream(upstream)
 
             response = await self.generate(operation)
             caller = asyncio.create_task(self.asgi(response, reject_headers=True))
@@ -119,9 +119,9 @@ class ResponseCleanupAdmissionTests(unittest.IsolatedAsyncioTestCase):
                                         headers={"content-type": "application/json"}))
         async with httpx.AsyncClient(transport=transport) as client:
             async def operation():
-                upstream = await _passthrough_once(
+                upstream = await passthrough_once(
                     client, "local", "test", "streamGenerateContent", "alt=json", b"{}", stream=True)
-                return await _relay_stream(upstream)
+                return await relay_stream(upstream)
 
             response = await self.generate(operation)
             caller = asyncio.create_task(self.asgi(response))
@@ -207,12 +207,12 @@ class ResponseCleanupAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 await let_setup_return.wait()
             return admission.ManagedStreamingResponse(frames(), cleanup=self.close_transport)
 
-        self.enterContext(patch.object(chat_api.express_upstream, "chat_completions", upstream))
+        self.enterContext(patch.object(channel_dispatch.express_upstream, "chat_completions", upstream))
         self.enterContext(patch.object(chat_api.app_state, "is_web_proxy_enabled", return_value=False))
         self.enterContext(patch.object(streaming, "SETUP_CLOSE_TIMEOUT_SECONDS", .01))
         token = current_trace.set(self.trace)
         try:
-            response = await chat_api._call_upstream(
+            response = await chat_api.call_upstream(
                 OpenAIRequest(model="gemini-3.1-flash-image-4k", messages=[], stream=True),
                 SimpleNamespace())
         finally:
@@ -254,7 +254,7 @@ class ResponseCleanupAdmissionTests(unittest.IsolatedAsyncioTestCase):
             return Peer("/v1/chat/completions", headers=[(b"x-resumable", b"false")],
                         payload={"model": "gemini-3.1-flash-image-4k", "stream": True, "messages": []})
 
-        call = self.enterContext(patch.object(chat_api.express_upstream, "chat_completions", side_effect=upstream))
+        call = self.enterContext(patch.object(channel_dispatch.express_upstream, "chat_completions", side_effect=upstream))
         self.enterContext(patch.object(chat_api.app_state, "get_channel_mode", return_value="api_key"))
         self.enterContext(patch.object(chat_api.app_state, "is_web_proxy_enabled", return_value=False))
         self.enterContext(patch.object(channel_dispatch, "SETUP_FAST_WINDOW_SECONDS", 1))

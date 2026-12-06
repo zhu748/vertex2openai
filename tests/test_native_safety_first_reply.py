@@ -61,7 +61,7 @@ class NativeSafetyFirstReplyTests(unittest.IsolatedAsyncioTestCase):
                 token = current_trace.set(trace)
                 try:
                     guard = first_reply.FirstReplyGuard("test", seconds=3)
-                    state = native._NativeStreamState(guard)
+                    state = native.NativeStreamState(guard)
                     state.inspect({"candidates": candidates})
                     self.assertEqual(guard.ready, ready)
                     self.assertNotIn("first_reply", trace.timings)

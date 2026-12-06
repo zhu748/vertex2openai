@@ -3,7 +3,7 @@ import json
 import unittest
 
 import test_anti_truncation as anti
-import test_req_round15_contracts as req
+import sse_payloads as req  # 与 test_anti_truncation 的本地分帧器对照
 
 
 class SSEChunkAssertions(unittest.TestCase):

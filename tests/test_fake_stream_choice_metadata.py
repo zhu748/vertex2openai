@@ -5,12 +5,13 @@ from unittest import mock
 
 from google.genai import types
 
-from test_req_round15_contracts import Round15Harness, chunks, request, response
+from response_harness import DualChannelHarness, request, response
+from sse_payloads import chunks
 from upstreams import express_pipeline
-from upstreams.express_response import _chunk_openai_response_dict_for_sse
+from upstreams.express_response import chunk_openai_response_dict_for_sse
 
 
-class FakeChoiceMetadataTests(Round15Harness):
+class FakeChoiceMetadataTests(DualChannelHarness):
     async def test_out_of_order_candidates_round_trip_by_vendor_index(self):
         def candidate(index, label, reason):
             return types.Candidate(index=index, finish_reason=reason,
@@ -48,7 +49,7 @@ class FakeChoiceMetadataTests(Round15Harness):
                 {"id": "once", "function": {"name": "look", "arguments": "{}"}}]}, "finish_reason": "tool_calls"},
             {"message": {"content": "fallback"}, "finish_reason": "stop"},
             {"index": None, "message": {"content": None}, "finish_reason": "stop"}]}
-        body = "".join([f async for f in _chunk_openai_response_dict_for_sse(payload)])
+        body = "".join([f async for f in chunk_openai_response_dict_for_sse(payload)])
         frames = [c for f in chunks(body) for c in f["choices"]]
         self.assertEqual(next(c for c in frames if c["index"] == 4)["delta"].get("role"), "assistant")
         self.assertEqual([c["index"] for c in frames if c["finish_reason"]], [0, 2, 3, 4])
@@ -71,7 +72,7 @@ class FakeChoiceMetadataTests(Round15Harness):
             for frame in ("warmup", big, legacy, custom):
                 yield frame
 
-        self.enterContext(mock.patch.object(express_pipeline, "_chunk_openai_response_dict_for_sse", frames))
+        self.enterContext(mock.patch.object(express_pipeline, "chunk_openai_response_dict_for_sse", frames))
         accepted = self.enterContext(mock.patch.object(express_pipeline, "note_accepted_destination"))
         stream = express_pipeline._fake_stream_response_frames(
             response(types.Part(text="fixture")), request(stream=True, stream_options={"include_usage": True}),

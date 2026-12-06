@@ -29,6 +29,7 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
 | `app/request_errors.py`、`app/http_io.py` | 请求边界错误的协议映射、敏感校验输入剥离，以及辅助 HTTP 响应的有界读取 |
 | `app/settings_validation.py` | 管理入口的类型、范围和专项设置校验 |
 | `app/runtime_state.py`、`app/config.py` | 已提交状态快照、落盘事务、环境变量和内置默认值 |
+| `app/state_channel_mode.py`、`app/state_credentials.py`、`app/state_settings.py` | `AppState` 的通道模式、凭据 CRUD、设置与每模型覆盖方法组（mixin，宿主仍是 `runtime_state.AppState`） |
 | `app/credential_repository.py` | Express / Cookie 账号的归一化、版本比较与写入，复用 `AppState` 持久化事务 |
 | `app/model_settings.py` | 模型设置查找、别名优先级、覆盖结果与修订缓存 |
 | `app/credential_config.py`、`app/credential_manager.py` | 多 Key / Cookie 环境导入、混合账号选择，以及 Cookie 与项目绑定 |
@@ -74,6 +75,20 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
 | `tests/` | 不依赖真实凭据或远程上游的回归测试 |
 | `scripts/` | 统一检查入口、SDK 请求形态探针和手动诊断 |
 
+### 其余模块速查（按层归类）
+
+上表按主题成组列出主干模块；下表补齐其余模块，便于按名查找。归类即目标分层：入口与鉴权 → 目录与模型 → 协议转换 → 签名与工具 → 上游交付 → 传输与代理 → 状态与观测。
+
+| 层 | 模块与职责 |
+| --- | --- |
+| 入口与鉴权 | `app/auth.py` 各协议 API Key 鉴权依赖；`app/routes/console_lab.py` 经常规生成管线的控制台探测；`app/routes/console_metrics.py` 主题看板数据（读请求追踪）；`app/routes/generated_images.py` 生成图片的能力 URL（免客户端鉴权）；`app/request_ingress.py` 框架解析前的上传体积与 JSON 展开限制；`app/state_crypto.py` `web_state.json` 可选静态加密；`app/console_history.py` 脱敏、有界的调用摘要写入 |
+| 目录与模型 | `app/model_loader.py` 模型清单加载、远程刷新与本地兜底；`app/capability_overrides.py` 清单到能力档案之间的按模型覆盖来源登记；`app/models.py` OpenAI 请求/响应模型与请求级私有属性声明；`app/model_resource.py` Google 模型资源路径识别；`app/catalog_availability.py` 目录路由可达性；`app/catalog_pagination.py` 各协议分页边界；`app/channel_capabilities.py` Cookie 桥无法保真的能力的路由策略；`app/generation_policy.py` 跨分离任务的每次生成预算 |
+| 协议转换 | `app/protojson.py` 声明式 ProtoJSON 标量读取；`app/ordinary_history.py` 私有 Gemini Part 与公开助手历史的边界匹配；`app/native_thinking.py` 原生思考策略与 JSON 线上改写；`app/native_sse.py` 原生 SSE 的本地期限回执；`app/native_sdk_view.py` / `app/native_signature_fallback.py` 原生流的只读 SDK 视图 / 签名缺失的一次兼容重试 |
+| 签名与工具 | `app/claude_signature_projection.py` Claude 工具轮次隐藏思考的有界兜底；`app/signature_destination.py` 实际尝试的目标分类；`app/signature_replay.py` 每请求的 SDK 回放位置；`app/tool_policy.py` 搜索工具识别与模型别名选择；`app/tool_arguments.py` 完整/增量工具参数共用校验 |
+| 上游交付 | `app/upstreams/base.py` 上游基类；`app/upstreams/express_sdk.py` Express（官方 SDK）Chat 入口与 Key 轮换；`app/upstreams/cookie_delivery.py` Cookie 通道四条交付路径；`app/upstreams/cookie_candidate_metadata.py` / `app/upstreams/cookie_native_parts.py` 原生 Cookie 候选的公开元数据 / Part 投影；`app/replay_event.py` 单个 SSE 帧的缓冲与协议转换判定 |
+| 传输与代理 | `app/sdk_stream.py` / `app/sdk_sse.py` / `app/sdk_provider_envelope.py` SDK 读取物理 HTTPX 响应的所有权、SSE 行与 provider 状态保留；`app/curl_transport.py` curl_cffi 响应头到达前的取消所有权；`app/http_options.py` 出站 HTTP 客户端选项；`app/express_fingerprint.py` Express 客户端标签与兼容覆盖；`app/express_key_manager.py` Express Key 池与轮询；`app/cookie_auth.py` / `app/cookie_refresh.py` Cookie 认证头计算 / 短期令牌续期；`app/proxy_tls.py` HTTPS 代理的 TLS 信任；`app/stream_cleanup.py` 异步传输关闭的取消安全所有权；`app/wire_size.py` 序列化字节计量 |
+| 状态与观测 | `app/metrics_store.py` 持久化控制台指标；`app/failed_request_bodies.py` 可选的失败请求体本地副本；`app/image_client_pool.py` / `app/image_delivery.py` / `app/image_history.py` 图片下载租约 / 落盘交付 / 历史中的图片 Markdown 还原 |
+
 ## 依赖方向与请求内状态
 
 解析、传输和响应转换模块不反向导入路由或上游编排器。Cookie 的 OpenAI 适配器、
@@ -91,14 +106,17 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
 `tool_history.gemini_history_with_ids()` 遍历工具历史，并用 `parallel_result_order.order_parallel_results()`
 把紧邻、完整且唯一匹配的结果批次排回实际调用顺序；不会猜测不完整或不匹配的批次，也不改输入历史。
 
-已有的 `proxy_resolver` 公共解析入口和 `api_helpers` 响应转换入口以显式导入方式保留，
-避免现有调用方随内部拆分失效；新增内部调用优先引用实际归属模块。
-`api_helpers` 保留公开 SDK 入口；测试替换实际定义所在模块。`call_upstream()` 由
+内部调用一律引用实际归属模块（`api_helpers` 兼容层已于 2026-12 删除，SDK 入口为
+`upstreams.express_pipeline.execute_gemini_call()`）；被模块外引用的顶层名不带下划线，
+`scripts/check_architecture.py` 对跨模块私有名引用报错。`call_upstream()` 由
 `channel_dispatch.py` 提供，Chat、Messages 和 Responses 路由分别负责公开协议与交付。
 `scripts/check_architecture.py` 禁止路由互相导入，静态检查入口鉴权、错误响应、凭证、模型设置、Cookie 传输、模型目录与日志投递模块的反向依赖（含函数内导入），
 并检查应用模块加载时的导入环；动态导入和运行时调用关系仍需人工复查。
-目录规则从 `model_catalog.py` 引入；`anti_truncation.py` 负责可选传输与解码，
-保留旧目录函数的导出供现有调用者迁移。日志订阅从 `log_stream.py` 引入，
+目录规则从 `model_catalog.py` 引入；`anti_truncation.py` 只负责可选传输与解码
+（目录函数的兼容导出已于 2026-12 删除，直接从 `model_catalog.py` / `model_capabilities.py` 取用）。
+模型清单与能力档案单向衔接：`model_loader.py` 导入 `model_capabilities.py` 失效缓存，
+反向不导入，按模型覆盖经 `capability_overrides.py` 登记的来源读取。
+日志订阅从 `log_stream.py` 引入，
 该模块不依赖全局 print 钩子、请求跟踪或路由。
 
 ## 控制台脚本职责

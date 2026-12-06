@@ -173,7 +173,7 @@ def test_tool_output_list_does_not_share_plain_text_prefix():
 def test_large_ascii_argument_proof_uses_original_string_and_exact_byte_budget():
     raw = json.dumps({"z": ["source/item"] * 2048, "a": 9})
     canonical = origin._encode(json.loads(raw))
-    budget = origin._Budget()
+    budget = origin.Budget()
     budget.remaining = len(raw)
     with patch.object(origin.json, "loads", wraps=json.loads) as loads:
         assert origin._argument_tag_bytes(raw, budget) == canonical
@@ -193,7 +193,7 @@ def test_argument_proof_keeps_original_byte_decoder_for_alternate_encodings():
     for value in (text.encode("utf-16-be").decode("ascii"), text.encode("utf-32-le").decode("ascii"),
                   text.replace("Paris", "東京"), " " * 8200):
         parsed = json.loads(value.encode()) if value.strip() else {}
-        budget = origin._Budget()
+        budget = origin.Budget()
         before = budget.remaining
         expected = origin._encode(parsed)
         assert origin._argument_tag_bytes(value, budget) == expected
@@ -206,7 +206,7 @@ def test_padded_byte_proof_checks_blankness_without_staging_a_second_argument(mo
     text = ' \n{"note":"' + 'x' * 96000 + '"}\t'
     raw = text.encode()
     captured = []
-    budget = origin._Budget()
+    budget = origin.Budget()
 
     # This isolates the blankness test from UTF-8 encoding and JSON parsing.
     def encoded(value, maximum):
@@ -237,14 +237,14 @@ def test_padded_byte_proof_checks_blankness_without_staging_a_second_argument(mo
 
 @pytest.mark.parametrize(("text", "charged"), [("", 2), ("\r\n\t", 3), ("\v\f", 2)])
 def test_blank_byte_proof_preserves_original_budget(text, charged):
-    budget = origin._Budget()
+    budget = origin.Budget()
     assert origin._argument_tag_bytes(text, budget) == b"{}"
     assert budget.remaining == origin._MAX_TEXT - charged
 
 
 @pytest.mark.parametrize("text", ["\x1e", "\u2003", "\u200b", "\r\u2003\n", "\t\u2003{}"])
 def test_proof_never_promotes_unicode_only_blankness(text):
-    budget = origin._Budget()
+    budget = origin.Budget()
     with pytest.raises(json.JSONDecodeError):
         origin._argument_tag_bytes(text, budget)
     assert budget.remaining == origin._MAX_TEXT - len(text.encode())

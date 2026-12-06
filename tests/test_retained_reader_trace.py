@@ -85,7 +85,7 @@ class RetainedJSONReaderTraceTests(SchemaRouteHarness):
         loop = asyncio.get_running_loop()
         sizing, release = asyncio.Event(), threading.Event()
         producer = []
-        call, worker = chat_api._call_upstream, json_encoding._size_worker
+        call, worker = chat_api.call_upstream, json_encoding._size_worker
 
         async def observe(*args):
             response = await call(*args)
@@ -100,7 +100,7 @@ class RetainedJSONReaderTraceTests(SchemaRouteHarness):
             return worker(payload, reservation)
 
         headers = {"X-Resumable": "true", "Idempotency-Key": "retained-observatory-report"}
-        with (patch.object(chat_api, "_call_upstream", observe), patch.object(chat_api, "resumable_store", store),
+        with (patch.object(chat_api, "call_upstream", observe), patch.object(chat_api, "resumable_store", store),
               patch.object(json_encoding, "_size_worker", gated_worker)):
             pending = asyncio.create_task(self.client.post(PATH, json=PROMPT, headers=headers))
             try:

@@ -376,7 +376,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
             with mock.patch.object(translated_catalog, "available_models", return_value=["gemini-test"]), \
-                 mock.patch.object(channel_dispatch, "_dispatch_upstream", side_effect=upstream):
+                 mock.patch.object(channel_dispatch, "dispatch_upstream", side_effect=upstream):
                 for stream in (False, True):
                     for omit in (False, True):
                         with self.subTest(stream=stream, omit=omit):
@@ -416,7 +416,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await started.wait()
                 raise OSError("frontend disappeared")
 
-        with mock.patch.object(chat_api.express_upstream, "chat_completions", side_effect=upstream) as call:
+        with mock.patch.object(channel_dispatch.express_upstream, "chat_completions", side_effect=upstream) as call:
             # B017：断言收窄到实际抛出的 ClientDisconnect（ASGI 断连经中间件归一）
             with self.assertRaises(ClientDisconnect):
                 await asyncio.wait_for(self.asgi(broken_send), 2)
@@ -453,7 +453,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             if message["type"] == "http.response.body" and b'first' in message.get("body", b""):
                 raise OSError("send failed")
 
-        with mock.patch.object(chat_api.express_upstream, "chat_completions", side_effect=upstream):
+        with mock.patch.object(channel_dispatch.express_upstream, "chat_completions", side_effect=upstream):
             # B017：断言收窄到实际抛出的 ClientDisconnect（ASGI 断连经中间件归一）
             with self.assertRaises(ClientDisconnect):
                 await asyncio.wait_for(self.asgi(broken_send, {"x-resumable": "false"}), 2)
@@ -474,7 +474,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
             for path in ("/api/requests", "/api/requests/unknown"):
                 self.assertEqual((await client.get(path)).status_code, 401)
-            with mock.patch.object(chat_api.express_upstream, "chat_completions", side_effect=upstream):
+            with mock.patch.object(channel_dispatch.express_upstream, "chat_completions", side_effect=upstream):
                 response = await client.post("/v1/chat/completions", json=self.payload, headers={**self.headers, "Origin": "https://frontend.test"})
             request_id = response.headers["x-trace-id"]
             # SEC-P3-1：默认同源部署不附 CORS 头；跨源部署（ALLOWED_ORIGINS
@@ -486,7 +486,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                 allow_methods=["*"], allow_headers=["*"],
                 expose_headers=["X-Resume-Id", "X-Resumable-Replay", "X-Trace-Id", "Retry-After"])
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=cors_app), base_url="http://test") as cors_client:
-                with mock.patch.object(chat_api.express_upstream, "chat_completions", side_effect=upstream):
+                with mock.patch.object(channel_dispatch.express_upstream, "chat_completions", side_effect=upstream):
                     cors_response = await cors_client.post("/v1/chat/completions", json=self.payload,
                                                            headers={**self.headers, "Origin": "https://frontend.test"})
             self.assertIn("x-trace-id", cors_response.headers["access-control-expose-headers"].lower())
@@ -515,7 +515,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             if message["type"] == "http.response.start":
                 first_headers.set()
 
-        with mock.patch.object(chat_api.express_upstream, "chat_completions", side_effect=upstream):
+        with mock.patch.object(channel_dispatch.express_upstream, "chat_completions", side_effect=upstream):
             first = asyncio.create_task(self.asgi(send))
             try:
                 await asyncio.wait_for(first_headers.wait(), 2)

@@ -11,7 +11,7 @@ from admission import generation_limiter
 from resumable import ResumableStore
 from routes import chat_api
 from test_parallel_tool_controls import _request
-from test_req_round15_contracts import chunks
+from sse_payloads import chunks
 from test_schema_contract_fidelity import SchemaRouteHarness
 from upstreams import express_sdk
 

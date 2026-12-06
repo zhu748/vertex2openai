@@ -25,7 +25,7 @@ from tool_policy import BUILTIN_SEARCH_NAMES
 from upstreams.cookie_request import build_request_body, _convert_messages_to_contents, classify_tool_traffic
 from upstreams import cookie_proxy
 from upstreams.cookie_response import extract_events
-from upstreams.express_response import _build_chunk_payload
+from upstreams.express_response import build_chunk_payload
 
 MODEL = "gemini-2.5-flash"
 
@@ -301,7 +301,7 @@ class IncompleteNativeCalls(unittest.TestCase):
             response = types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content(
                 role="model", parts=[types.Part(function_call=types.FunctionCall(name="write_file", **fields))]), finish_reason="STOP")])
             for convert in (lambda: process_gemini_response_to_openai_dict(response, MODEL),
-                            lambda: _build_chunk_payload(response, MODEL, "id")):
+                            lambda: build_chunk_payload(response, MODEL, "id")):
                 with self.subTest(fields=fields), self.assertRaises(IncompleteResponseError):
                     convert()
         for fields in ({"willContinue": True}, {"partialArgs": [{"jsonPath": "$.file", "stringValue": "part"}]}):
@@ -315,7 +315,7 @@ class IncompleteNativeCalls(unittest.TestCase):
         response = types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content(
             role="model", parts=[types.Part(function_call=types.FunctionCall(name="status"))]), finish_reason="STOP")])
         completion = process_gemini_response_to_openai_dict(response, MODEL)["choices"][0]["message"]
-        delta = _build_chunk_payload(response, MODEL, "id")["choices"][0]["delta"]
+        delta = build_chunk_payload(response, MODEL, "id")["choices"][0]["delta"]
         for message in (completion, delta):
             self.assertEqual(message["tool_calls"][0]["function"]["arguments"], "{}")
 

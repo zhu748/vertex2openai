@@ -60,8 +60,8 @@ class ReplayHTTPDeliveryTests(unittest.IsolatedAsyncioTestCase):
                     raise OSError("closed connection")
                 await peer.drop()  # allow the application's sole receiver to observe it before send returns
 
-        with patch.object(chat_api, "_call_upstream", side_effect=self.stream_upstream) as openai, \
-                patch.object(native_passthrough, "_passthrough_request", side_effect=self.stream_upstream) as gemini:
+        with patch.object(chat_api, "call_upstream", side_effect=self.stream_upstream) as openai, \
+                patch.object(native_passthrough, "passthrough_request", side_effect=self.stream_upstream) as gemini:
             if failure == "raise":
                 with self.assertRaises(ClientDisconnect):
                     await asyncio.wait_for(peer.run(drop), 2)
@@ -103,7 +103,7 @@ class ReplayHTTPDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 follower_ready.set()
 
         first, follower = self.stream_peer(), self.stream_peer()
-        with patch.object(chat_api, "_call_upstream", side_effect=upstream) as call:
+        with patch.object(chat_api, "call_upstream", side_effect=upstream) as call:
             lost = asyncio.create_task(first.run())
             live = None
             try:
@@ -141,7 +141,7 @@ class ReplayHTTPDeliveryTests(unittest.IsolatedAsyncioTestCase):
                         raise httpx.HTTPStatusError("fixture", request=request, response=httpx.Response(
                             status, request=request, headers=headers))
                     return prepared
-                with patch.object(chat_api, "_call_upstream", side_effect=upstream) as send:
+                with patch.object(chat_api, "call_upstream", side_effect=upstream) as send:
                     for _ in range(2):  # first delivery and a keyed replay
                         peer = Peer("/v1/chat/completions", payload={"model": "gemini-test", "messages": []},
                                     headers=[(b"idempotency-key", f"{status}-{hint}-{raised}".encode())])
@@ -189,7 +189,7 @@ class ReplayHTTPDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats.error_requests, 0)
 
     async def test_poll_at_openai_end_reports_done_but_must_deliver_the_terminal_to_consume(self):
-        with patch.object(chat_api, "_call_upstream", side_effect=self.stream_upstream) as call:
+        with patch.object(chat_api, "call_upstream", side_effect=self.stream_upstream) as call:
             original = self.stream_peer()
             async def lose_final(message):
                 if message["type"] == "http.response.body" and not message.get("more_body"):
@@ -311,9 +311,9 @@ class ReplayHTTPDeliveryTests(unittest.IsolatedAsyncioTestCase):
                         await release.wait()
 
                 with patch.object(resumable, "max_streams", return_value=1), \
-                        patch.object(chat_api, "_call_upstream", side_effect=(
+                        patch.object(chat_api, "call_upstream", side_effect=(
                             self.stream_upstream if route == "openai" else json_upstream)), \
-                        patch.object(native_passthrough, "_passthrough_request", side_effect=self.stream_upstream):
+                        patch.object(native_passthrough, "passthrough_request", side_effect=self.stream_upstream):
                     task = asyncio.create_task(peer.run(parked))
                     try:
                         await asyncio.wait_for(headers.wait(), 1)
@@ -402,7 +402,7 @@ class ReplayHTTPDeliveryTests(unittest.IsolatedAsyncioTestCase):
         return peer
 
     async def test_cargoless_terminal_cursor_cannot_erase_or_restart_lost_send_window(self):
-        with patch.object(chat_api, "_call_upstream", side_effect=self.stream_upstream) as upstream:
+        with patch.object(chat_api, "call_upstream", side_effect=self.stream_upstream) as upstream:
             buf = await self.lose_final_send()
             old = (buf.last_disconnect_monotonic, buf.last_disconnected_at, buf.last_disconnect_grace_seconds)
             for _ in range(2):
@@ -421,7 +421,7 @@ class ReplayHTTPDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         # Native EOF itself signifies a complete delivery; it is not an empty
         # OpenAI cursor that still requires a connected [DONE] frame.
-        with patch.object(native_passthrough, "_passthrough_request", side_effect=self.stream_upstream) as native:
+        with patch.object(native_passthrough, "passthrough_request", side_effect=self.stream_upstream) as native:
             buf = await self.lose_final_send(native=True)
             tail = self.cursor_peer(buf, at_end=True, native=True)
             await tail.run()
@@ -429,7 +429,7 @@ class ReplayHTTPDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(native.call_count, 1)
 
     async def test_parked_empty_cursor_does_not_mask_real_reader_disconnect_or_expired_window(self):
-        with patch.object(chat_api, "_call_upstream", side_effect=self.stream_upstream) as upstream:
+        with patch.object(chat_api, "call_upstream", side_effect=self.stream_upstream) as upstream:
             buf = await self.lose_final_send()
             tail = self.cursor_peer(buf, at_end=True)
             parked, may_send = asyncio.Event(), asyncio.Event()

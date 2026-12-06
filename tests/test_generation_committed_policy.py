@@ -62,7 +62,7 @@ class SavedGenerationPolicyTests(unittest.IsolatedAsyncioTestCase):
             return JSONResponse({"choices": []})
         lease = self.limiter.reserve()
         self.addCleanup(lease.release)
-        with patch.object(self.state, "_write_snapshot", reject), patch.object(chat_api, "_call_upstream", observe):
+        with patch.object(self.state, "_write_snapshot", reject), patch.object(chat_api, "call_upstream", observe):
             task = asyncio.create_task(asyncio.to_thread(self.state.update_settings, self.new))
             try:
                 self.assertTrue(await asyncio.to_thread(writing.wait, 5))
@@ -119,7 +119,7 @@ class SavedGenerationPolicyTests(unittest.IsolatedAsyncioTestCase):
                 await proceed.wait()
                 observations.append(self.retry_state())
             return JSONResponse({"choices": []})
-        with patch.object(chat_api, "_call_upstream", upstream):
+        with patch.object(chat_api, "call_upstream", upstream):
             task = asyncio.create_task(self.post())
             try:
                 await asyncio.wait_for(entered.wait(), 2)

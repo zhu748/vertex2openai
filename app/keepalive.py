@@ -30,6 +30,7 @@ import httpx
 import config as app_config
 from runtime_state import app_state
 from retry_policy import retry_after_seconds
+from logger import log
 
 # 单次保活请求的超时（秒）。
 _REQUEST_TIMEOUT_SECONDS = 30.0
@@ -153,7 +154,7 @@ class KeepAliveService:
 
     async def _run(self, url: str, interval: int, allow_private: bool):
         entry = _wire_target(httpx.URL(url))
-        print(f"💓 [保活] 任务启动：GET {url}，间隔 {interval}s。")
+        log.info(f"[保活] 任务启动：GET {url}，间隔 {interval}s。")
         try:
             # 客户端随任务生命周期创建/关闭：重启（改配置）会换新客户端，
             # 取消时 async with 保证连接池不悬挂。
@@ -188,16 +189,16 @@ class KeepAliveService:
                                         if advised:
                                             self._remember_retry_delay(entry, current, advised)
                                             next_delay = max(interval, advised)
-                                    print(f"💓 [保活] GET {url} -> {response.status_code}")
+                                    log.info(f"[保活] GET {url} -> {response.status_code}")
                                     break
                     except asyncio.CancelledError:
                         raise
                     except Exception as e:
                         # 单次失败（网络抖动/目标临时不可用）只记日志，下一轮照常。
-                        print(f"⚠️ [保活] GET {url} 失败：{type(e).__name__} - {e}")
+                        log.warn(f"[保活] GET {url} 失败：{type(e).__name__} - {e}")
                     await asyncio.sleep(next_delay)
         finally:
-            print("💓 [保活] 任务已停止。")
+            log.info("[保活] 任务已停止。")
 
     async def start(self):
         """按当前配置启动保活任务；未配置 URL / 配置非法时不启动。"""
@@ -212,20 +213,20 @@ class KeepAliveService:
         try:
             url, interval, allow_private = self._current_config()
         except (TypeError, ValueError, OverflowError):
-            print("⚠️ [保活] 间隔配置无效，保活未启动。")
+            log.warn("[保活] 间隔配置无效，保活未启动。")
             return
         if not url:
             # 未配置：静默跳过，不在每次启动时给不使用保活的用户刷日志。
             return
         if not validate_keepalive_url(url, allow_private=allow_private):
             if validate_keepalive_url(url, allow_private=True):
-                print("⚠️ [保活] 目标是私网/环回地址：被劫持的控制台会话可借保活任务探测内网。"
+                log.warn("[保活] 目标是私网/环回地址：被劫持的控制台会话可借保活任务探测内网。"
                       "确属自我保活/内网监控场景时，请在控制台「运行设置」开启 keepalive_allow_private 后重启。")
             else:
-                print("⚠️ [保活] URL 必须是包含主机名的合法 HTTP(S) 地址，保活未启动。")
+                log.warn("[保活] URL 必须是包含主机名的合法 HTTP(S) 地址，保活未启动。")
             return
         if interval < _MIN_INTERVAL_SECONDS:
-            print(f"⚠️ [保活] 间隔 {interval}s 低于下限 {_MIN_INTERVAL_SECONDS}s，保活未启动。")
+            log.warn(f"[保活] 间隔 {interval}s 低于下限 {_MIN_INTERVAL_SECONDS}s，保活未启动。")
             return
         self._task = asyncio.create_task(self._run(url, interval, allow_private), name="keepalive_service")
 

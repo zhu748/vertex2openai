@@ -4,6 +4,7 @@ import re
 from typing import List, Optional, Tuple
 
 from models import OpenAIMessage, message_text, normalize_content_part
+from logger import log
 
 
 def _is_blank_text(text: str) -> bool:
@@ -333,7 +334,7 @@ class PrefillDeduper:
             cut = len(probe) - len(strip_prefill_overlap(pre, probe))
         except Exception as e:
             # 裁剪失败必须保底放行原文。
-            print(f"⚠️ [预填充去重] 重叠裁剪失败（{e}），本段按原文放行。")
+            log.warn(f"[预填充去重] 重叠裁剪失败（{e}），本段按原文放行。")
             cut = 0
         if cut >= end:
             return text[cut - end:]

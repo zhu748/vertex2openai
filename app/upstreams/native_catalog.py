@@ -11,7 +11,6 @@ from catalog_availability import NativeMethods
 from express_endpoint import resolve_express_model_path
 from runtime_state import app_state
 from schema_validation import SchemaValidationError
-from model_catalog import native_catalog_ids as _native_catalog_ids  # noqa: F401
 from model_catalog import search_variant_available
 from native_thinking import rewrite_native_alias
 
@@ -21,7 +20,7 @@ EXPRESS_BASE = app_config.VERTEX_BASE_URL or "https://aiplatform.googleapis.com"
 EXPRESS_API_VERSION = "v1beta1"
 
 
-def _native_model_entry(model_id: str, *, methods: NativeMethods = (
+def native_model_entry(model_id: str, *, methods: NativeMethods = (
         NativeMethods.GENERATE | NativeMethods.COUNT_TOKENS)) -> dict:
     """Gemini 原生 models.list / models.get 共用的目录条目。"""
     lowered = model_id.lower()
@@ -46,7 +45,7 @@ def _native_model_entry(model_id: str, *, methods: NativeMethods = (
     }
 
 
-def _split_model_action(model_action: str) -> tuple[str, str]:
+def split_model_action(model_action: str) -> tuple[str, str]:
     """把 `gemini-3.6-pro:generateContent` 拆成 (model, action)。
 
     模型名本身不含冒号（Gemini 命名规范），第一个冒号即为分隔符。
@@ -61,7 +60,7 @@ def _split_model_action(model_action: str) -> tuple[str, str]:
     return name.strip(), ""
 
 
-def _strip_search_variant(
+def strip_search_variant(
     model: str, action: str, parsed: dict, *, raw: bytes | None = None,
 ) -> tuple[str, bytes | None]:
     """-search 变体的最小改写：返回 (基础模型名, 重组后的请求体或 None)。
@@ -106,7 +105,7 @@ def _variant_field(obj: dict, camel: str, snake: str, *, prefer_snake: bool = Fa
     return camel
 
 
-def _strip_image_size_variant(
+def strip_image_size_variant(
     model: str, action: str, parsed: dict, *, raw: bytes | None = None,
 ) -> tuple[str, bytes | None]:
     """生图分辨率后缀变体的最小改写：返回 (基础模型名, 重组后的请求体或 None)。
@@ -149,7 +148,7 @@ def _strip_image_size_variant(
     return base, rewrite_native_alias(raw, parsed, (gen_key, image_key, size_key))
 
 
-def _resolve_upstream_model_path(model: str, key_project_id: str,
+def resolve_upstream_model_path(model: str, key_project_id: str,
                                  settings: dict | None = None) -> str:
     """复用 Express 通道的 location 钉定规则。
 
@@ -161,7 +160,7 @@ def _resolve_upstream_model_path(model: str, key_project_id: str,
     return resolve_express_model_path(model, settings, key_project_id=key_project_id)
 
 
-def _build_upstream_url(model_path: str, action: str) -> str:
+def build_upstream_url(model_path: str, action: str) -> str:
     """把模型路径拼成上游 URL，规则对齐 google-genai SDK 的 t_model()：
 
     - 裸模型名 → publishers/google/models/{model}（Express 端点格式）；

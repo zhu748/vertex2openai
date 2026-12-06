@@ -2,7 +2,7 @@
 from models import OpenAIMessage
 from prefill import apply_prefill_compat
 from test_parallel_tool_controls import MODES
-from test_req_round15_contracts import content
+from sse_payloads import content
 from test_schema_contract_fidelity import SchemaRouteHarness
 
 

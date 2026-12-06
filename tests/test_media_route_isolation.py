@@ -18,7 +18,8 @@ import message_processing as mp
 from models import OpenAIMessage, OpenAIRequest
 import translated_catalog
 from routes import claude_api
-from test_req_round15_contracts import Round15Harness, content, response
+from response_harness import DualChannelHarness, response
+from sse_payloads import content
 from upstreams import cookie_delivery, cookie_proxy
 
 MODEL = "gemini-2.5-flash"
@@ -68,7 +69,7 @@ class PromptShapeTests(unittest.TestCase):
         self.assertTrue(media_tasks.prompt_needs_media_pool(tool, plain_only=True))
 
 
-class MediaRouteIsolationTests(Round15Harness):
+class MediaRouteIsolationTests(DualChannelHarness):
     async def run_client(self, route, *, image=False):
         parts = [IMAGE] if image else [{"type": "text", "text": "hello"}]
         if route == "count":

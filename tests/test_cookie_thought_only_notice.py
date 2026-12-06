@@ -1,7 +1,7 @@
 """A Studio thought-only reply does not establish why no answer was delivered."""
 from unittest.mock import patch
 
-from test_req_round15_contracts import content
+from sse_payloads import content
 from test_schema_contract_fidelity import MESSAGES, SchemaRouteHarness
 from upstreams import cookie_delivery
 
@@ -38,7 +38,7 @@ class CookieThoughtOnlyNotice(SchemaRouteHarness):
                     with self.subTest(model=model, mode=mode, hidden=hidden):
                         self.reply = [{"thought": True, "text": "private-fixture"}] if hidden else []
                         self.settings.update(native_thinking_mode="off", fake_streaming=mode == "fake")
-                        with patch.object(cookie_delivery, "print", create=True) as log:
+                        with patch.object(cookie_delivery.log, "info") as log:
                             response = await self.client.post("/v1/chat/completions", json={
                                 "model": model, "messages": MESSAGES, "stream": mode != "json"})
                         self.assertEqual(len(self.sent), 1)

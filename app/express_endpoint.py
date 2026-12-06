@@ -3,6 +3,7 @@
 from typing import Any
 
 from runtime_state import app_state
+from logger import log
 
 
 def resolve_express_model_path(base_model_name: str, settings: dict, key_project_id: str = "") -> str:
@@ -23,7 +24,7 @@ def resolve_express_model_path(base_model_name: str, settings: dict, key_project
     legacy_project = app_state.get_project_id() if app_state.get_channel_mode() != "mixed" else ""
     project = (str(key_project_id or "").strip() or legacy_project or "").strip()
     if not project:
-        print(
+        log.warn(
             "⚠️ [上游端点] 已选择钉定 location，但该 Key 没有可用的 Project ID"
             "（请在控制台「通道与凭证」页触发探测或手动填写该 Key 的 Project ID，"
             "也可设环境变量 GOOGLE_PROJECT_ID 兜底），"

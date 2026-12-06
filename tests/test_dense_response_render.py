@@ -132,7 +132,7 @@ class DenseResponseRender(unittest.IsolatedAsyncioTestCase):
             return render(response, content)
 
         with mock.patch.object(app.state, "express_key_manager", None), \
-                mock.patch.object(chat_api, "_call_upstream", return_value=upstream) as call, \
+                mock.patch.object(chat_api, "call_upstream", return_value=upstream) as call, \
                 mock.patch.object(chat_api, "resumable_enabled", return_value=True), \
                 mock.patch.object(chat_api, "resumable_store", store), \
                 mock.patch.object(JSONResponse, "render", observe):

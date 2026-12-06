@@ -8,7 +8,7 @@ from unittest.mock import patch
 import httpx
 
 import streaming
-from upstreams.native_passthrough import _relay_stream
+from upstreams.native_passthrough import relay_stream
 
 
 class StreamReadBudgetTests(unittest.IsolatedAsyncioTestCase):
@@ -96,7 +96,7 @@ class StreamReadBudgetTests(unittest.IsolatedAsyncioTestCase):
             async def aclose(self):
                 closed.append(True)
         upstream = httpx.Response(200, headers={"content-type": "application/json"}, stream=Bytes())
-        response = await _relay_stream(upstream, deadline=101.0)
+        response = await relay_stream(upstream, deadline=101.0)
         try:
             self.assertEqual(await anext(response.body_iterator), first)
             with self.assertRaises(streaming.StreamDeadlineExceeded):
@@ -120,7 +120,7 @@ class StreamReadBudgetTests(unittest.IsolatedAsyncioTestCase):
                         raise httpx.ReadError("transport ended")
                     async def aclose(self):
                         closed.append(True)
-                response = await _relay_stream(httpx.Response(200, stream=Bytes(),
+                response = await relay_stream(httpx.Response(200, stream=Bytes(),
                     headers={"content-type": "text/event-stream"}), keepalive=True, deadline=101.0)
                 try:
                     frames = [f async for f in response.body_iterator if f.startswith(b"data:")]

@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
 
 from models import OpenAIRequest  # noqa: E402
-import upstreams.express_pipeline as api_helpers  # noqa: E402
+from upstreams import express_response  # noqa: E402
 from proxies.protocols import ProxyResolveError, _qs, parse_share_uri_to_outbound  # noqa: E402
 import upstreams.cookie_proxy as cookie_proxy  # noqa: E402
 import upstreams.cookie_request as cookie_request  # noqa: E402
@@ -109,7 +109,7 @@ class ExpressStreamRoleTests(unittest.TestCase):
                 "choices": [{"message": {"role": "assistant", "content": "hello"},
                              "finish_reason": "stop"}],
             }
-            async for frame in api_helpers._chunk_openai_response_dict_for_sse(openai_dict):
+            async for frame in express_response.chunk_openai_response_dict_for_sse(openai_dict):
                 frames.append(frame)
             return frames
         return asyncio.run(collect())

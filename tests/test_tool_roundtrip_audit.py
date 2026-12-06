@@ -18,7 +18,7 @@ from response_validation import IncompleteResponseError
 from upstreams.cookie_native import NativeAssembler
 from upstreams.cookie_request import _convert_messages_to_contents
 from upstreams.cookie_response import extract_events, openai_tool_call
-from upstreams.express_response import ToolCallIndexer, _build_chunk_payload
+from upstreams.express_response import ToolCallIndexer, build_chunk_payload
 
 
 def wire_response(parts):
@@ -293,7 +293,7 @@ class ToolTerminationTests(unittest.TestCase):
                                  claude_reason)
             for indexer in (None, ToolCallIndexer()):
                 with self.subTest(reason=reason, indexer=indexer):
-                    chunk = _build_chunk_payload(response, "m", "id", indexer=indexer)
+                    chunk = build_chunk_payload(response, "m", "id", indexer=indexer)
                     self.assertEqual(chunk["choices"][0]["finish_reason"], expected)
                     state = cp.ClaudeStreamState("m")
                     state.feed_openai_chunk(chunk)
@@ -308,9 +308,9 @@ class ToolTerminationTests(unittest.TestCase):
                 indexer = ToolCallIndexer()
                 first = types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content(parts=[
                     types.Part(function_call=types.FunctionCall(name="lookup", args={}))]))])
-                self.assertIsNone(_build_chunk_payload(first, "m", "id", indexer=indexer)["choices"][0]["finish_reason"])
+                self.assertIsNone(build_chunk_payload(first, "m", "id", indexer=indexer)["choices"][0]["finish_reason"])
                 final = types.GenerateContentResponse(candidates=[types.Candidate(finish_reason=reason)])
-                self.assertEqual(_build_chunk_payload(final, "m", "id", indexer=indexer)["choices"][0]["finish_reason"], expected)
+                self.assertEqual(build_chunk_payload(final, "m", "id", indexer=indexer)["choices"][0]["finish_reason"], expected)
 
 
 if __name__ == "__main__":

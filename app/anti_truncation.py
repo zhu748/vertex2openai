@@ -29,15 +29,10 @@ from response_validation import (
 from tool_arguments import partial_argument_path
 
 
-# 后缀表与别名拆分自 2026-11 P3-2 起住在 model_capabilities（能力档案层，
-# 见其注释）；此处 re-export 保持 `from anti_truncation import SUFFIX_MODES /
-# split_model_alias` 的历史路径与 patch seam。
-from model_capabilities import SUFFIX_MODES, split_model_alias, supports_transport  # noqa: F401
+from model_capabilities import split_model_alias, supports_transport
 from model_catalog import listed_suffixes
 from model_resource import model_id_for_policy
-# Preserve existing imports while new directory consumers use the owning module.
-from model_catalog import catalog_variant_ids, search_variant_available  # noqa: F401
-
+from logger import log
 class TransportSelectionError(ValueError):
     code = 400
 
@@ -115,7 +110,7 @@ def prepare_transport(request, base_model: str, settings: dict, *,
     elif any(t.get("type", "function") != "function" for t in (request.tools or [])):
         reason = "本轮包含内建搜索或非函数工具"
     if reason:
-        print(f"ℹ️ [抗截断] 本轮跳过：{reason}。")
+        log.info(f"ℹ️ [抗截断] 本轮跳过：{reason}。")
         return request, None
 
     names = {(t.get("function") or {}).get("name") for t in (request.tools or [])}
@@ -147,7 +142,7 @@ def prepare_transport(request, base_model: str, settings: dict, *,
                        and not request.tools and not history and supports_argument_stream(base_model))
     transport = TextTransport(name, mode, incremental, frozenset(names),
                               preserve_exact_empty_thought=preserve_exact_empty_thought)
-    print(f"🛡️ [抗截断] {base_model} | {mode} | "
+    log.info(f"[抗截断] {base_model} | {mode} | "
           f"{'真流式支持原生增量参数' if incremental else '完整函数参数还原'}。")
     return request.model_copy(update={"messages": messages,
                                       "tools": [*(request.tools or []), tool],

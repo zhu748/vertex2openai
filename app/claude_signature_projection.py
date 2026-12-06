@@ -26,24 +26,24 @@ def _scope(metadata):
     if not isinstance(uid, str) or len(uid) > 1024:
         return None
     try:
-        return origins._hash(b"claude-user-v1", uid.encode())
+        return origins.hash(b"claude-user-v1", uid.encode())
     except UnicodeError:
         return None
 
 
-_MAX_PUBLIC_TEXT_BLOCKS = origins._MAX_BLOCKS
+_MAX_PUBLIC_TEXT_BLOCKS = origins.MAX_BLOCKS
 _LENGTH_BYTES = 4
 _PUBLIC_FINISH = {"tool_calls": "tool_use", "length": "max_tokens", "content_filter": "refusal"}
 
 
 def _batch_key(scope, slots, shape, *, disabled=False):
     domain = b"claude-off-v1" if disabled else b"claude-omit-v1"
-    return origins._hash(domain, scope, shape, *slots)
+    return origins.hash(domain, scope, shape, *slots)
 
 
 def _shape_field(hasher, piece):
     size, digest = piece
-    origins._feed_field(hasher, size.to_bytes(4, "big") + digest)
+    origins.feed_field(hasher, size.to_bytes(4, "big") + digest)
 
 
 def _request_shape(message):
@@ -53,11 +53,11 @@ def _request_shape(message):
     ordinary = google_metadata(message).get("ordinary_parts", [])
     if not isinstance(ordinary, list) or len(ordinary) > _MAX_PUBLIC_TEXT_BLOCKS:
         return None
-    shape = origins._digest(b"claude-shape-v1")
+    shape = origins.digest(b"claude-shape-v1")
     for part in ordinary:
         if not isinstance(part, dict) or part.get("kind") != "text" or not isinstance(part.get("text"), str):
             return None
-        piece = origins._visible_field(part["text"])
+        piece = origins.visible_field(part["text"])
         if piece[0] < 0:
             return None
         _shape_field(shape, piece)
@@ -72,7 +72,7 @@ def _unpack_slot(data, count, slot):
             return None
         size = int.from_bytes(data[offset:offset + _LENGTH_BYTES], "big")
         offset += _LENGTH_BYTES
-        if size > origins._MAX_SIGNATURE_BYTES or offset + size > len(data):
+        if size > origins.MAX_SIGNATURE_BYTES or offset + size > len(data):
             return None
         if i == slot:
             item = data[offset:offset + size]
@@ -119,7 +119,7 @@ def omitted_signature_record(message, index):
 
 class OmittedClaudeProjection:
     """Staging area owned by a single actual public response."""
-    max_encoded_signature = origins._MAX_ENCODED_SIGNATURE
+    max_encoded_signature = origins.MAX_ENCODED_SIGNATURE
 
     def __init__(self, prefix, metadata, *, disabled=False):
         self.scope = _scope(metadata)
@@ -127,7 +127,7 @@ class OmittedClaudeProjection:
         self.disabled = disabled
         self.text = origins.VisibleText()
         self._text_block = None
-        self._shape = origins._digest(b"claude-shape-v1")
+        self._shape = origins.digest(b"claude-shape-v1")
         self._blocks = 0
         self._proof = None
         self._withheld = False
@@ -138,8 +138,8 @@ class OmittedClaudeProjection:
         self._ordered_count = None
         # Per-call base64 tail padding is charged in addition to the raw
         # batch bound; decoded bytes are independently checked at prepare.
-        self._remaining_encoded = ((origins._MAX_BATCH_SIGNATURE_BYTES + 2) // 3
-                                   + origins._MAX_CALLS - 1) * 4
+        self._remaining_encoded = ((origins.MAX_BATCH_SIGNATURE_BYTES + 2) // 3
+                                   + origins.MAX_CALLS - 1) * 4
 
     def discard(self):
         self.prefix = self._proof = None
@@ -175,12 +175,12 @@ class OmittedClaudeProjection:
                 self.discard()
                 return
             count = len(order) - len(ordinary)
-            if (not 0 <= count <= origins._MAX_CALLS
+            if (not 0 <= count <= origins.MAX_CALLS
                     or self._ordered_count is not None and self._ordered_count != count):
                 self.discard()
                 return
             self._ordered_count = count
-        if not origins._plain_metadata(value, count):
+        if not origins.plain_metadata(value, count):
             self._plain_topology = False
             self.withhold()
 
@@ -261,18 +261,18 @@ class OmittedClaudeProjection:
             self.withhold()
         tags, signatures, seen = [], [], set()
         size, text = self.text.result()
-        budget = origins._Budget()
-        remaining_sig = origins._MAX_BATCH_SIGNATURE_BYTES
+        budget = origins.Budget()
+        remaining_sig = origins.MAX_BATCH_SIGNATURE_BYTES
         try:
             budget.consume(size)
             for ident, name, arguments, source in calls:
                 if (not isinstance(ident, str) or not ident or ident in seen
-                        or len(tags) >= origins._MAX_CALLS):
+                        or len(tags) >= origins.MAX_CALLS):
                     raise ValueError
                 payload = {"id": ident, "function": {"name": name, "arguments": arguments}}
                 if terminal_fence and not origins.is_complete_terminal_call(payload, len(tags)):
                     raise ValueError
-                tags.append(origins._call_tag(payload, budget))
+                tags.append(origins.call_tag(payload, budget))
                 seen.add(ident)
                 if not self._withheld:
                     signature = self._signature(google_metadata(source).get("thought_signature"), remaining_sig)
@@ -289,11 +289,11 @@ class OmittedClaudeProjection:
             return
         # A wholly unsigned accepted generation still records actual topology,
         # including the absence of any signature, to detect later collisions.
-        prefix = origins._step_prefix(self.prefix, text, b"")
+        prefix = origins.step_prefix(self.prefix, text, b"")
         if self._text_block is not None:
             _shape_field(self._shape, self._text_block.result())
             self._text_block = None
-        key = _batch_key(self.scope, origins._slot_keys(prefix, tags), self._shape.digest(), disabled=self.disabled)
+        key = _batch_key(self.scope, origins.slot_keys(prefix, tags), self._shape.digest(), disabled=self.disabled)
         proof = (None if self._withheld else
                  b"".join(len(signature).to_bytes(_LENGTH_BYTES, "big") + signature for signature in signatures))
         self._proof = key, proof
@@ -307,7 +307,7 @@ class OmittedClaudeProjection:
             signature = base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError):
             return None
-        if (not signature or len(signature) > min(remaining, origins._MAX_SIGNATURE_BYTES)
+        if (not signature or len(signature) > min(remaining, origins.MAX_SIGNATURE_BYTES)
                 or signature in SKIP_VALIDATOR_SENTINELS or base64.b64encode(signature).decode() != encoded):
             return None
         return signature

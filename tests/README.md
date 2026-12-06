@@ -14,7 +14,7 @@
 | 凭证、状态与缓存 | `test_multi_credentials.py`、`test_effective_settings_cache.py`、`test_persistence_and_media_integrity.py` | 热更新、版本冲突、落盘回滚、配置快照与缓存失效 |
 | 代理与连接池 | `test_proxy*.py`、`test_native_proxy_relays.py`、`test_capability_and_pool_lifecycle.py` | 出口切换、协议转换、客户端复用、租约与关闭 |
 | 控制台与鉴权 | `test_console_routes.py`、`test_console_usability.py`、`test_security*.py` | 设置校验、会话、CSRF、凭证导出与页面接口 |
-| 模块依赖与工程约束 | `test_architecture.py`、`test_qua_round18_contracts.py` | 反向依赖、导入环、公共契约和检查脚本 |
+| 模块依赖与工程约束 | `test_architecture.py`、`test_engineering_contracts.py` | 反向依赖、导入环、公共契约和检查脚本 |
 
 完整离线检查：
 

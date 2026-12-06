@@ -68,7 +68,7 @@ class OpenAIStreamSetupReceiptTests(unittest.IsolatedAsyncioTestCase):
         async def seen(message):
             if message["type"] == "http.response.start":
                 headers_sent.set()
-        with patch.object(chat_api, "_call_upstream", side_effect=upstream) as call:
+        with patch.object(chat_api, "call_upstream", side_effect=upstream) as call:
             first = asyncio.create_task(leader.run())
             await asyncio.wait_for(fetched.wait(), 1)
             later = asyncio.create_task(follower.run(seen))
@@ -104,7 +104,7 @@ class OpenAIStreamSetupReceiptTests(unittest.IsolatedAsyncioTestCase):
             if message["type"] == "http.response.body":
                 ready.set()
         with patch.object(chat_api, "SETUP_FAST_WINDOW_SECONDS", 0), \
-                patch.object(chat_api, "_call_upstream", side_effect=pending) as call:
+                patch.object(chat_api, "call_upstream", side_effect=pending) as call:
             a = asyncio.create_task(lost.run(started))
             b = None
             try:
@@ -142,7 +142,7 @@ class OpenAIStreamSetupReceiptTests(unittest.IsolatedAsyncioTestCase):
                             raise asyncio.CancelledError
                 async def success():
                     yield DONE_FRAME
-                with patch.object(chat_api, "_call_upstream", side_effect=[
+                with patch.object(chat_api, "call_upstream", side_effect=[
                     JSONResponse(ERROR, status_code=429, headers={"Retry-After": "5"}),
                     StreamingResponse(success())]) as call:
                     if mode in {"raise", "cancel"}:
@@ -167,7 +167,7 @@ class OpenAIStreamSetupReceiptTests(unittest.IsolatedAsyncioTestCase):
             if message["type"] == "http.response.body":
                 await failed.drop()
         with patch.object(resumable, "disconnect_grace_seconds", return_value=0), \
-                patch.object(chat_api, "_call_upstream", return_value=JSONResponse(
+                patch.object(chat_api, "call_upstream", return_value=JSONResponse(
                     ERROR, status_code=429, headers={"retry-after": "5"})) as call:
             await failed.run(lose)
             old, = self.store._buffers.values()
@@ -187,7 +187,7 @@ class OpenAIStreamSetupReceiptTests(unittest.IsolatedAsyncioTestCase):
                                        (b'{"choices":[]}', 200, "", 502)):
             with self.subTest(code=code):
                 await self.store.aclose()
-                with patch.object(chat_api, "_call_upstream", return_value=Response(
+                with patch.object(chat_api, "call_upstream", return_value=Response(
                         raw, status_code=code, headers={"Retry-After": hint})) as call:
                     for _ in range(2):
                         peer = await self.sent(key)
@@ -203,7 +203,7 @@ class OpenAIStreamSetupReceiptTests(unittest.IsolatedAsyncioTestCase):
         req = httpx.Request("POST", "http://test/stub")
         err = httpx.HTTPStatusError("busy", request=req, response=httpx.Response(503, headers={"Retry-After": "8"}))
         key = [(b"idempotency-key", b"raised")]
-        with patch.object(chat_api, "_call_upstream", side_effect=err) as call:
+        with patch.object(chat_api, "call_upstream", side_effect=err) as call:
             for _ in range(2):
                 peer = await self.sent(key)
                 self.assertEqual(peer.messages[0]["status"], 503)

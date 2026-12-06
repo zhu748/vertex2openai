@@ -25,7 +25,7 @@ from logger import SSELogger
 from models import OpenAIMessage, OpenAIRequest
 from pydantic import ValidationError
 from response_validation import IncompleteResponseError
-from routes import console, gemini_native
+from routes import console
 from upstreams import native_passthrough
 from upstreams import cookie_delivery, cookie_proxy, cookie_request, express_sdk
 from PIL import Image
@@ -230,7 +230,7 @@ class NativeJSONTests(unittest.IsolatedAsyncioTestCase):
                            {"candidates": [{"index": 0, "finishReason": "STOP"}]}], ensure_ascii=False).encode()
         upstream = self.upstream([body[i:i+1] for i in range(len(body))])
         guard = FirstReplyGuard("gemini-3.6-flash")
-        result = b"".join([chunk async for chunk in gemini_native._native_json_chunks(upstream, guard)])
+        result = b"".join([chunk async for chunk in native_passthrough.native_json_chunks(upstream, guard)])
         self.assertEqual(result, body)
         self.assertTrue(guard.ready)
         await upstream.aclose()
@@ -242,14 +242,14 @@ class NativeJSONTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(tail=tail):
                 upstream = self.upstream([prefix, tail])
                 guard = FirstReplyGuard("gemini-3.6-flash")
-                with self.assertRaises((IncompleteResponseError, gemini_native.NativeStreamError)):
-                    _ = [chunk async for chunk in gemini_native._native_json_chunks(upstream, guard)]
+                with self.assertRaises((IncompleteResponseError, native_passthrough.NativeStreamError)):
+                    _ = [chunk async for chunk in native_passthrough.native_json_chunks(upstream, guard)]
                 self.assertTrue(guard.ready)
                 await upstream.aclose()
 
     async def test_json_validation_remains_active_with_first_reply_timeout_off(self):
         upstream = self.upstream([b'[{"candidates":[{"content":{"parts":[{"text":"reply"}]}}]}'])
-        response = await gemini_native._relay_stream(upstream)
+        response = await native_passthrough.relay_stream(upstream)
         with self.assertRaises(IncompleteResponseError):
             _ = [chunk async for chunk in response.body_iterator]
         await response.aclose()
@@ -264,12 +264,12 @@ class NativeJSONTests(unittest.IsolatedAsyncioTestCase):
                                   {"key": "offline", "project_id": "", "proxies": ["direct"]})
         request = SimpleNamespace(is_disconnected=mock.AsyncMock(return_value=False),
             app=SimpleNamespace(state=SimpleNamespace(express_key_manager=manager)))
-        with mock.patch.object(native_passthrough, "_passthrough_once", mock.AsyncMock(return_value=upstream)), \
+        with mock.patch.object(native_passthrough, "passthrough_once", mock.AsyncMock(return_value=upstream)), \
              mock.patch.object(native_passthrough, "passthrough_client_pool",
                                SimpleNamespace(get=lambda *args: None)), \
              mock.patch.object(runtime_state.app_state, "get_settings", return_value=
                                dict(config.DEFAULT_SETTINGS, express_location="", retry_max=0)):
-            response = await gemini_native._passthrough_request(
+            response = await native_passthrough.passthrough_request(
                 request, "gemini-3.6-flash", "streamGenerateContent", "", b"{}")
             try:
                 self.assertEqual(response.status_code, 200)

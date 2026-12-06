@@ -105,7 +105,7 @@ class JsonFramingTests(unittest.IsolatedAsyncioTestCase):
         for escaped in (True, False):
             body = ")]}'\n" + json.dumps([obj, {"text": "尾"}], ensure_ascii=escaped)
             with self.subTest(escaped=escaped):
-                cursor = cookie_response.CompleteTextObjectCursor(body, limit=48000)
+                cursor = cookie_response.CompleteTextObjectCursor(body)
                 self.assertEqual([cursor.next_object(), cursor.next_object(), cursor.next_object()],
                                  [obj, {"text": "尾"}, None])
                 with self.assertRaises(IncompleteResponseError):
@@ -132,7 +132,7 @@ class JsonFramingTests(unittest.IsolatedAsyncioTestCase):
 
         gen = SimpleNamespace(strip_thoughts=False, request_obj=SimpleNamespace(response_format=None))
         with mock.patch.object(cookie_delivery, "CompleteTextObjectCursor", Cursor):
-            result = await cookie_delivery._collect_whole_body(gen, "", None)
+            result = await cookie_delivery._collect_whole_body(gen.request_obj, gen.strip_thoughts, "", None)
         self.assertEqual(result.full_text, "okok")
         self.assertEqual(refs_at_pull, [(), (False,), (False, False)])
 
@@ -152,7 +152,7 @@ class JsonFramingTests(unittest.IsolatedAsyncioTestCase):
                 request = SimpleNamespace(is_disconnected=mock.AsyncMock(return_value=False))
                 obj = OpenAIRequest(model="gemini-3.1-flash-image", messages=[])
                 with mock.patch.object(cookie_delivery, "open_upstream_client", client):
-                    result = await cookie_proxy._collect_full_response(
+                    result = await cookie_delivery.collect_full_response(
                         "p", obj.model, obj, "SAPISID=test", {}, 0, 0, 0, request)
                 self.assertEqual((result["kind"], result["code"], result["message"]),
                                  ("error", 400, "first error"))
@@ -187,7 +187,7 @@ class JsonFramingTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(cookie_proxy, "_get_cookie_string", return_value="SAPISID=test"),
             mock.patch.object(app_state, "get_setting", side_effect=lambda key, default=None: default),
         ):
-            result = await cookie_proxy._collect_full_response("p", obj.model, obj, "SAPISID=test", {}, 0, 0, 0, request)
+            result = await cookie_delivery.collect_full_response("p", obj.model, obj, "SAPISID=test", {}, 0, 0, 0, request)
         self.assertEqual(result["kind"], "error")
         self.assertEqual(result["code"], 502)
         self.assertEqual(stats.success_requests, 0)

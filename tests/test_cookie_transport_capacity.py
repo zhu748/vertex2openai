@@ -69,8 +69,8 @@ def test_evicted_old_capacity_is_kept_alive_through_physical_lease_release():
         second = SimpleNamespace(aclose=AsyncMock())
         with (patch.object(impersonate.app_state, "get_committed_settings", side_effect=lambda *keys: settings.copy()),
               patch.object(impersonate, "_UPSTREAM_POOL_MAX", 1),
-              patch.object(impersonate, "_closer", closer),
-              patch.object(client_pool, "_closer", closer),
+              patch.object(impersonate, "closer", closer),
+              patch.object(client_pool, "closer", closer),
               patch.object(client_pool, "_GRACE_CLOSE_SECONDS", 0.005)):
             try:
                 assert pool.get({}, lambda _kw, _shape: first, usage=usage) is first

@@ -1,7 +1,7 @@
 """An empty signed Gemini thought must remain a thought in translated history."""
 import base64
 
-from test_req_round15_contracts import chunks
+from sse_payloads import chunks
 from test_responses_api import MODEL, assistant, continuation, event_list, request, signature
 import test_responses_outcomes
 from test_schema_contract_fidelity import SchemaRouteHarness

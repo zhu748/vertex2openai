@@ -10,7 +10,7 @@ import channel_dispatch as dispatch
 from admission import ManagedStreamingResponse
 from streaming import DONE_FRAME, HEARTBEAT_FRAME
 from test_parallel_tool_controls import _request
-from test_req_round15_contracts import chunks
+from sse_payloads import chunks
 from test_schema_contract_fidelity import SchemaRouteHarness
 from upstreams import cookie_delivery
 
@@ -97,8 +97,8 @@ class SignedFailoverTests(SchemaRouteHarness):
 
         closed = AsyncMock()
         primary = ManagedStreamingResponse(body(), cleanup=closed)
-        with patch.object(dispatch, "_try_channel_fallback", new=AsyncMock(return_value=alternate)) as retry:
-            response = [f async for f in dispatch._stream_with_fallback_frames(
+        with patch.object(dispatch, "try_channel_fallback", new=AsyncMock(return_value=alternate)) as retry:
+            response = [f async for f in dispatch.stream_with_fallback_frames(
                 primary, None, None, "express", "cookie", time.monotonic() + 5)]
         closed.assert_awaited_once()
         return response, retry.await_count

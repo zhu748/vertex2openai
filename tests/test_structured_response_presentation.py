@@ -8,11 +8,12 @@ import httpx
 from google.genai import types
 
 from claude_protocol import anthropic_to_openai_request, openai_completion_to_anthropic
-from test_req_round15_contracts import MODEL, Round15Harness, SAFETY_RATINGS, content, request, response
+from response_harness import MODEL, DualChannelHarness, SAFETY_RATINGS, request, response
+from sse_payloads import content
 from upstreams import cookie_delivery, cookie_proxy
 
 
-class StructuredPresentationTests(Round15Harness):
+class StructuredPresentationTests(DualChannelHarness):
     raw_text = '{"a":1}'
 
     async def test_express_normal_fake_and_true_stream(self):

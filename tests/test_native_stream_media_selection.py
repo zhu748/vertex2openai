@@ -135,7 +135,7 @@ class NativeStreamMediaSelection(NativeSDKHarness):
             with self.subTest(media=media):
                 physical = CountedBody(chunks)
                 provider = httpx.Response(200, headers=[(b"content-type", media)], stream=physical)
-                result = await native._relay_stream(provider)
+                result = await native.relay_stream(provider)
                 try:
                     self.assertEqual(b"".join([part async for part in result.body_iterator]), b"".join(chunks))
                 finally:

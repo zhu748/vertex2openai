@@ -46,6 +46,7 @@ from retry_policy import bounded_sse_advisory
 from json_encoding import json_size_offloop
 from signature_origin import RetainedChatOrigins
 from upstream_errors import google_status_detail
+from logger import log
 
 # 终止帧：与 OpenAI 流一致，客户端见到它即可判定「本轮完整结束」
 # DONE_FRAME 由 streaming 统一导出（上方 import），此处不再重复定义。
@@ -1352,7 +1353,7 @@ async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any], *
                 # 注释帧（旧心跳等）不是事件：不进缓冲、不占序号，保持 id == 下标
                 now = time.monotonic()
                 if now >= next_wait_log:
-                    print(f"⏳ [上游等待] {buf.id}：已运行 {now - buf.started_monotonic:.0f} 秒，"
+                    log.info(f"[上游等待] {buf.id}：已运行 {now - buf.started_monotonic:.0f} 秒，"
                           f"距上次数据 {now - last_data_at:.0f} 秒，累计 {buf.next_seq} 个事件；"
                           "心跳仅表示连接保活，仍在等待上游数据或错误响应。")
                     next_wait_log = now + 60
@@ -1429,7 +1430,7 @@ async def sse_from_buffer(buf: ResumableBuffer, start_seq: int = 0, *,
                           render_frame: Callable[[str], str | bytes] | None = None) -> AsyncIterator[str | bytes]:
     """Deliver retained SSE from a sequence, optionally rendering it for this reader only."""
     if start_seq > 0:
-        print(f"↩️ [续传] {buf.id} 从事件 #{start_seq} 续传（缓冲区已有 {buf.next_seq} 个事件）。")
+        log.info(f"[续传] {buf.id} 从事件 #{start_seq} 续传（缓冲区已有 {buf.next_seq} 个事件）。")
     yield heartbeat_frame
     events = with_heartbeats(buf.iter_from(start_seq))
     try:

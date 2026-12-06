@@ -1,10 +1,10 @@
-"""第十八轮（收尾轮）契约测试：QUA 域 7 项 + 环境变量集中层。
+"""工程契约测试：合并重放、签名登记、错误形态、日志门面、print 基线 + 环境变量集中层（原「第十八轮 QUA 域」）。
 
 覆盖 2026-11 全面审查收尾轮的行为保持型收敛：
 - QUA-P2-1  request_errors 三协议分派单点化（形状对齐旧三函数）
 - QUA-P2-2  register_call_signature 三态写入单点
 - QUA-P2-3  merge_by_order 交错重组（重放/去重/越界/两通道兜底顺序）
-- QUA-P2-4  estimate_text_tokens 统一到 usage 单实现（向上取整 + 下限 1）
+- QUA-P2-4  token 估算统一到 usage 单实现（向上取整）
 - QUA-P2-7  config 环境读取集中层（布尔口径/数值容错/STATE_DIR 单点）
 - QUA-P2-10 log 门面复用推流管线（级别前缀）
 - print 基线闸的计数口径（注释/字符串不计）
@@ -22,7 +22,6 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 
 import config as app_config
-from claude_protocol import estimate_text_tokens
 from request_errors import (
     generation_protocol,
     body_too_large_response,
@@ -106,17 +105,8 @@ class RegisterCallSignatureContracts(unittest.TestCase):
 
 
 class EstimateTextTokensContracts(unittest.TestCase):
-    """QUA-P2-4：CJK token 估算统一到 usage 单实现。"""
+    """QUA-P2-4：CJK token 估算统一到 usage 单实现（estimate_token_count）。"""
 
-    def test_unified_formula(self):
-        self.assertEqual(estimate_text_tokens(""), 0)
-        self.assertEqual(estimate_text_tokens("ABCD"), 1)          # 4 ASCII / 4
-        self.assertEqual(estimate_text_tokens("你好"), 2)          # 2 CJK = 2
-        # 非 CJK 部分向上取整：5 字符 = 2（旧银行家舍入会给 1，两口径分叉点）
-        self.assertEqual(estimate_text_tokens("ABCDE"), 2)
-        self.assertEqual(estimate_text_tokens("ABCDE"), estimate_token_count("ABCDE"))
-        # 下限 1 语义保留在本层
-        self.assertEqual(estimate_text_tokens("A"), 1)
 
     def test_windowed_counts_preserve_ranges_and_global_rounding(self):
         edges = "\u2e7f\u2e80\u9fff\ua000\uabff\uac00\ud7af\ud7b0\uf8ff\uf900\ufaff\ufb00\uff00\uffef\ufff0"
@@ -148,7 +138,7 @@ class EstimateTextTokensContracts(unittest.TestCase):
             text = unit * 100_000
             tracemalloc.start()
             try:
-                self.assertEqual(estimate_text_tokens(text), expected)
+                self.assertEqual(estimate_token_count(text), expected)
                 _, peak = tracemalloc.get_traced_memory()
             finally:
                 tracemalloc.stop()

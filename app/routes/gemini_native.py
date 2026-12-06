@@ -43,10 +43,12 @@ Key 霸占）；Cookie 桥接不支持的操作在有 Key 时回退 Key 透传�
 
 import time
 import json
+from dataclasses import dataclass
 from typing import Callable
 from urllib.parse import parse_qs, quote
 
 from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse
 from fastapi.responses import Response
 from starlette.requests import ClientDisconnect
 
@@ -56,8 +58,7 @@ from catalog_availability import CatalogAvailability, NativeMethods
 from catalog_pagination import CatalogPageError, gemini_model_page
 from protocol_errors import NativeAPIError as NativeAPIError, google_error_body, native_error as _native_error
 from express_fingerprint import sdk_label
-from native_sdk_view import escape_sdk_json
-from logger import stats
+from logger import log, stats
 from native_thinking import forced_native_generation, native_generation_fields, rewrite_native_generation
 from model_loader import get_express_models
 from retry_policy import note_retry_deadline
@@ -81,43 +82,25 @@ _SUPPORTED_ACTIONS = {"generateContent", "streamGenerateContent", "countTokens",
 MAX_NATIVE_BODY_BYTES = MAX_GENERATION_BODY_BYTES  # QUA-P3-1：单一来源别名
 
 # ============================================================
-# 兼容 re-export（QUA-P2-9 拆分后测试 patch seam 的稳定面）
+# 透传依赖：目录 / 变体 / URL 层在 upstreams/native_catalog.py，
+# 透传编排引擎在 upstreams/native_passthrough.py；本模块只保留鉴权、
+# 端点装配与 models 路由。
 # ============================================================
-# 目录 / 变体 / URL 层与透传编排引擎已分别迁至 upstreams/native_catalog.py
-# 与 upstreams/native_passthrough.py；本模块保留鉴权、端点装配与 models
-# 路由。经 patch.object(gemini_native, ...) 重绑模块属性、或直接调用
-# gemini_native._xxx 的既有测试/脚本不受影响（引擎内部相互调用已指向
-# 新模块全局——对引擎内部行为的 patch 需打到对应新模块上）。
-from upstreams.native_catalog import (  # noqa: F401
-    EXPRESS_API_VERSION,
-    EXPRESS_BASE,
-    _build_upstream_url,
-    _native_catalog_ids,
-    _native_model_entry,
-    _resolve_upstream_model_path,
-    _split_model_action,
-    _strip_image_size_variant,
-    _strip_search_variant,
+from model_catalog import native_catalog_ids
+from native_sdk_view import escape_sdk_json, sdk_native_data_only_view
+from upstreams.native_catalog import (
+    native_model_entry,
+    split_model_action,
+    strip_image_size_variant,
+    strip_search_variant,
 )
-from upstreams.native_passthrough import (  # noqa: F401
+from upstreams.native_passthrough import (
     native_expects_one_candidate,
     native_replay_fingerprint,
     native_setup_error_body,
-    NativeStreamError,
-    _NativeStreamState,
-    _close_upstream,
-    _log_native_usage,
-    _native_body_usage,
-    _native_json_chunks,
-    _native_sse_frames,
-    _passthrough_once,
-    _passthrough_request,
-    _passthrough_request_impl,
-    _relay_stream,
-    _resumable_native,
-    _sdk_native_data_only_view,
+    passthrough_request,
+    resumable_native,
 )
-from upstreams.native_passthrough import _UPSTREAM_TIMEOUT  # noqa: F401
 
 
 async def _run_direct(request: Request, operation, *, watch_peer: bool = True,
@@ -159,7 +142,7 @@ def _python_sdk_error_first(request: Request) -> bool:
     label = sdk_label()
     return (any(label in request.headers.get(name, "").split()
                 for name in ("x-goog-api-client", "user-agent"))
-            or _sdk_native_data_only_view(request, usage_labels_only=True))
+            or sdk_native_data_only_view(request, usage_labels_only=True))
 
 
 async def _run_express_sse(request: Request, operation: Callable) -> Response:
@@ -197,7 +180,7 @@ async def _run_express_sse(request: Request, operation: Callable) -> Response:
     # Only the slow path emits this JSON inside SSE; a fast HTTP error stays raw.
     def stream_error(result):
         body = error_body(result)
-        return escape_sdk_json(body) if _sdk_native_data_only_view(request) else body
+        return escape_sdk_json(body) if sdk_native_data_only_view(request) else body
 
     return await prepare_sse(execute, request, stream_error, stats.add_error,
                              error_first=_python_sdk_error_first(request), setup_deadline_message=setup_deadline_message,
@@ -211,10 +194,10 @@ def _prepare_native_search_alias(model_id: str, action: str, parsed: dict,
     base_probe = model_id[: -len("-search")]
     if not search_variant_available(base_probe):
         raise SchemaValidationError(f"模型 {base_probe} 不支持 -search 变体（仅 Gemini 文本模型支持）。")
-    model_id, rebuilt = _strip_search_variant(model_id, action, parsed, raw=raw_body)
+    model_id, rebuilt = strip_search_variant(model_id, action, parsed, raw=raw_body)
     if rebuilt is None:
         return model_id, raw_body
-    print(f"🔎 [Gemini 透传] {model_id} | -search 变体：已注入 google_search 工具"
+    log.info(f"[Gemini 透传] {model_id} | -search 变体：已注入 google_search 工具"
           "（body 最小重组；普通模型仍字节级透传）。")
     return model_id, rebuilt
 
@@ -250,210 +233,261 @@ def _usage_tail_request(body: dict) -> bool:
     return not counts or (len(counts) == 1 and type(counts[0]) is int and counts[0] == 1)
 
 
-def _passthrough_endpoint():
-    """为 /v1beta 与 /v1 两个前缀注册同一个透传处理。
+async def passthrough_endpoint(model_action: str, request: Request,
+                              _auth: str = Depends(get_gemini_auth)):
+    """Gemini 原生透传处理，同一个函数注册到 /v1beta 与 /v1 两个前缀。
 
     注：POST /v1/models/{model}:generateContent 与 OpenAI 端点的
     GET /v1/models 不冲突（方法与路径均不同）；而 Gemini 原生的
     GET /v1/models 模型列表**只注册 /v1beta 前缀**——/v1/models 是
     OpenAI 生态的既有格式，不能破坏。
     """
+    checked = await _validate_native_request(model_action, request)
+    if isinstance(checked, JSONResponse):
+        return checked
+    model, action, raw_body, parsed = checked
+    del checked  # 元组会延长解析树的生命周期；派发前必须释放（见 native_request_lifetime 测试）
 
-    async def endpoint(model_action: str, request: Request,
-                       _auth: str = Depends(get_gemini_auth)):
-        model, action = _split_model_action(model_action)
-        if not model:
-            return _native_error(400, "模型名不能为空。")
-        # 路径归一化逃逸加固（2026-11 S-1）：本端点对模型段是全路径透传，
-        # httpx 会做路径归一化——模型名里的 ../ 或 ./ 分段会让持 Key 用户
-        # 把请求逃逸到 aiplatform.googleapis.com 的其他资源路径。显式拒绝
-        # 点分段；服务端自生成的 location 钉定路径不受影响。
-        if any(segment in ("", ".", "..") for segment in model.split("/")):
-            return _native_error(
-                400, "模型名不能包含点分段（./ 或 ../）或空路径段。"
-            )
-        if action not in _SUPPORTED_ACTIONS:
-            return _native_error(
-                404,
-                f"Unsupported method :{action or '(empty)'}。支持的操作："
-                + ", ".join(sorted(_SUPPORTED_ACTIONS)) + "。",
-                status_detail="NOT_FOUND",
-            )
+    prepared = await _prepare_native_call(request, _auth, model, action, raw_body, parsed)
+    if not isinstance(prepared, _NativeCall):
+        return prepared
+    call = prepared
+    bridged = await _maybe_bridge_cookie(request, call, parsed)
+    if bridged is not None:
+        return bridged
 
-        # body 校验必须是合法 JSON 对象（Gemini 请求全是 JSON 对象），
-        # 但**转发原始字节**而不是解析重组——客户端的 SDK 把 body 序列化
-        # 成什么样（分隔符、键序、空白），上游收到的就是什么样，与
-        # “客户端直连 Google”的形态完全一致（反代最忌讳的就是重组后的
-        # body 与自称的 SDK 形态对不上号）。
-        # 体积上限：解析、指纹、重试全程持有原始 bytes，不设限等于允许
-        # 认证后的内存放大（32MiB 远大于任何正常请求，含数张 4K 图）。
-        declared_length = request.headers.get("content-length", "")
-        if declared_body_exceeds(declared_length, MAX_NATIVE_BODY_BYTES):
-            return _native_error(413, f"请求体超过 {MAX_NATIVE_BODY_BYTES // (1024 * 1024)}MiB 上限。")
-        raw_body = await request.body()
-        if len(raw_body) > MAX_NATIVE_BODY_BYTES:
-            return _native_error(413, f"请求体超过 {MAX_NATIVE_BODY_BYTES // (1024 * 1024)}MiB 上限。")
+    if call.is_stream and not call.explicit and hasattr(request, "scope"):
+        state = request.scope.setdefault("state", {})
+        state["native_single_candidate"] = native_expects_one_candidate(parsed)
+        state["native_usage_tail"] = _usage_tail_request(parsed)
+    # Express dispatch and its retries use the final wire bytes.
+    # The original-input replay call.fingerprint is already computed.
+    parsed = None
+    track_configure(model=call.requested_model, protocol="gemini", channel="express", stream=call.is_stream,
+                    mode="stream" if call.is_stream else "json")
+    if not call.explicit:
+        log.info(f"[Gemini 透传] {call.model}:{call.action} | {'流式' if call.is_stream else '非流式'}"
+              f" | 原生协议透传（Express 通道）")
+    try:
+        if call.explicit:
+            return _native_error(409, "当前请求不支持续传；如需重新生成，请移除续传 ID 与游标。")
+        if call.buffer_allowed:
+            return await resumable_native(request, _auth, call.model, call.action, call.query, call.raw_body,
+                                           fingerprint=call.fingerprint)
+        def operation():
+            return passthrough_request(request, call.model, call.action, call.query, call.raw_body)
+
+        response = (await _run_express_sse(request, operation)
+                    if call.sse else await _run_direct(request, operation))
+        return _direct_sender(request, response)
+    except ResumeRequestError as exc:
+        return _native_error(exc.code, str(exc))
+    except TimeoutError as exc:
+        return _native_error(504, str(exc)[:1024] or "上游响应超时。")
+    except GenerationCapacityError as exc:
+        return _native_error(503, str(exc))
+    except Exception as exc:
+        code, message = extract_upstream_error(exc)
+        return _native_error(code, message[:1024])
+
+
+async def _validate_native_request(model_action: str, request: Request) -> Response | tuple[str, str, bytes, dict]:
+    """路径、模型名、操作名与请求体的基础校验；返回错误响应，或 (model, action, raw_body, parsed)。"""
+    model, action = split_model_action(model_action)
+    if not model:
+        return _native_error(400, "模型名不能为空。")
+    # 路径归一化逃逸加固（2026-11 S-1）：本端点对模型段是全路径透传，
+    # httpx 会做路径归一化——模型名里的 ../ 或 ./ 分段会让持 Key 用户
+    # 把请求逃逸到 aiplatform.googleapis.com 的其他资源路径。显式拒绝
+    # 点分段；服务端自生成的 location 钉定路径不受影响。
+    if any(segment in ("", ".", "..") for segment in model.split("/")):
+        return _native_error(
+            400, "模型名不能包含点分段（./ 或 ../）或空路径段。"
+        )
+    if action not in _SUPPORTED_ACTIONS:
+        return _native_error(
+            404,
+            f"Unsupported method :{action or '(empty)'}。支持的操作："
+            + ", ".join(sorted(_SUPPORTED_ACTIONS)) + "。",
+            status_detail="NOT_FOUND",
+        )
+
+    # body 校验必须是合法 JSON 对象（Gemini 请求全是 JSON 对象），
+    # 但**转发原始字节**而不是解析重组——客户端的 SDK 把 body 序列化
+    # 成什么样（分隔符、键序、空白），上游收到的就是什么样，与
+    # “客户端直连 Google”的形态完全一致（反代最忌讳的就是重组后的
+    # body 与自称的 SDK 形态对不上号）。
+    # 体积上限：解析、指纹、重试全程持有原始 bytes，不设限等于允许
+    # 认证后的内存放大（32MiB 远大于任何正常请求，含数张 4K 图）。
+    declared_length = request.headers.get("content-length", "")
+    if declared_body_exceeds(declared_length, MAX_NATIVE_BODY_BYTES):
+        return _native_error(413, f"请求体超过 {MAX_NATIVE_BODY_BYTES // (1024 * 1024)}MiB 上限。")
+    raw_body = await request.body()
+    if len(raw_body) > MAX_NATIVE_BODY_BYTES:
+        return _native_error(413, f"请求体超过 {MAX_NATIVE_BODY_BYTES // (1024 * 1024)}MiB 上限。")
+    try:
+        parsed = json.loads(raw_body)
+    except Exception:
+        return _native_error(400, "请求体必须是 JSON 对象（Gemini 原生格式）。")
+    if not isinstance(parsed, dict):
+        return _native_error(400, "请求体必须是 JSON 对象（Gemini 原生格式）。")
+    return model, action, raw_body, parsed
+
+
+@dataclass
+class _NativeCall:
+    """`_prepare_native_call` 的产物：别名改写与续传意图解析完成后的一次原生调用参数。"""
+
+    model: str
+    action: str
+    requested_model: str
+    raw_body: bytes
+    query: str
+    is_stream: bool
+    sse: bool
+    requested: bool
+    explicit: bool
+    buffer_allowed: bool
+    fingerprint: str | None
+
+    def release_body(self) -> None:
+        """Cookie 桥接只使用已校验的解析树；改写产生的整块请求体在 I/O 前释放。"""
+        self.raw_body = b""
+
+
+async def _prepare_native_call(request: Request, auth: str, model: str, action: str,
+                               raw_body: bytes, parsed: dict) -> Response | _NativeCall:
+    """-search / 分辨率后缀改写、思考策略改写与续传意图解析；允许续传时先尝试回放已保留的生成。"""
+    # -search 变体（与 OpenAI / Claude 端点对齐；目录也列出这些变体）：
+    # 剥后缀 + 注入 google_search 工具。监控按客户端原始请求名记录。
+    requested_model = model
+    # Scope is an address, not a capability (an ordinary text model may
+    # live in e.g. projects/image-studio). Resolve aliases only on its ID.
+    scope, sep, model_id = model.rpartition("/")
+    if model_id.lower().endswith("-search"):
         try:
-            parsed = json.loads(raw_body)
-        except Exception:
-            return _native_error(400, "请求体必须是 JSON 对象（Gemini 原生格式）。")
-        if not isinstance(parsed, dict):
-            return _native_error(400, "请求体必须是 JSON 对象（Gemini 原生格式）。")
-
-        # -search 变体（与 OpenAI / Claude 端点对齐；目录也列出这些变体）：
-        # 剥后缀 + 注入 google_search 工具。监控按客户端原始请求名记录。
-        requested_model = model
-        # Scope is an address, not a capability (an ordinary text model may
-        # live in e.g. projects/image-studio). Resolve aliases only on its ID.
-        scope, sep, model_id = model.rpartition("/")
-        if model_id.lower().endswith("-search"):
-            try:
-                model_id, raw_body = _prepare_native_search_alias(model_id, action, parsed, raw_body)
-            except SchemaValidationError as exc:
-                return _native_error(400, str(exc))
-
-        # 生图分辨率后缀变体（-1k/-2k/-4k/-512，目录已列出）：剥后缀 +
-        # 注入 imageConfig.imageSize。与 -search 互斥（生图无 -search 变体），
-        # 二者尾部形态不同不会同时命中。仅生图档案生效，文本模型名原样透传。
-        from model_capabilities import image_resolution_suffix
-        if image_resolution_suffix(model_id)[1]:
-            try:
-                model_id, rebuilt = _strip_image_size_variant(model_id, action, parsed, raw=raw_body)
-            except SchemaValidationError as exc:
-                return _native_error(400, str(exc))
-            if rebuilt is not None:
-                raw_body = rebuilt
-                del rebuilt
-                print(f"🔎 [Gemini 透传] {model_id} | 分辨率后缀变体：已注入"
-                      " imageConfig.imageSize（body 最小重组；普通模型仍字节级透传）。")
-
-        model = scope + sep + model_id  # retain the full resource when dispatching upstream
-
-        # Preserve the normalized provider query in the original replay
-        # fingerprint. Credentials and replay cursors are not provider options.
-        qp = [(k, v) for k, v in request.query_params.multi_items() if k not in ("key", "resume_from")]
-        query = "&".join(f"{quote(k, safe='')}={quote(v, safe='')}" for k, v in qp)
-        is_stream = action == "streamGenerateContent"
-        sse = is_stream and "sse" in parse_qs(query).get("alt", [])
-        try:
-            requested, explicit = resume_intent(request, default_on=False)
-        except ResumeRequestError as exc:
-            return _native_error(exc.code, str(exc))
-        if requested and not sse:
-            return _native_error(400, "原生续传需要 streamGenerateContent?alt=sse。")
-
-        buffer_allowed = requested and resumable_enabled() and not image_bypass_enabled(model_id)
-        fingerprint = None
-        if buffer_allowed:
-            # A cursor or eligible retry of a retained generation needs no live
-            # provider. A miss does not reserve anything or redirect fresh work.
-            # Alias/console rewrites are provider details, not retry identity.
-            # Request.body() returns the original cached bytes without a read or copy.
-            fingerprint = native_replay_fingerprint(requested_model, action, query, await request.body())
-            replay = await _resumable_native(request, _auth, model, action, query, raw_body,
-                                             fingerprint=fingerprint, allow_admit=False)
-            if replay is not None:
-                track_configure(model=requested_model, protocol="gemini", channel="express", stream=True,
-                                mode="stream")
-                return replay
-
-        try:
-            raw_body = _prepare_native_thinking(request, requested_model, model_id, action, explicit, raw_body, parsed)
+            model_id, raw_body = _prepare_native_search_alias(model_id, action, parsed, raw_body)
         except SchemaValidationError as exc:
             return _native_error(400, str(exc))
-        if len(raw_body) > MAX_NATIVE_BODY_BYTES:
-            return _native_error(413, f"请求体超过 {MAX_NATIVE_BODY_BYTES // (1024 * 1024)}MiB 上限。")
 
-        # 通道选择（尊重控制台的通道模式开关，与 chat_api 的选路语义对齐）：
-        # - web_proxy（Cookie 模式）：配置了 Cookie 账号就走 Cookie 通道**协议级桥接**
-        #   （cookie_native：原生 JSON → batchGraphql 转码，响应重组回原生形状），
-        #   **即使同时配置了 Express Key 也不再霸占该端点**（旧实现只看"有没有 Key"，
-        #   只要存在任意 Key 就字节级透传，Cookie 模式形同虚设）。Cookie 桥接不支持
-        #   的操作（countTokens 等）在没有更优解时才回退 Key 透传。
-        # - api_key / mixed：有 Key 优先字节级透传（最保真）；没有 Key 但配了
-        #   Cookie 时回退 Cookie 桥接——旧实现在此直接 403，导致仅配 Cookie 的
-        #   部署无法使用 Gemini 原生生态客户端。
-        if not explicit:
-            # getattr 防御：单测的 SimpleNamespace 可能不带 app。
-            express_manager = getattr(getattr(request, "app", None), "state", None)
-            manager = getattr(express_manager, "express_key_manager", None)
-            from credential_manager import credential_manager
-            # Unknown pool (early startup/test stub) retains the old passthrough path.
-            has_keys = manager is None or manager.get_total_keys() > 0
-            mode = app_state.get_channel_mode()
-            if not has_keys or mode == "web_proxy":
-                has_cookie = manager is not None and credential_manager.has_cookie_record()
-                if has_cookie and action in ("generateContent", "streamGenerateContent"):
-                    from upstreams.cookie_native import handle_native_request
-                    track_configure(model=requested_model, protocol="gemini", channel="cookie",
-                                    stream=is_stream, mode="stream" if is_stream else "json")
-                    print(f"🔁 [Gemini 透传] {requested_model}:{action} | {'流式' if is_stream else '非流式'}"
-                          f" | Cookie 通道协议级桥接（{mode} 模式）")
-                    # The bridge only needs the validated tree. A rewrite may
-                    # have produced another whole body, unused during I/O.
-                    del raw_body
-                    response = await _run_direct(request, lambda: handle_native_request(
-                        request, model, action, parsed, requested_model=requested_model),
-                        watch_peer=not (is_stream and request.query_params.get("alt") == "sse"))
-                    return _direct_sender(request, response)
-                if has_cookie and not has_keys:
-                    # Cookie 模式 / 无 Key 部署：桥接不支持的明确报错（不要静默换通道）。
-                    return _native_error(
-                        400,
-                        f"Cookie 通道暂不支持 :{action}（上游 batchGraphql 无对应操作），"
-                        "请配置 Express API Key 使用该操作。",
-                        "INVALID_ARGUMENT")
-                if not has_keys:
-                    return _native_error(
-                        403,
-                        "该端点需要至少一个 Express API Key（字节级透传）或一个启用的 Cookie 账号"
-                        "（协议级桥接，仅 generateContent / streamGenerateContent）。"
-                        "请在控制台「通道与凭证」页配置，或设环境变量 VERTEX_EXPRESS_API_KEY / GOOGLE_COOKIE。",
-                        status_detail="PERMISSION_DENIED",
-                    )
-                # Cookie 桥接不支持该操作但有 Key，仍可用 Express 透传。
-
-        if is_stream and not explicit and hasattr(request, "scope"):
-            state = request.scope.setdefault("state", {})
-            state["native_single_candidate"] = native_expects_one_candidate(parsed)
-            state["native_usage_tail"] = _usage_tail_request(parsed)
-        # Express dispatch and its retries use the final wire bytes.
-        # The original-input replay fingerprint is already computed.
-        parsed = None
-        track_configure(model=requested_model, protocol="gemini", channel="express", stream=is_stream,
-                        mode="stream" if is_stream else "json")
-        if not explicit:
-            print(f"🔁 [Gemini 透传] {model}:{action} | {'流式' if is_stream else '非流式'}"
-                  f" | 原生协议透传（Express 通道）")
+    # 生图分辨率后缀变体（-1k/-2k/-4k/-512，目录已列出）：剥后缀 +
+    # 注入 imageConfig.imageSize。与 -search 互斥（生图无 -search 变体），
+    # 二者尾部形态不同不会同时命中。仅生图档案生效，文本模型名原样透传。
+    from model_capabilities import image_resolution_suffix
+    if image_resolution_suffix(model_id)[1]:
         try:
-            if explicit:
-                return _native_error(409, "当前请求不支持续传；如需重新生成，请移除续传 ID 与游标。")
-            if buffer_allowed:
-                return await _resumable_native(request, _auth, model, action, query, raw_body,
-                                               fingerprint=fingerprint)
-            def operation():
-                return _passthrough_request(request, model, action, query, raw_body)
+            model_id, rebuilt = strip_image_size_variant(model_id, action, parsed, raw=raw_body)
+        except SchemaValidationError as exc:
+            return _native_error(400, str(exc))
+        if rebuilt is not None:
+            raw_body = rebuilt
+            del rebuilt
+            log.info(f"[Gemini 透传] {model_id} | 分辨率后缀变体：已注入"
+                  " imageConfig.imageSize（body 最小重组；普通模型仍字节级透传）。")
 
-            response = (await _run_express_sse(request, operation)
-                        if sse else await _run_direct(request, operation))
-            return _direct_sender(request, response)
-        except ResumeRequestError as exc:
-            return _native_error(exc.code, str(exc))
-        except TimeoutError as exc:
-            return _native_error(504, str(exc)[:1024] or "上游响应超时。")
-        except GenerationCapacityError as exc:
-            return _native_error(503, str(exc))
-        except Exception as exc:
-            code, message = extract_upstream_error(exc)
-            return _native_error(code, message[:1024])
+    model = scope + sep + model_id  # retain the full resource when dispatching upstream
 
-    return endpoint
+    # Preserve the normalized provider query in the original replay
+    # fingerprint. Credentials and replay cursors are not provider options.
+    qp = [(k, v) for k, v in request.query_params.multi_items() if k not in ("key", "resume_from")]
+    query = "&".join(f"{quote(k, safe='')}={quote(v, safe='')}" for k, v in qp)
+    is_stream = action == "streamGenerateContent"
+    sse = is_stream and "sse" in parse_qs(query).get("alt", [])
+    try:
+        requested, explicit = resume_intent(request, default_on=False)
+    except ResumeRequestError as exc:
+        return _native_error(exc.code, str(exc))
+    if requested and not sse:
+        return _native_error(400, "原生续传需要 streamGenerateContent?alt=sse。")
+
+    buffer_allowed = requested and resumable_enabled() and not image_bypass_enabled(model_id)
+    fingerprint = None
+    if buffer_allowed:
+        # A cursor or eligible retry of a retained generation needs no live
+        # provider. A miss does not reserve anything or redirect fresh work.
+        # Alias/console rewrites are provider details, not retry identity.
+        # Request.body() returns the original cached bytes without a read or copy.
+        fingerprint = native_replay_fingerprint(requested_model, action, query, await request.body())
+        replay = await resumable_native(request, auth, model, action, query, raw_body,
+                                         fingerprint=fingerprint, allow_admit=False)
+        if replay is not None:
+            track_configure(model=requested_model, protocol="gemini", channel="express", stream=True,
+                            mode="stream")
+            return replay
+
+    try:
+        raw_body = _prepare_native_thinking(request, requested_model, model_id, action, explicit, raw_body, parsed)
+    except SchemaValidationError as exc:
+        return _native_error(400, str(exc))
+    if len(raw_body) > MAX_NATIVE_BODY_BYTES:
+        return _native_error(413, f"请求体超过 {MAX_NATIVE_BODY_BYTES // (1024 * 1024)}MiB 上限。")
+    return _NativeCall(
+        model=model, action=action, requested_model=requested_model, raw_body=raw_body, query=query, is_stream=is_stream, sse=sse,
+        requested=requested, explicit=explicit, buffer_allowed=buffer_allowed, fingerprint=fingerprint,
+    )
+
+
+async def _maybe_bridge_cookie(request: Request, call: "_NativeCall", parsed: dict) -> Response | None:
+    """通道选择：Cookie 模式或无 Key 部署把生成类操作交给 Cookie 协议桥；其余情况返回 None 继续 Express 透传。"""
+    # 通道选择（尊重控制台的通道模式开关，与 chat_api 的选路语义对齐）：
+    # - web_proxy（Cookie 模式）：配置了 Cookie 账号就走 Cookie 通道**协议级桥接**
+    #   （cookie_native：原生 JSON → batchGraphql 转码，响应重组回原生形状），
+    #   **即使同时配置了 Express Key 也不再霸占该端点**（旧实现只看"有没有 Key"，
+    #   只要存在任意 Key 就字节级透传，Cookie 模式形同虚设）。Cookie 桥接不支持
+    #   的操作（countTokens 等）在没有更优解时才回退 Key 透传。
+    # - api_key / mixed：有 Key 优先字节级透传（最保真）；没有 Key 但配了
+    #   Cookie 时回退 Cookie 桥接——旧实现在此直接 403，导致仅配 Cookie 的
+    #   部署无法使用 Gemini 原生生态客户端。
+    model, action, requested_model = call.model, call.action, call.requested_model
+    is_stream, explicit = call.is_stream, call.explicit
+    if not explicit:
+        # getattr 防御：单测的 SimpleNamespace 可能不带 app。
+        express_manager = getattr(getattr(request, "app", None), "state", None)
+        manager = getattr(express_manager, "express_key_manager", None)
+        from credential_manager import credential_manager
+        # Unknown pool (early startup/test stub) retains the old passthrough path.
+        has_keys = manager is None or manager.get_total_keys() > 0
+        mode = app_state.get_channel_mode()
+        if not has_keys or mode == "web_proxy":
+            has_cookie = manager is not None and credential_manager.has_cookie_record()
+            if has_cookie and action in ("generateContent", "streamGenerateContent"):
+                from upstreams.cookie_native import handle_native_request
+                track_configure(model=requested_model, protocol="gemini", channel="cookie",
+                                stream=is_stream, mode="stream" if is_stream else "json")
+                log.info(f"[Gemini 透传] {requested_model}:{action} | {'流式' if is_stream else '非流式'}"
+                      f" | Cookie 通道协议级桥接（{mode} 模式）")
+                # The bridge only needs the validated tree. A rewrite may
+                # have produced another whole body, unused during I/O.
+                call.release_body()
+                response = await _run_direct(request, lambda: handle_native_request(
+                    request, model, action, parsed, requested_model=requested_model),
+                    watch_peer=not (is_stream and request.query_params.get("alt") == "sse"))
+                return _direct_sender(request, response)
+            if has_cookie and not has_keys:
+                # Cookie 模式 / 无 Key 部署：桥接不支持的明确报错（不要静默换通道）。
+                return _native_error(
+                    400,
+                    f"Cookie 通道暂不支持 :{action}（上游 batchGraphql 无对应操作），"
+                    "请配置 Express API Key 使用该操作。",
+                    "INVALID_ARGUMENT")
+            if not has_keys:
+                return _native_error(
+                    403,
+                    "该端点需要至少一个 Express API Key（字节级透传）或一个启用的 Cookie 账号"
+                    "（协议级桥接，仅 generateContent / streamGenerateContent）。"
+                    "请在控制台「通道与凭证」页配置，或设环境变量 VERTEX_EXPRESS_API_KEY / GOOGLE_COOKIE。",
+                    status_detail="PERMISSION_DENIED",
+                )
+            # Cookie 桥接不支持该操作但有 Key，仍可用 Express 透传。
+    return None
+
+
 
 
 for _prefix in ("/v1beta", "/v1"):
     router.add_api_route(
         f"{_prefix}/models/{{model_action:path}}",
-        _passthrough_endpoint(),
+        passthrough_endpoint,
         methods=["POST"],
         name=f"gemini_native_passthrough{_prefix.replace('/', '_')}",
     )
@@ -463,7 +497,7 @@ async def _catalog_methods(request: Request, *, exact_id: str | None = None) -> 
     availability = CatalogAvailability.read(app_state, request.app.state.express_key_manager)
     if not (availability.native_count_tokens or availability.native_cookie_projects):
         return {}
-    return {model: methods for model in _native_catalog_ids(await get_express_models(), exact_id=exact_id)
+    return {model: methods for model in native_catalog_ids(await get_express_models(), exact_id=exact_id)
             if (methods := availability.native_methods(model))}
 
 
@@ -481,7 +515,7 @@ async def native_list_models(fastapi_request: Request,
         page, token = gemini_model_page(methods_by_id, getattr(fastapi_request, "query_params", {}))
     except CatalogPageError as exc:
         return _native_error(400, str(exc), "INVALID_ARGUMENT")
-    result = {"models": [_native_model_entry(mid, methods=methods_by_id[mid]) for mid in page]}
+    result = {"models": [native_model_entry(mid, methods=methods_by_id[mid]) for mid in page]}
     if token:
         result["nextPageToken"] = token
     return result
@@ -500,6 +534,6 @@ async def native_get_model(model_action: str, fastapi_request: Request,
         return _native_error(400, f"GET 不支持 :{action}，请用 POST。")
     methods_by_id = await _catalog_methods(fastapi_request, exact_id=model_action)
     if methods := methods_by_id.get(model_action):
-        return _native_model_entry(model_action, methods=methods)
+        return native_model_entry(model_action, methods=methods)
     return _native_error(404, f"Model {model_action} not found.", status_detail="NOT_FOUND")
 

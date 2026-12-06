@@ -1,21 +1,13 @@
-"""第十五轮（REQ 域正确性收尾）契约测试。
+"""请求交付契约测试（原「第十五轮 REQ 域」收尾项，按行为保留）。
 
-覆盖审查报告核心请求链路域的剩余修复项：
-- REQ-P2-1：Express content_filter 空响应在延迟结束帧前冲刷 pending_metadata
-  （Gemini 3.x 多轮工具对话强校验思考签名，丢签名导致下一轮 400）。
-- REQ-P2-2：大负载 JSON 响应离环序列化（字节与直路一致）。
-- REQ-P2-7：主通道 error 帧后迟到的 content 帧不再锁死兜底（saw_content 互斥）。
-- REQ-P3-3：count_tokens 的图片按 len/4 口径（不再是 len/16）且 tool_result
-  内层图片同样计数。
-- REQ-P3-4：CancelledError 归因区分 ASGI 断连与服务端取消。
-- REQ-P3-5：轮询参数类型错误统一 400 invalid_resume_cursor（非 FastAPI 422）。
-- REQ-P3-6：Cookie 流式错误终点前冲刷已暂存的安全分块。
-- REQ-P3-7：假流式心跳为注释帧（不入续传缓冲、不占事件序号）。
-- REQ-P3-8：生图收集内部的断连错误字典带 code 499（不再呈现为 502）。
-- REQ-P3-9：预填充先行帧独立闸门（签名先到不再丢失 prefill）。
-- REQ-P3-10：usage 数值字段统一清洗（溢出 / NaN / bool 一律视为缺失）。
+- Express content_filter 空响应在延迟结束帧前冲刷 pending_metadata。
+- 大负载 JSON 响应离环序列化。
+- 主通道 error 帧后迟到的 content 帧不再锁死兜底。
+- count_tokens 的图片计数口径、CancelledError 归因、轮询参数 400 形态。
+- Cookie 流式错误终点前冲刷安全分块、假流式心跳注释帧、生图收集断连 499。
+- 预填充先行帧闸门、Cookie 真流式来源元数据、usage 数值清洗。
 """
-from settings_fixture import saved_settings
+
 from sse_payloads import chunks, content
 import asyncio
 import json
@@ -29,7 +21,6 @@ from google.genai import types
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
-import config
 from claude_protocol import (
     _anthropic_usage,
     _count_value,
@@ -40,83 +31,13 @@ from json_encoding import (
     estimate_json_chars,
     json_response_offloop,
 )
-from models import OpenAIRequest
-from runtime_state import app_state
-from upstreams import cookie_delivery, cookie_proxy, express_sdk
+from upstreams import cookie_delivery, cookie_proxy
 from upstreams.cookie_response import extract_events
 
-MODEL = "gemini-3.6-flash"
+from response_harness import SAFETY_RATINGS, MODEL, request, response, DualChannelHarness
 
 
-def request(**kwargs):
-    return OpenAIRequest(model=MODEL, messages=[{"role": "user", "content": "hello"}], **kwargs)
-
-
-def response(*parts, finish="STOP", usage=False):
-    return types.GenerateContentResponse(
-        candidates=[types.Candidate(content=types.Content(role="model", parts=list(parts)), finish_reason=finish)],
-        usage_metadata=(types.GenerateContentResponseUsageMetadata(
-            prompt_token_count=10, candidates_token_count=5, total_token_count=15) if usage else None))
-
-
-SAFETY_RATINGS = [{"category": "HARM_CATEGORY_HARASSMENT",
-                   "probability": "LOW", "probabilityScore": 0.2}]
-
-
-class Round15Harness(unittest.IsolatedAsyncioTestCase):
-    """Express / Cookie 双通道驱动的公共装配（仿 test_anti_truncation）。"""
-
-    async def asyncSetUp(self):
-        self.settings = dict(config.DEFAULT_SETTINGS, retry_max=0,
-                             retry_backoff_seconds=0, fake_streaming_interval=0,
-                             express_location="", proxy_url="", resumable_enabled=False,
-                             safety_score=False, inject_prefill="")
-        for patch in (
-            mock.patch.object(app_state, "get_settings", side_effect=lambda: dict(self.settings)),
-            mock.patch.object(app_state, "get_model_settings",
-                              side_effect=lambda model, base=None: (dict(self.settings) if base is None else dict(base))),
-            saved_settings(app_state, self.settings),
-        ):
-            patch.start()
-            self.addCleanup(patch.stop)
-        self.key_manager = SimpleNamespace(get_total_keys=lambda: 1,
-            get_express_record=lambda **kwargs: {"key": "test-key", "project_id": ""})
-        self.http_request = SimpleNamespace(
-            app=SimpleNamespace(state=SimpleNamespace(express_key_manager=self.key_manager)),
-            is_disconnected=mock.AsyncMock(return_value=False))
-
-    async def express(self, req, generate=None, stream=None):
-        client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(
-            generate_content=generate, generate_content_stream=stream)))
-        patch = mock.patch.object(express_sdk, "get_pooled_express_client", return_value=client)
-        patch.start()
-        self.addCleanup(patch.stop)
-        return await express_sdk.ExpressSDKUpstream().chat_completions(req, self.http_request)
-
-    async def body(self, result):
-        return "".join([part async for part in result.body_iterator])
-
-    async def cookie(self, req, events, *, settings=None):
-        """以假 stream_events 驱动 Cookie 通道（不触网）。"""
-        if settings:
-            self.settings.update(settings)
-        from contextlib import asynccontextmanager
-
-        @asynccontextmanager
-        async def open_client(*args, **kwargs):
-            yield SimpleNamespace()
-
-        with mock.patch.object(cookie_proxy, "_get_cookie_string", return_value="SAPISID=test"), \
-             mock.patch.object(cookie_proxy, "_get_project_id", return_value="test-project"), \
-             mock.patch.object(cookie_delivery, "open_upstream_client", open_client), \
-             mock.patch.object(cookie_delivery, "stream_events", events):
-            result = await cookie_proxy.CookieProxyUpstream().chat_completions(req, self.http_request)
-            if hasattr(result, "body_iterator"):
-                return result, await self.body(result)
-            return result, result.body.decode()
-
-
-class ExpressContentFilterFlushTests(Round15Harness):
+class ExpressContentFilterFlushTests(DualChannelHarness):
     """REQ-P2-1：content_filter 空响应不得丢弃首回复前暂存的签名帧。"""
 
     async def test_signature_frames_flush_before_deferred_content_filter_finish(self):
@@ -197,7 +118,7 @@ class OffloopJSONResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(estimate_json_chars(None), 8)
 
 
-class FallbackLateContentTests(Round15Harness):
+class FallbackLateContentTests(DualChannelHarness):
     """REQ-P2-7：error 帧后迟到的 content 帧不再把流锁死在「无兜底无终止」。"""
 
     async def _run(self, primary_frames, fallback_frames):
@@ -215,9 +136,9 @@ class FallbackLateContentTests(Round15Harness):
             return StreamingResponse(alt(), media_type="text/event-stream")
 
         primary_resp = StreamingResponse(primary(), media_type="text/event-stream")
-        with mock.patch.object(channel_dispatch, "_try_channel_fallback", fake_fallback):
+        with mock.patch.object(channel_dispatch, "try_channel_fallback", fake_fallback):
             collected = []
-            async for frame in channel_dispatch._stream_with_fallback_frames(
+            async for frame in channel_dispatch.stream_with_fallback_frames(
                 primary_resp, request(stream=True), self.http_request,
                 "cookie", "express", time.monotonic() + 10):
                 collected.append(frame)
@@ -290,7 +211,7 @@ class CancelAttributionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("客户端已断开", server_side.replace("非客户端断开", ""))
 
 
-class PollParamShapeTests(Round15Harness):
+class PollParamShapeTests(DualChannelHarness):
     """REQ-P3-5：轮询参数类型错误统一走 400 invalid_resume_cursor。"""
 
     async def _poll(self, **params):
@@ -316,7 +237,7 @@ class PollParamShapeTests(Round15Harness):
         self.assertEqual(json.loads(resp.body)["error"]["type"], "invalid_resume_cursor")
 
 
-class CookieSafetyFlushTests(Round15Harness):
+class CookieSafetyFlushTests(DualChannelHarness):
     """REQ-P3-6：错误终点前冲刷已暂存的安全分块。"""
 
     async def test_fatal_error_flushes_pending_safety_html(self):
@@ -347,7 +268,7 @@ class CookieSafetyFlushTests(Round15Harness):
         self.assertLess(body.index("--- Safety Ratings ---"), body.index("connection reset"))
 
 
-class FakeStreamHeartbeatTests(Round15Harness):
+class FakeStreamHeartbeatTests(DualChannelHarness):
     """REQ-P3-7：假流式心跳为注释帧，不再构造 data 帧污染续传缓冲。"""
 
     async def test_heartbeat_during_wait_is_comment_frame(self):
@@ -371,12 +292,12 @@ class FakeStreamHeartbeatTests(Round15Harness):
         self.assertEqual(content(body), "done answer")
 
 
-class ImageCollectDisconnectTests(Round15Harness):
+class ImageCollectDisconnectTests(DualChannelHarness):
     """REQ-P3-8：生图收集的断连错误字典带 code 499。"""
 
     async def test_disconnect_result_carries_499_code(self):
         fr = SimpleNamespace(is_disconnected=mock.AsyncMock(return_value=True))
-        result = await cookie_delivery._collect_full_response(
+        result = await cookie_delivery.collect_full_response(
             "test-project", MODEL, request(), "SAPISID=test; ", {},
             retry_max=1, backoff_sec=0, jitter_sec=0, fastapi_request=fr)
         self.assertEqual(result["kind"], "error")
@@ -394,7 +315,7 @@ class ImageCollectDisconnectTests(Round15Harness):
             client_kwargs={}, prefill_active=False, force_builtin_search=False,
             prefill_text="", strip_thoughts=False, want_usage=False, resolved_thinking=None,
         )
-        with mock.patch.object(cookie_delivery, "_collect_full_response", collect):
+        with mock.patch.object(cookie_delivery, "collect_full_response", collect):
             frames = [f async for f in cookie_delivery.deliver_image_frames(gen)]
         body = "".join(frames)
         self.assertIn('"code": 499', body)
@@ -402,7 +323,7 @@ class ImageCollectDisconnectTests(Round15Harness):
         self.assertTrue(body.endswith("data: [DONE]\n\n"))
 
 
-class PrefillGateTests(Round15Harness):
+class PrefillGateTests(DualChannelHarness):
     """REQ-P3-9：预填充先行帧独立闸门（签名先到不再丢失 prefill）。"""
 
     async def test_signature_first_does_not_drop_prefill(self):
@@ -438,7 +359,7 @@ class PrefillGateTests(Round15Harness):
         self.assertEqual(content(body), "PREFIX:answer body more")
 
 
-class CookieTrueStreamSourceMetadataTests(Round15Harness):
+class CookieTrueStreamSourceMetadataTests(DualChannelHarness):
     def _metadata(self, body):
         deltas = [choice["delta"] for chunk in chunks(body) for choice in chunk.get("choices", [])]
         return next(delta["extra_content"]["google"] for delta in deltas

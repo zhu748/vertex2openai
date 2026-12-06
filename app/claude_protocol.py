@@ -1472,23 +1472,10 @@ class ClaudeStreamState:
 # 的大上下文上要 300ms+（Claude Code 每轮都调 count_tokens），正则只需 ~10ms。
 # CJK 正则与 usage.estimate_token_count 共用同一份并集口径定义
 # （2026-11 审查收敛：此前两处平行正则区间不同，同一文本 token 估算分叉）。
-# QUA-P2-4：估算公式同样收敛到 usage 单实现，本模块只做 count_tokens
-# 场景的下限包装。
+# QUA-P2-4：估算公式同样收敛到 usage 单实现（estimate_text_tokens 兼容包装
+# 已于 2026-12 删除，模块外无调用方）。
 from usage import estimate_token_count as _estimate_token_count, newline_fragments  # noqa: E402
 from datetime import UTC
-
-
-def estimate_text_tokens(text: str) -> int:
-    """CJK ≈ 1 token/字，其余 ≈ 4 字符/token 的启发式估算（正则批量计数）。
-
-    QUA-P2-4（2026-11 审查收敛）：估算公式统一走 usage.estimate_token_count
-    单实现（非 CJK 部分向上取整）；此前本函数自带一套银行家舍入 + 下限 1，
-    同名概念两个行为且测试互不知晓。count_tokens 场景「非空文本至少 1
-    token」的语义在本层包装。
-    """
-    if not text:
-        return 0
-    return max(1, _estimate_token_count(text))
 
 
 def _count_tool_json(value):

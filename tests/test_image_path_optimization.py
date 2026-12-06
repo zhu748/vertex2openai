@@ -46,9 +46,9 @@ import model_capabilities as mc  # noqa: E402
 import image_processing  # noqa: E402
 from models import OpenAIRequest  # noqa: E402
 from generation_config import create_generation_config  # noqa: E402
-from upstreams.express_sdk import _normalize_model_name  # noqa: E402
+from upstreams.express_sdk import normalize_model_name  # noqa: E402
 from upstreams.express_response import (  # noqa: E402
-    _chunk_openai_response_dict_for_sse,
+    chunk_openai_response_dict_for_sse,
 )
 
 
@@ -94,12 +94,12 @@ class ResolutionSuffixTests(unittest.TestCase):
                 self.assertEqual((base, hint), (name, None))
 
     def test_express_normalize_strips_suffix_only_for_image_models(self):
-        base, search, err = _normalize_model_name("gemini-3.1-flash-image-4k")
+        base, search, err = normalize_model_name("gemini-3.1-flash-image-4k")
         self.assertEqual((base, search, err), ("gemini-3.1-flash-image", False, None))
-        base, _, _ = _normalize_model_name("gemini-3-pro")
+        base, _, _ = normalize_model_name("gemini-3-pro")
         self.assertEqual(base, "gemini-3-pro")
         # 与 -search 组合时两个后缀都剥。
-        base, search, _ = _normalize_model_name("gemini-3.1-flash-image-4k-search")
+        base, search, _ = normalize_model_name("gemini-3.1-flash-image-4k-search")
         self.assertEqual((base, search), ("gemini-3.1-flash-image", True))
 
     def test_resolve_image_size_priority_chain(self):
@@ -290,7 +290,7 @@ class GiantFramePacingTests(unittest.TestCase):
         async def run():
             out = []
             started = time.monotonic()
-            async for frame in _chunk_openai_response_dict_for_sse(response_dict):
+            async for frame in chunk_openai_response_dict_for_sse(response_dict):
                 out.append(frame)
             return out, time.monotonic() - started
 
@@ -328,7 +328,6 @@ class CookieCollectReleaseTests(unittest.TestCase):
     """契约 5/6/8/11：生图整取的响应释放、游标化解析与拼接一致性。"""
 
     def test_response_buffer_released_before_parsing(self):
-        import upstreams.cookie_proxy as cp
         import upstreams.cookie_delivery as cd
 
         seen_refcounts = []
@@ -381,7 +380,7 @@ class CookieCollectReleaseTests(unittest.TestCase):
         fastapi_request.is_disconnected = mock.AsyncMock(return_value=False)
 
         async def run():
-            return await cp._collect_full_response(
+            return await cd.collect_full_response(
                 "proj-1",
                 "gemini-3.1-flash-image",
                 mock.Mock(),
@@ -453,7 +452,7 @@ class CatalogDiscoverabilityTests(unittest.TestCase):
                     self.assertEqual(tier, suffix[1:].upper())
 
     def test_native_strip_injects_size_and_creates_missing_config(self):
-        from routes.gemini_native import _strip_image_size_variant
+        from upstreams.native_catalog import strip_image_size_variant as _strip_image_size_variant
 
         parsed = {"contents": [{"role": "user"}]}
         base, body = _strip_image_size_variant(
@@ -465,7 +464,7 @@ class CatalogDiscoverabilityTests(unittest.TestCase):
         self.assertIn("contents", rebuilt)  # 原字段保留
 
     def test_native_strip_respects_explicit_request_size(self):
-        from routes.gemini_native import _strip_image_size_variant
+        from upstreams.native_catalog import strip_image_size_variant as _strip_image_size_variant
 
         parsed = {"generationConfig": {"imageConfig": {"imageSize": "1K"}}}
         base, body = _strip_image_size_variant(
@@ -478,7 +477,7 @@ class CatalogDiscoverabilityTests(unittest.TestCase):
         self.assertEqual((base, body), ("gemini-3.1-flash-image", None))
 
     def test_native_strip_count_tokens_and_text_models(self):
-        from routes.gemini_native import _strip_image_size_variant
+        from upstreams.native_catalog import strip_image_size_variant as _strip_image_size_variant
 
         # countTokens：只剥后缀（body 与模型无关）。
         base, body = _strip_image_size_variant(
@@ -490,7 +489,7 @@ class CatalogDiscoverabilityTests(unittest.TestCase):
         self.assertEqual((base, body), ("gemini-3.8-flash-4k", None))
 
     def test_native_model_entry_notes_tier(self):
-        from routes.gemini_native import _native_model_entry
+        from upstreams.native_catalog import native_model_entry as _native_model_entry
 
         entry = _native_model_entry("gemini-3.1-flash-image-4k")
         self.assertEqual(entry["name"], "models/gemini-3.1-flash-image-4k")
@@ -543,7 +542,7 @@ class CombinedSuffixOrderTests(unittest.TestCase):
         for combined in ("gemini-3.1-flash-image-4k-search",
                          "gemini-3.1-flash-image-search-4k"):
             with self.subTest(name=combined):
-                base, is_search, err = _normalize_model_name(combined)
+                base, is_search, err = normalize_model_name(combined)
                 self.assertEqual((base, is_search, err),
                                  ("gemini-3.1-flash-image", True, None))
 
@@ -570,7 +569,7 @@ class CompleteTextCursorLimitTests(unittest.TestCase):
         from upstreams.cookie_response import CompleteTextObjectCursor
 
         text = '{"data": "' + "A" * 64 + '"}   [tail]'
-        cursor = CompleteTextObjectCursor(text, limit=8)  # 上限远小于对象
+        cursor = CompleteTextObjectCursor(text)
         self.assertEqual(cursor.next_object(), {"data": "A" * 64})
         self.assertIsNone(cursor.next_object())
 
@@ -588,7 +587,6 @@ def _cookie_collect_harness(body_builder, patches_extra=()):
     """生图整取离线桩：返回 (run, patches, fake_response)，与释放测试同构。
 
     body_builder 返回 dict（单对象响应）或 list（多对象响应，逐个 dumps 拼接）。"""
-    import upstreams.cookie_proxy as cp
     import upstreams.cookie_delivery as cd
 
     body = body_builder()
@@ -619,7 +617,7 @@ def _cookie_collect_harness(body_builder, patches_extra=()):
     fastapi_request.is_disconnected = mock.AsyncMock(return_value=False)
 
     async def run():
-        return await cp._collect_full_response(
+        return await cd.collect_full_response(
             "proj-1", "gemini-3.1-flash-image", mock.Mock(), "cookie", {},
             retry_max=0, backoff_sec=0, jitter_sec=0,
             fastapi_request=fastapi_request)

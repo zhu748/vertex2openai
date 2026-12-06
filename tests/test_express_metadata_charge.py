@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from google.genai import types
-from test_req_round15_contracts import MODEL, Round15Harness, request, response
+from response_harness import MODEL, DualChannelHarness, request, response
 from upstreams import express_pipeline
 
 
@@ -26,7 +26,7 @@ def _probe_first_serialization(signature):
     return seen, encoded, dumps
 
 
-class MetadataCharge(Round15Harness):
+class MetadataCharge(DualChannelHarness):
     async def test_only_serialized_non_ascii_staged_frames_need_utf8_encoding(self):
         signature = "c2lnLWFhYQ=="
         async def stream(**_kwargs):

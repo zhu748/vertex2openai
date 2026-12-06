@@ -14,7 +14,7 @@ from test_claude_omitted_signature_projection import new_cache
 from test_claude_buffered_tool_order import read_events
 from test_express_candidate_terminal import candidate, packet
 from test_parallel_tool_controls import _request
-from test_req_round15_contracts import chunks
+from sse_payloads import chunks
 from test_schema_contract_fidelity import SchemaRouteHarness
 from upstreams import cookie_delivery, express_sdk
 
@@ -26,7 +26,7 @@ SIG_A, SIG_B = b"provider-reply-A", b"provider-reply-B"
 def completed_parts(original, case):
     signature = SIG_A
     if not original:
-        signature = SIG_B if case != "oversize" else b"B" * (signature_origin._MAX_SIGNATURE_BYTES + 1)
+        signature = SIG_B if case != "oversize" else b"B" * (signature_origin.MAX_SIGNATURE_BYTES + 1)
     parts = [{"text": "checking"}, proof.provider_call(TOOLS_ID, signature)]
     if not original and case == "empty_tail":
         parts.append({"text": "", "thoughtSignature": base64.b64encode(b"original-empty-tail").decode()})

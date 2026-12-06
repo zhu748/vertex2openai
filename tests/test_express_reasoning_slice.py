@@ -3,7 +3,7 @@ import tracemalloc
 from unittest import IsolatedAsyncioTestCase
 
 from message_processing import GIANT_CONTENT_SLICE, GIANT_CONTENT_THRESHOLD
-from upstreams.express_response import _chunk_openai_response_dict_for_sse, iter_giant_chunk_payload
+from upstreams.express_response import chunk_openai_response_dict_for_sse, iter_giant_chunk_payload
 
 
 class ExposedReasoningSlices(IsolatedAsyncioTestCase):
@@ -24,7 +24,7 @@ class ExposedReasoningSlices(IsolatedAsyncioTestCase):
                 else:
                     case = {"choices": [{"index": 2, "message": message, "finish_reason": "tool_calls",
                                          "logprobs": metadata}]}
-                    frames = [json.loads(raw[6:]) async for raw in _chunk_openai_response_dict_for_sse(case)
+                    frames = [json.loads(raw[6:]) async for raw in chunk_openai_response_dict_for_sse(case)
                               if raw != "data: [DONE]\n\n"]
                 parts = [frame["choices"][0] for frame in frames]
                 self.assertEqual({part["index"] for part in parts}, {2})
@@ -45,7 +45,7 @@ class ExposedReasoningSlices(IsolatedAsyncioTestCase):
     async def test_first_ordinary_text_frame_does_not_retain_ten_large_slices(self):
         text = "中😀" * (GIANT_CONTENT_SLICE // 2)
         data = {"id": "fixed", "created": 1, "choices": [{"message": {"content": text}}]}
-        frames = _chunk_openai_response_dict_for_sse(data)
+        frames = chunk_openai_response_dict_for_sse(data)
         tracemalloc.start()
         try:
             first = await anext(frames)
@@ -67,7 +67,7 @@ class ExposedReasoningSlices(IsolatedAsyncioTestCase):
                     raise ValueError("slice error")
                 return super().__getitem__(key)
 
-        frames = _chunk_openai_response_dict_for_sse({
+        frames = chunk_openai_response_dict_for_sse({
             "id": "fixed", "created": 1, "choices": [{"message": {"content": Legacy("x" * GIANT_CONTENT_SLICE)}}]})
         try:
             with self.assertRaisesRegex(ValueError, "slice error"):

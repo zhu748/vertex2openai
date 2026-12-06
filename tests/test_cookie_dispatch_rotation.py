@@ -60,7 +60,7 @@ class CookieDispatchRotationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_express_and_rejected_native_requests_leave_next_cookie_turn_untouched(self):
         self.rows[:] = [account("A"), account("B")]
-        self.enterContext(patch.object(gemini_native, "_passthrough_request",
+        self.enterContext(patch.object(gemini_native, "passthrough_request",
                                       new=AsyncMock(return_value=JSONResponse({}))))
         for keys, mode, action, status in ((1, "mixed", "generateContent", 200),
                                           (1, "web_proxy", "countTokens", 200),

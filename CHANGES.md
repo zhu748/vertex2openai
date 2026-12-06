@@ -9,6 +9,58 @@
 - 修复：请求含函数声明以外的工具（搜索、代码执行、URL 上下文等）时，发送前即不附加参数分片开关，并记录 `[工具参数流] 请求含内建工具……本次按完整参数交付。`；搜索与函数调用同时保留，函数调用在参数完整后一次交付，首回复期限、工具选择与原生工具不变。兜底匹配同时识别带空格与不带空格的文案，仍只降级一次。
 - 回归：`tests/test_tool_stream_deadline.py` 新增 4 项（内建工具并存时不发送开关、错误文案降级一次、匹配范围、内建工具识别），`tests/test_express_tool_caps.py` 新增 3 种入口/工具选择的搜索别名路由用例。
 
+## 未发布：代码审查整改第 4 批（拆巨型函数：入口、交付、启动与统计）
+
+依据 `docs/code-review-2026-12-06.md` 附录 A；行为不变，只拆分。
+
+- `upstreams/express_sdk.py`：`ExpressSDKUpstream.chat_completions` 由 236 行拆为「准入（协议校验、模型名归一、Key 选择）→ 装配（消息准备、传输桥、生成参数）→ 执行」三步，新增 `_admit_express_request`、`_prepare_generation` 与产物类型 `_ExpressGeneration`；
+- `upstreams/express_pipeline.py`：整取成功后的校验、转换与装配独立为 `SDKGeneration._deliver_whole_response`；假流式生成器由 15 个参数的模块级函数改为 `SDKGeneration._fake_stream_frames` 方法（直接读取本次生成的状态，不再逐项透传）。
+- `routes/gemini_native.py`：原生透传端点由 194 行拆为「基础校验 `_validate_native_request` → 别名/续传准备 `_prepare_native_call`（产物 `_NativeCall`）→ Cookie 桥选择 `_maybe_bridge_cookie` → Express 派发」四步。
+- `upstreams/cookie_transport.py`：`_execute_stream_request_generator_once`（184 行）的错误分类拆出 `_status_error_event`（HTTP 状态 → 致命/工具不支持/鉴权/可重试）与 `_stream_error_event`（流内错误块），函数体 184→109 行。
+- `upstreams/express_pipeline.py`：`_emit_attempt_frames`（228 行）拆出逐候选发射 `_emit_candidate_frames`（空帧/元数据暂存/结束帧延迟判定，`continue` 语义改为生成器 `return`）与 `_AttemptFrameState` 状态对象，函数体 228→160 行。
+- `runtime_state.py` → `state_channel_mode.py` / `state_credentials.py` / `state_settings.py`：`AppState` 的通道模式（11 个方法）、凭据 CRUD（17 个）、设置与每模型覆盖（20 个）拆为四个 mixin，`AppState` 仍是唯一门面；设置冲突判定的纯函数与 `SettingsConflictError` 随设置组迁移并重导出；`runtime_state.py` 880→463 行。
+- `routes/claude_api.py`：`_claude_stream_response`（133→16 行）的流式生命周期收进 `_ClaudeStreamLifecycle`（生产者/消费者、完成日志、断连清理、公开响应关闭）；`claude_messages`（123→78 行）拆出签名交付绑定 `_bind_claude_signature_delivery`、上游失败 `_claude_upstream_failure` 与 JSON 结果装配 `_claude_json_response`。
+- `metrics_store.py` / `middleware.py` / `lifecycle.py`：`get_overview_stats` 的聚合、通道标签与 7 日趋势独立为纯函数（`_aggregate_model_rows` / `_channel_label` / `_sparkline_7d`）；`StatsMiddleware.__call__` 拆为管理写直通、被跟踪请求两条路径与 `_TrackedRelay` 发送侧；`lifespan` 拆为启动巡检 `_report_startup_state`、后台服务 `_start_background_services` 与停机 `_shutdown`。
+- `upstreams/native_passthrough.py`：`passthrough_request_impl` 的循环不变量独立为 `_plan_native_request()`（产物 `_NativePlan`：流式/alt=sse/单候选/usage 尾帧/首回复窗口/兜底开关），Key 重选预算与退避计算收进 `_RetryBudget`（`exhausted` / `delay()`），延迟仍经模块属性 `_retry_delay` 计算以保留测试包裹点。
+- `upstreams/express_response.py` / `cookie_request.py` / `cookie_response.py`：`build_chunk_payload` 拆出 Part 投影 `_project_candidate_parts` 与 `extra_content.google` 组装 `_google_extra`；`build_request_body` 拆出生图/文本两套 generationConfig、安全阈值与工具选择（`_attach_tools`）；`extract_events` 的单个 Part 事件流独立为生成器 `_extract_part_events`（返回值即原生投影 Part）。
+
+## 未发布：代码审查整改第 2 批（接缝、状态宿主、模块表）
+
+依据 `docs/code-review-2026-12-06.md` 第 6 节路线图；行为不变，只动结构。
+
+- **路由层上游入口公开化**：`routes/chat_api.py` 直接以公开名 `call_upstream` 引用 `channel_dispatch.call_upstream`（测试替换 `chat_api.call_upstream`），不再以私有别名转出；
+- **消除 `model_capabilities` ↔ `model_loader` 的运行时导入环**：新增叶子模块 `app/capability_overrides.py`，`model_loader` 导入时登记「按模型能力覆盖」的来源，`model_capabilities` 只经该模块读取；删除仅此一处调用的 `get_cached_model_capability_override`；
+- **仓储不再触碰宿主私有成员**：`AppState` 提供宿主协议（`live_state`、`committed_state`、`state_lock`、`has_inflight_save`、`write_transaction()`），`CredentialsRepository` 的 40 处 `self._host._x` 全部改走公开接口；
+- **小结构收敛**：`routes/gemini_native.py` 的零捕获端点工厂 `_passthrough_endpoint()` 改为模块级处理函数 `passthrough_endpoint`（同一函数注册到 `/v1beta` 与 `/v1`）；`express_sdk.normalize_model_name` 由「私有函数 + 公共别名」改为直接公开；`cookie_response.CompleteTextObjectCursor` 删除未使用的 `limit` 形参（完整正文的单对象上限不设防任何东西，只会误拒合法响应）；
+- **文档**：`docs/architecture.md` 补齐全部 128 个模块的职责速查表（按层归类），并更新导入方向说明（私有名规则、`anti_truncation` 兼容导出已删、模型清单到能力档案的单向衔接）。
+
+## 未发布：代码审查整改第 5 批（日志：裸 print 迁移到 logger.log）
+
+- 34 个模块的 166 处裸 `print` 迁移到 `logger.log` 门面（⚠️→`warn`、❌/🚨→`error`、其余→`info`，复用既有脱敏 / trace 关联 / SSE 推流管线，仅多一个 `[级别]` 前缀）；print 基线从 262 处下调到 86 处。
+- 保留 `print` 的两类：启动横幅（`lifecycle.py`）与测试以 `builtins.print` 断言的构建期提示（`proxy_config.py`、`upstreams/cookie_request.py` 等）。
+- 五处测试断言随迁移改为按级别文本或 `log` 门面捕获（`test_cookie_retry_backoff`、`test_protocol_alignment`、`test_model_retry`、`test_cookie_search`、`test_cookie_thought_only_notice`）。
+
+## 未发布：代码审查整改第 6 批（测试与文档：按行为命名）
+
+- 测试：`test_req_round15_contracts.py` 中被 38 个测试文件复用的装配（`Round15Harness`、`request()`、`response()`、`MODEL`、`SAFETY_RATINGS`）移入共享助手 `tests/response_harness.py`，装配类更名 `DualChannelHarness`；`chunks` / `content` 改回从 `sse_payloads` 直接导入。剩余用例更名 `test_request_contracts.py`。
+- 测试：按审查轮次命名的文件改为按行为命名——`test_stream_deadline.py`、`test_resume_integrity.py`、`test_console_security.py`、`test_log_and_redaction_contracts.py`、`test_engineering_contracts.py`、`test_streaming_contracts.py`、`test_cookie_channel_contracts.py`、`test_channel_wire_alignment.py`、`test_gemini_native_model_path.py`（仅重命名，用例内容不变）。
+
+## 未发布：代码审查整改第 3 批（去重：整包收集合一）
+
+- `upstreams/cookie_proxy.py`：`_prepare_cookie_generation`（218→约 140 行）拆出凭据校验 `_cookie_credentials`（Cookie / Project ID / SAPISID 三段 400/401 出口）与工具取舍 `_tool_selection`（内建搜索与自定义函数的互斥判断及说明打印）。
+- `upstreams/cookie_delivery.py`：生图整取 `collect_full_response` 不再自带一份「游标 + 采样器 + 媒体线程分流 + 事件分发」解析循环，改为与 Chat/Responses 非流式整取共用 `_collect_whole_body` / `_apply_whole_body_event`（二者改为接收 `request_obj, strip_thoughts`，`_WholeBodyState` 新增 `partial_file_link`）；解析实现从两份收敛为一份。五处 Cookie 重试环（生图整取、真流式、非流式整取、原生桥、传输层）因结果形态与语义各异（工具拒绝降级、心跳退避、鉴权记账）保留各自实现，未做通用驱动器。
+
+## 未发布：代码审查整改第 1 批（清障：兼容层、私有名、死代码）
+
+依据 `docs/code-review-2026-12-06.md` 第 6 节路线图执行；行为不变，只动结构与命名。
+
+- **移除三处私有名兼容 re-export**（QUA-P3-4 收尾）：`routes/chat_api.py` 不再转出 13 个 `channel_dispatch` 私有名，只保留 `call_upstream`（路由层唯一上游入口）；`routes/gemini_native.py`、`upstreams/cookie_proxy.py`、`anti_truncation.py` 同理，改为在使用处直接导入定义方模块。
+- **跨模块引用的私有名去掉前导下划线**（共 67 个，覆盖 `channel_dispatch`、`upstreams/native_passthrough`、`upstreams/native_catalog`、`upstreams/express_response`、`upstreams/cookie_delivery`、`upstreams/cookie_transport`、`client_pool`、`model_capabilities`、`native_thinking`、`proxies/protocols`、`proxy_config`、`signature_origin`）；仅模块内部使用的名字保持私有。`scripts/check_architecture.py` 新增「跨模块私有名导入」检查（`from m import _x` 与 `m._attr`），后续新增即失败。
+- **测试改 patch 定义方/查表方模块**：原先经兼容层 patch 的 460 处改为直接 patch 被查表的模块；`tests/test_resume_round1_integrity.py` 等同时 patch 路由模块与内部模块两处查表点。
+- **删除死代码**：`app/api_helpers.py`（纯转发模块，仅归档脚本引用）；`claude_protocol.estimate_text_tokens`、`express_response.convert_chunk_to_openai`、`express_response.split_giant_chunk_payload` 三个无生产调用方的包装（测试改用 `sse_frame` / `iter_giant_chunk_payload`）。
+- **修正文档与脚本脱节**：SSTP MTU 校验收敛为 576–1400（与 `proxybridge` 一致，ENG-P3-1 的 Python 侧遗留）；`README.md` 不再引用已删除的 `REFACTOR_PLAN.md`；`scripts/measure_join_peak.py` 不再硬编码本机路径。
+- 新公开函数补齐返回类型注解（注解闸 ANN201）。
+
 ## 未发布：复核上游控制台功能与旧版独立入口
 
 - 补齐按已保存凭证实测、调用归属计数、模型分组与公开变体。恢复手机六视图选择器、概览快捷操作及带模型作用域的链接。

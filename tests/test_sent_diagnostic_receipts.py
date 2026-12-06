@@ -26,7 +26,7 @@ class SentDiagnosticReceiptTests(unittest.IsolatedAsyncioTestCase):
                     elif mode == "raised" and message["type"] == "http.response.body":
                         raise OSError("send failed")
 
-                with patch.object(chat_api, "_call_upstream", return_value=JSONResponse(payload)):
+                with patch.object(chat_api, "call_upstream", return_value=JSONResponse(payload)):
                     if mode == "raised":
                         with self.assertRaises(OSError):
                             await peer.run(send)

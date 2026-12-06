@@ -10,6 +10,7 @@ from main import app
 from models import OpenAIRequest
 from resumable import ResumableStore
 from routes import chat_api
+from upstreams import native_passthrough
 
 
 class ResumeIntegrityTests(unittest.IsolatedAsyncioTestCase):
@@ -43,7 +44,7 @@ class ResumeIntegrityTests(unittest.IsolatedAsyncioTestCase):
         def observe(request):
             workers.append(threading.get_ident())
             return fingerprint(request)
-        with mock.patch.object(chat_api, "_call_upstream", side_effect=generate) as upstream, \
+        with mock.patch.object(chat_api, "call_upstream", side_effect=generate) as upstream, \
              mock.patch.object(chat_api, "_request_fingerprint", side_effect=observe), \
              mock.patch.object(chat_api, "resumable_enabled", return_value=True):
             first, other, replay = await send("一"), await send("二"), await send("一")
@@ -86,7 +87,7 @@ class ResumeIntegrityTests(unittest.IsolatedAsyncioTestCase):
 
         upstream = mock.AsyncMock(return_value=JSONResponse({"answer": "Local notes checked."}))
         headers = {"X-Resumable": "true", "Idempotency-Key": "note-review"}
-        with (mock.patch.object(chat_api, "_call_upstream", upstream),
+        with (mock.patch.object(chat_api, "call_upstream", upstream),
               mock.patch.object(chat_api, "_request_fingerprint", side_effect=observe),
               mock.patch.object(chat_api, "resumable_enabled", return_value=True)):
             first = await self.client.post("/v1/chat/completions", headers=headers, json=body)
@@ -109,14 +110,16 @@ class ResumeIntegrityTests(unittest.IsolatedAsyncioTestCase):
             return StreamingResponse(frames(), media_type="text/event-stream")
 
         self.enterContext(mock.patch.object(app.state.express_key_manager, "get_total_keys", return_value=1))
-        for route, path, body, dispatch in (
-            (chat_api, "/v1/chat/completions", {"model": "m", "messages": [], "stream": True}, "_call_upstream"),
-            (gemini_native, "/v1beta/models/m:streamGenerateContent?alt=sse", {"contents": []}, "_passthrough_request"),
+        # 路由模块持有开关与直连入口；可续传路径在 native_passthrough 内部查表调用同一入口。
+        for route, dispatch_module, path, body, dispatch in (
+            (chat_api, chat_api, "/v1/chat/completions", {"model": "m", "messages": [], "stream": True}, "call_upstream"),
+            (gemini_native, native_passthrough, "/v1beta/models/m:streamGenerateContent?alt=sse", {"contents": []}, "passthrough_request"),
         ):
             for enabled, bypass in ((False, False), (True, True)):
                 with self.subTest(route=route.__name__, enabled=enabled, bypass=bypass), \
                      mock.patch.object(route, "resumable_enabled", return_value=enabled), \
                      mock.patch.object(route, "image_bypass_enabled", return_value=bypass), \
+                     mock.patch.object(dispatch_module, dispatch, side_effect=direct), \
                      mock.patch.object(route, dispatch, side_effect=direct) as upstream:
                     for headers, query in (({"Last-Event-ID": "0"}, ""), ({"X-Resume-Id": "rid-old"}, ""),
                                            ({}, "resume_from=0")):
@@ -136,7 +139,6 @@ class ResumeIntegrityTests(unittest.IsolatedAsyncioTestCase):
     async def test_native_http_resume_retains_named_events_multiline_errors_and_only_server_ids(self):
         from fastapi.responses import StreamingResponse
         from routes import gemini_native
-        from upstreams import native_passthrough
 
         async def upstream(*args):
             async def frames():
@@ -153,7 +155,7 @@ class ResumeIntegrityTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(app.state.express_key_manager, "get_total_keys", return_value=1), \
              mock.patch.object(gemini_native, "resumable_enabled", return_value=True), \
              mock.patch.object(native_passthrough, "resumable_store", self.store), \
-             mock.patch.object(native_passthrough, "_passthrough_request", side_effect=upstream) as dispatch:
+             mock.patch.object(native_passthrough, "passthrough_request", side_effect=upstream) as dispatch:
             first = await self.client.post(path, json=body, headers={"X-Resumable": "true"})
             self.assertEqual(first.status_code, 200, first.text)
             rid = first.headers["x-resume-id"]

@@ -108,7 +108,7 @@ def test_unrepresentable_choices_do_not_publish_and_budgets_never_truncate(store
     assert not origin.origin_slot(duplicate.messages[-1], 0)
     assert request(prefix=[{"role": "user", "content": "x" * (origin._MAX_TEXT + 1)}])._signature_output_prefix is None
     assert request(prefix=PREFIX * (origin._MAX_MESSAGES // 2 + 1))._signature_output_prefix is None
-    too_many = [call(f"id-{i}", sig=b"no") for i in range(origin._MAX_CALLS + 1)]
+    too_many = [call(f"id-{i}", sig=b"no") for i in range(origin.MAX_CALLS + 1)]
     publish(p, too_many)
     assert not store._data
     # A middle unsupported turn disables only the later suffix, never hashes over it.
@@ -124,7 +124,7 @@ def test_unrepresentable_choices_do_not_publish_and_budgets_never_truncate(store
 def test_accepted_unrestorable_origin_is_remembered_even_if_the_signed_variant_arrives_later(store):
     p = request()._signature_output_prefix
     turn = [call("same")]
-    completed_but_too_big = call("same", sig=b"b" * (origin._MAX_SIGNATURE_BYTES + 1))
+    completed_but_too_big = call("same", sig=b"b" * (origin.MAX_SIGNATURE_BYTES + 1))
     publish(p, [completed_but_too_big])
     key = origin.origin_slot(request(calls=turn).messages[-1], 0)
     assert store.get_record(key).state is SignatureState.AMBIGUOUS

@@ -124,8 +124,8 @@ class ArrayHandoffTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
                 upstream = httpx.Response(200, stream=self.byte_stream(unused=True))
-                return await native._relay_stream(upstream)
-        self.enterContext(patch.object(native, "_passthrough_request_impl", operation))
+                return await native.relay_stream(upstream)
+        self.enterContext(patch.object(native, "passthrough_request_impl", operation))
         await self.assert_disconnect(self.launch())
 
     async def test_disconnect_is_not_relabelled_as_translated_upstream_error(self):
@@ -143,8 +143,8 @@ class ArrayHandoffTests(unittest.IsolatedAsyncioTestCase):
         async def operation(*args):
             upstream = httpx.Response(200, stream=self.byte_stream(unused=True))
             self.gone.set()  # wake the sole receiver immediately before returning ownership
-            return await native._relay_stream(upstream)
-        self.enterContext(patch.object(native, "_passthrough_request_impl", operation))
+            return await native.relay_stream(upstream)
+        self.enterContext(patch.object(native, "passthrough_request_impl", operation))
         caller = self.launch()
         try:
             await asyncio.wait_for(self.closing.wait(), 1)

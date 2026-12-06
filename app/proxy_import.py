@@ -5,7 +5,7 @@ import json
 import re
 from urllib.parse import urlsplit, urlunsplit
 
-from proxy_config import ProxyFormatError, _unique_json_object, parse_proxy_list, proxy_fields
+from proxy_config import ProxyFormatError, unique_json_object, parse_proxy_list, proxy_fields
 from proxies.protocols import classify_proxy_uri, mask_proxy_uri, parse_share_uri_to_outbound, validate_proxy_uri
 
 MAX_IMPORT_ITEMS = 200
@@ -30,7 +30,7 @@ def preview_proxy_import(text, *, default_scheme="socks5", existing=()):
 
     def load_json(value):
         try:
-            return json.loads(value, object_pairs_hook=_unique_json_object)
+            return json.loads(value, object_pairs_hook=unique_json_object)
         except (ValueError, RecursionError):
             raise ProxyFormatError("JSON 无效，请检查括号、引号与重复字段。") from None
 

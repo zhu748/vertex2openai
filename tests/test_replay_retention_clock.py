@@ -34,7 +34,7 @@ class ReplayRetentionClockTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(chat_api, "resumable_store", self.store))
         self.enterContext(patch.object(chat_api, "resumable_enabled", return_value=True))
         upstream = AsyncMock(return_value=JSONResponse({"choices": []}))
-        self.enterContext(patch.object(chat_api, "_call_upstream", upstream))
+        self.enterContext(patch.object(chat_api, "call_upstream", upstream))
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test",
                                      headers={"Authorization": "Bearer test-key", "Idempotency-Key": "clock"}) as client:
             async def post():

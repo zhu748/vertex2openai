@@ -69,7 +69,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         buf = await self.completed_stream()
         for req in (request({"last-event-id": "0"}), request(query={"resume_from": "1"})):
             with self.subTest(query=req.query_params, headers=req.headers), \
-                 mock.patch.object(chat_api, "_call_upstream", side_effect=AssertionError("unexpected generation")) as upstream:
+                 mock.patch.object(chat_api, "call_upstream", side_effect=AssertionError("unexpected generation")) as upstream:
                 response = await chat_api._resumable_stream(req, self.obj, self.key)
                 upstream.assert_not_called()
                 frames = "".join([frame async for frame in response.body_iterator])
@@ -100,7 +100,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         connection = ClientConnection()
         initial = request()
         initial.scope = {"state": {"client_connection": connection}}
-        with mock.patch.object(chat_api, "_call_upstream", side_effect=responses) as upstream, \
+        with mock.patch.object(chat_api, "call_upstream", side_effect=responses) as upstream, \
                 mock.patch.object(chat_api, "resumable_enabled", return_value=True), \
                 mock.patch.object(chat_api, "image_bypass_enabled", return_value=False):
             try:
@@ -151,7 +151,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
                 connection = ClientConnection()
                 initial = request()
                 initial.scope = {"state": {"client_connection": connection}}
-                with mock.patch.object(chat_api, "_call_upstream", side_effect=responses) as upstream, \
+                with mock.patch.object(chat_api, "call_upstream", side_effect=responses) as upstream, \
                         mock.patch.object(chat_api, "resumable_enabled", return_value=True), \
                         mock.patch.object(chat_api, "image_bypass_enabled", return_value=False), \
                         mock.patch.object(resumable, "max_streams", return_value=1), \
@@ -192,7 +192,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(await self.store.get_exact(old.id))
 
     async def test_missing_resume_buffer_does_not_generate_and_skip_prefix(self):
-        with mock.patch.object(chat_api, "_call_upstream", side_effect=AssertionError("unexpected generation")) as upstream:
+        with mock.patch.object(chat_api, "call_upstream", side_effect=AssertionError("unexpected generation")) as upstream:
             response = await chat_api._resumable_stream(
                 request({"last-event-id": "10"}), self.obj, self.key)
         upstream.assert_not_called()
@@ -201,7 +201,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_future_cursor_is_rejected_without_marking_delivered(self):
         buf, _ = await self.store.create_if_absent(self.stream_id)
-        with mock.patch.object(chat_api, "_call_upstream") as upstream:
+        with mock.patch.object(chat_api, "call_upstream") as upstream:
             response = await chat_api._resumable_stream(
                 request(query={"resume_from": "100"}), self.obj, self.key)
         upstream.assert_not_called()
@@ -246,7 +246,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.obj.stream = False
         stream_id = resumable.compute_stream_id(
             {}, self.key, chat_api._request_fingerprint(self.obj))[0]
-        with mock.patch.object(chat_api, "_call_upstream", return_value=JSONResponse({"answer": "ok"})) as upstream:
+        with mock.patch.object(chat_api, "call_upstream", return_value=JSONResponse({"answer": "ok"})) as upstream:
             initial = await chat_api._resumable_json(request(), self.obj, self.key)
             buf = await self.store.get(stream_id)
             self.assertFalse(buf.fully_delivered)
@@ -275,7 +275,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
 
             return StreamingResponse(frames())
 
-        with mock.patch.object(chat_api, "_call_upstream", side_effect=setup) as upstream:
+        with mock.patch.object(chat_api, "call_upstream", side_effect=setup) as upstream:
             first = asyncio.create_task(chat_api._resumable_stream(request(), self.obj, self.key))
             await asyncio.wait_for(started.wait(), 1)
             first.cancel()
@@ -295,7 +295,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_explicit_resume_at_end_returns_without_new_generation(self):
         buf = await self.completed_stream()
-        with mock.patch.object(chat_api, "_call_upstream") as upstream:
+        with mock.patch.object(chat_api, "call_upstream") as upstream:
             response = await chat_api._resumable_stream(
                 request({"last-event-id": str(buf.next_seq - 1)}), self.obj, self.key)
             frames = [frame async for frame in response.body_iterator]
@@ -316,7 +316,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         # this follower inside production's 50ms window. In the slow case both
         # response envelopes exist before the provider is allowed to fail.
         with mock.patch.object(chat_api, "SETUP_FAST_WINDOW_SECONDS", 0 if committed else float("inf")), \
-                mock.patch.object(chat_api, "_call_upstream", side_effect=setup) as upstream:
+                mock.patch.object(chat_api, "call_upstream", side_effect=setup) as upstream:
             first = asyncio.create_task(chat_api._resumable_stream(request(), self.obj, self.key))
             try:
                 await asyncio.wait_for(started.wait(), 2)
@@ -348,7 +348,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_setup_http_error_is_returned_unchanged(self):
         original = JSONResponse({"error": {"code": 403, "message": "permission denied"}}, status_code=403)
-        with mock.patch.object(chat_api, "_call_upstream", return_value=original):
+        with mock.patch.object(chat_api, "call_upstream", return_value=original):
             response = await chat_api._resumable_stream(request(), self.obj, self.key)
         self.assertEqual((response.status_code, response.body), (original.status_code, original.body))
         buf = await self.store.get(self.stream_id)
@@ -365,7 +365,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 closed.set()
 
-        with mock.patch.object(chat_api, "_call_upstream", side_effect=setup):
+        with mock.patch.object(chat_api, "call_upstream", side_effect=setup):
             first = asyncio.create_task(chat_api._resumable_stream(request(), self.obj, self.key))
             await asyncio.wait_for(started.wait(), 1)
             follower = await chat_api._resumable_stream(request(), self.obj, self.key)
@@ -666,7 +666,7 @@ class GraceExpiryTests(unittest.IsolatedAsyncioTestCase):
                 cancelled.set()
                 raise
 
-        with mock.patch.object(chat_api, "_call_upstream", side_effect=upstream) as call, \
+        with mock.patch.object(chat_api, "call_upstream", side_effect=upstream) as call, \
              mock.patch.object(resumable, "disconnect_grace_seconds", return_value=0.05):
             reader = asyncio.create_task(chat_api._resumable_json(req, obj, "test-key"))
             await asyncio.wait_for(entered.wait(), 1)

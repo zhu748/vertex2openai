@@ -253,7 +253,7 @@ class ResumableTests(unittest.IsolatedAsyncioTestCase):
         request = SimpleNamespace(headers={})
         obj = OpenAIRequest(model="gemini-test", messages=[])
         with mock.patch.object(chat_api, "resumable_store", self.store), \
-             mock.patch.object(chat_api, "_call_upstream", side_effect=error):
+             mock.patch.object(chat_api, "call_upstream", side_effect=error):
             response = await chat_api._resumable_json(request, obj, "test-key")
         self.assertEqual(response.status_code, 429)
         self.assertEqual(json.loads(response.body)["error"]["code"], 429)

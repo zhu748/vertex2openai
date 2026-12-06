@@ -41,6 +41,9 @@ class CookieSearchTests(unittest.IsolatedAsyncioTestCase):
         log_patch = mock.patch("builtins.print")
         self.logs = log_patch.start()
         self.addCleanup(log_patch.stop)
+        facade_patch = mock.patch.object(cookie_proxy.log, "info")
+        self.facade_logs = facade_patch.start()
+        self.addCleanup(facade_patch.stop)
         self.http_request = SimpleNamespace(is_disconnected=mock.AsyncMock(return_value=False))
 
     def request(self, model=MODEL + "-search", **kwargs):
@@ -61,7 +64,8 @@ class CookieSearchTests(unittest.IsolatedAsyncioTestCase):
         )["variables"]
 
     def log_text(self):
-        return "\n".join(str(call.args[0]) for call in self.logs.call_args_list if call.args)
+        calls = self.logs.call_args_list + self.facade_logs.call_args_list
+        return "\n".join(str(call.args[0]) for call in calls if call.args)
 
     async def test_search_reaches_json_stream_and_buffered_upstream_requests(self):
         captured = []
@@ -106,7 +110,7 @@ class CookieSearchTests(unittest.IsolatedAsyncioTestCase):
     async def test_search_flag_survives_request_model_normalization_and_degradation(self):
         prepared = self.prepare(self.request())
         normalized = prepared.request_obj.model_copy(update={"model": prepared.base_model_name})
-        cache = cookie_proxy._RequestBodyCache(
+        cache = cookie_delivery.RequestBodyCache(
             prepared.project_id, prepared.base_model_name, normalized,
             prefill_active=False, force_search=prepared.force_builtin_search)
         for body in (await cache.get(True), await cache.degraded()):
@@ -167,7 +171,7 @@ class CookieSearchTests(unittest.IsolatedAsyncioTestCase):
     async def test_native_search_tool_types_survive_cookie_protocol_degradation(self):
         for kind in ("web_search", "web_search_preview", "google_search"):
             prepared = self.prepare(self.request(MODEL, tools=[{"type": kind}]))
-            cache = cookie_proxy._RequestBodyCache(
+            cache = cookie_delivery.RequestBodyCache(
                 prepared.project_id, prepared.base_model_name, prepared.request_obj,
                 prefill_active=False, force_search=prepared.force_builtin_search)
             with self.subTest(kind=kind):

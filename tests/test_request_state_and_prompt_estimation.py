@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 import main
 from models import OpenAIRequest
 from resumable import DetachedRequest
-from routes import chat_api
+import channel_dispatch
 from runtime_state import app_state
 from usage import estimate_token_count, messages_prompt_fragments, messages_prompt_text
 
@@ -45,8 +45,8 @@ class RequestStateFallbackTests(unittest.TestCase):
 
     def test_real_and_detached_requests_use_application_manager(self):
         request = Request({"type": "http", "app": main.app, "state": {"trace_id": "trace"}})
-        self.assertIs(chat_api._express_manager(request), self.manager)
-        self.assertIs(chat_api._express_manager(DetachedRequest(request)), self.manager)
+        self.assertIs(channel_dispatch.express_manager(request), self.manager)
+        self.assertIs(channel_dispatch.express_manager(DetachedRequest(request)), self.manager)
 
     def test_default_keeps_both_single_modes_isolated_even_with_both_credentials_saved(self):
         # Remove the fixture's explicit opt-in: this must test the real default.
@@ -71,8 +71,8 @@ class RequestStateFallbackTests(unittest.TestCase):
                                JSONResponse(status_code=503, content={"error": {"code": 503, "message": "primary unavailable"}}))
                     primary = mock.AsyncMock(return_value=failure)
                     alternate = mock.AsyncMock(return_value=JSONResponse({"content": "unexpected fallback"}))
-                    with (mock.patch.object(chat_api.express_upstream, "chat_completions", primary if mode == "api_key" else alternate),
-                          mock.patch.object(chat_api.cookie_upstream, "chat_completions", primary if mode == "web_proxy" else alternate)):
+                    with (mock.patch.object(channel_dispatch.express_upstream, "chat_completions", primary if mode == "api_key" else alternate),
+                          mock.patch.object(channel_dispatch.cookie_upstream, "chat_completions", primary if mode == "web_proxy" else alternate)):
                         response = self.client.post("/v1/chat/completions", headers={"Authorization": "Bearer test-key"},
                                                     json={"model": "gemini-3.6-flash", "stream": stream,
                                                           "messages": [{"role": "user", "content": "hello"}]})
@@ -87,8 +87,8 @@ class RequestStateFallbackTests(unittest.TestCase):
     def test_cookie_failure_recovers_through_express_over_http(self):
         failure = JSONResponse(status_code=503, content={"error": {"code": 503, "message": "busy"}})
         success = JSONResponse({"choices": [{"message": {"content": "recovered"}}]})
-        with (mock.patch.object(chat_api.cookie_upstream, "chat_completions", mock.AsyncMock(return_value=failure)),
-              mock.patch.object(chat_api.express_upstream, "chat_completions", mock.AsyncMock(return_value=success)) as express):
+        with (mock.patch.object(channel_dispatch.cookie_upstream, "chat_completions", mock.AsyncMock(return_value=failure)),
+              mock.patch.object(channel_dispatch.express_upstream, "chat_completions", mock.AsyncMock(return_value=success)) as express):
             response = self.client.post("/v1/chat/completions", headers={"Authorization": "Bearer test-key"},
                                    json={"model": "gemini-3.6-flash", "messages": [{"role": "user", "content": "hello"}]})
         self.assertEqual(response.status_code, 200)
@@ -104,9 +104,9 @@ class RequestStateFallbackTests(unittest.TestCase):
             yield 'data: {"choices":[{"delta":{"content":"recovered"}}]}\n\n'
             yield 'data: [DONE]\n\n'
 
-        with (mock.patch.object(chat_api.cookie_upstream, "chat_completions", mock.AsyncMock(
+        with (mock.patch.object(channel_dispatch.cookie_upstream, "chat_completions", mock.AsyncMock(
                 return_value=StreamingResponse(failed(), media_type="text/event-stream"))),
-              mock.patch.object(chat_api.express_upstream, "chat_completions", mock.AsyncMock(
+              mock.patch.object(channel_dispatch.express_upstream, "chat_completions", mock.AsyncMock(
                 return_value=StreamingResponse(recovered(), media_type="text/event-stream"))) as express):
             response = self.client.post("/v1/chat/completions", headers={"Authorization": "Bearer test-key"},
                                    json={"model": "gemini-3.6-flash", "stream": True,

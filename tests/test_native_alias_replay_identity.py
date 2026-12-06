@@ -13,10 +13,10 @@ from admission import generation_limiter
 from express_fingerprint import sdk_label
 from request_ingress import ingress_budget
 from resumable import ResumableStore
-from routes import gemini_native
 from test_native_sdk_sse_keepalive import NativeSDKHarness, encoded, mime
 from test_native_sse_setup_peer_ownership import PhysicalBody, observed
 from asgi_peer import Peer
+from routes import gemini_native
 from upstreams import native_passthrough
 
 
@@ -79,7 +79,7 @@ class NativeAliasReplayIdentity(NativeSDKHarness):
             self.assertEqual(gen["imageConfig"]["imageSize"], "2K")
 
     async def test_rewritten_generation_does_not_keep_the_departed_reader_request(self):
-        replay = gemini_native._resumable_native
+        replay = native_passthrough.resumable_native
         self.settings.update(first_reply_timeout_seconds=0, resumable_disconnect_grace_seconds=10)
         for (base, suffix), spec in zip(ALIASES, ("2.3", "2.4"), strict=True):
             with self.subTest(alias=suffix, spec=spec):
@@ -109,7 +109,7 @@ class NativeAliasReplayIdentity(NativeSDKHarness):
                         return httpx.Response(503, stream=first, headers={"content-type": "application/json"})
                     return httpx.Response(200, stream=second, headers=mime(False))
 
-                with (patch.object(gemini_native, "_resumable_native", observe),
+                with (patch.object(gemini_native, "resumable_native", observe),
                       patch.object(native_passthrough, "SETUP_FAST_WINDOW_SECONDS", 0)):
                     async with self.provider(provider, retries=(1, 0, 0)) as calls:
                         task = asyncio.create_task(peer.run(sent))

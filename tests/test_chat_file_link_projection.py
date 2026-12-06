@@ -7,7 +7,7 @@ from test_chat_native_tool_signatures import exact_message
 from test_claude_omitted_signature_projection import new_cache
 from test_empty_signed_cookie_parts import INPUT, MODEL
 from test_parallel_tool_controls import _request
-from test_req_round15_contracts import chunks
+from sse_payloads import chunks
 from test_schema_contract_fidelity import SchemaRouteHarness
 
 

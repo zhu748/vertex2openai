@@ -287,7 +287,7 @@ class FirstReplyTests(unittest.IsolatedAsyncioTestCase):
         token = request_tracking.current_trace.set(trace)
         self.addCleanup(request_tracking.current_trace.reset, token)
         guard = first_reply.FirstReplyGuard("test", seconds=1)
-        state = native_passthrough._NativeStreamState(guard)
+        state = native_passthrough.NativeStreamState(guard)
         for unconfirmed in (None, {}, "BLOCKED_REASON_UNSPECIFIED", "UNRECOGNIZED", 1):
             state.inspect({"promptFeedback": {"blockReason": unconfirmed}})
             self.assertFalse(guard.ready)
@@ -336,7 +336,7 @@ class FirstReplyTests(unittest.IsolatedAsyncioTestCase):
                 yield b']'
         response = httpx.Response(200, stream=NativeBytes())
         guard = first_reply.FirstReplyGuard('gemini-test')
-        source = gemini_native._native_json_chunks(response, guard)
+        source = native_passthrough.native_json_chunks(response, guard)
         stream = await guard.prefetch(source, lambda _chunk: guard.ready)
         self.assertTrue(guard.ready)
         body = b''.join([part async for part in stream])
@@ -351,7 +351,7 @@ class FirstReplyTests(unittest.IsolatedAsyncioTestCase):
         response = httpx.Response(200, stream=OnlyMetadata())
         guard = first_reply.FirstReplyGuard('gemini-test')
         with self.assertRaises(first_reply.FirstReplyTimeout):
-            await guard.prefetch(gemini_native._native_json_chunks(response, guard), lambda _chunk: guard.ready)
+            await guard.prefetch(native_passthrough.native_json_chunks(response, guard), lambda _chunk: guard.ready)
 
 
 class ReconnectTests(unittest.IsolatedAsyncioTestCase):

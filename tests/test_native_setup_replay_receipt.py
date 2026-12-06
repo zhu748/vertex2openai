@@ -152,7 +152,7 @@ class NativeSetupReceiptTests(unittest.IsolatedAsyncioTestCase):
         self.configure_capacity()
         leader, follower = self.peer(), self.peer()
         enter, proceed, headers_sent = (asyncio.Event() for _ in range(3))
-        original = native._passthrough_request
+        original = native.passthrough_request
 
         async def gated(*args):
             enter.set()
@@ -165,7 +165,7 @@ class NativeSetupReceiptTests(unittest.IsolatedAsyncioTestCase):
 
         lease = generation_limiter.reserve()
         try:
-            with patch.object(native, "_passthrough_request", gated):
+            with patch.object(native, "passthrough_request", gated):
                 a = asyncio.create_task(leader.run())
                 b = None
                 try:

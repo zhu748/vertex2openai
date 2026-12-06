@@ -1,7 +1,7 @@
 """两处用户报告缺陷的回归测试。
 
 Bug A（Gemini 原生格式通道选择无视模式）：
-  旧版 _passthrough_endpoint 只在 get_total_keys()==0 时才走 Cookie 桥接。
+  旧版 passthrough_endpoint 只在 get_total_keys()==0 时才走 Cookie 桥接。
   用户以 Cookie 模式（web_proxy）部署、同时留着 Express Key 时，
   /v1beta/models/{m}:generateContent 永远被 Key 通道霸占，Cookie 模式形同虚设。
   修复后：通道选择尊重 channel_mode——
@@ -53,7 +53,7 @@ def _bridge_patches():
     return (
         (mock.patch.object(cookie_native, "handle_native_request", bridge), bridge),
         (
-            mock.patch.object(gemini_native, "_passthrough_request", passthrough),
+            mock.patch.object(gemini_native, "passthrough_request", passthrough),
             passthrough,
         ),
     )
@@ -72,7 +72,7 @@ class GeminiNativeChannelModeTests(unittest.TestCase):
             pt_patch,
         ):
             result = asyncio.run(
-                gemini_native._passthrough_endpoint()(
+                gemini_native.passthrough_endpoint(
                     f"gemini-test:{action}", _request_stub(manager), config.API_KEY
                 )
             )

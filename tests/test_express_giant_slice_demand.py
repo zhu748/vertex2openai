@@ -4,11 +4,12 @@ from unittest.mock import patch
 from google.genai import types
 
 from message_processing import GIANT_CONTENT_THRESHOLD, GIANT_CONTENT_SLICE
-from test_req_round15_contracts import Round15Harness, chunks, request, response
+from response_harness import DualChannelHarness, request, response
+from sse_payloads import chunks
 from upstreams import express_response
 
 
-class GiantSliceDemandTests(Round15Harness):
+class GiantSliceDemandTests(DualChannelHarness):
     async def test_stopping_real_stream_at_first_data_does_not_slice_the_tail(self):
         self.settings["fake_streaming"] = False
         text = "x" * (4 * 1024 * 1024)
@@ -57,8 +58,7 @@ class GiantSliceDemandTests(Round15Harness):
         ):
             with self.subTest(order=[c["index"] for c in choices]):
                 payload = {**envelope, "choices": choices}
-                frames = express_response.split_giant_chunk_payload(payload)
-                self.assertIsInstance(frames, list)  # Public compatibility API.
+                frames = list(express_response.iter_giant_chunk_payload(payload))
                 expected = []
                 for c in choices:
                     if c is small:

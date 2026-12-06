@@ -11,7 +11,7 @@ import uuid
 from dataclasses import dataclass, field
 import config as app_config
 import model_capabilities as mc
-from anti_truncation import TextTransport, prepare_transport, split_model_alias
+from anti_truncation import TextTransport, prepare_transport
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from models import OpenAIRequest
@@ -27,7 +27,6 @@ from credential_config import credential_target
 from credential_manager import credential_manager
 from proxy_failover import ProxyChain
 from request_validation import validate_openai_request
-from impersonate import open_upstream_client  # noqa: F401  # 测试 seam：与 cookie_delivery/cookie_native 同名 patch 面
 from upstreams.cookie_request import (
     classify_tool_traffic,
     is_forced_builtin_search,
@@ -36,20 +35,16 @@ from upstreams.cookie_request import (
 )
 from cookie_auth import build_headers
 from upstreams.request_preparation import prepare_messages
-from retry_policy import get_retry_settings  # noqa: F401  # 交付路径 seam
-from upstreams.cookie_delivery import (  # noqa: F401
-    _NO_BODY_HINT,
-    _THINKING_RUNAWAY_HINT,
-    _RequestBodyCache,
-    _collect_full_response,
+from retry_policy import get_retry_settings
+from upstreams.cookie_delivery import (
     deliver_buffered_frames,
     deliver_collect_response,
     deliver_image_frames,
-    deliver_stream_events,
     deliver_stream_frames,
 )
-from upstreams.cookie_transport import cookie_generation_client_options, stream_events  # noqa: F401  # 测试 seam
-from usage import estimate_usage, map_usage, messages_prompt_text, wants_usage  # noqa: F401
+from upstreams.cookie_transport import cookie_generation_client_options
+from usage import wants_usage
+from logger import log
 
 
 @dataclass(kw_only=True)
@@ -122,27 +117,13 @@ def _get_project_id() -> str:
     return app_state.get_project_id() or ""
 
 
-def _prepare_cookie_generation(
-    request_obj: OpenAIRequest, fastapi_request: Request, credential_record: dict | None
-) -> CookieGeneration | JSONResponse:
-    """Validate credentials and snapshot model/delivery settings before streaming."""
-    track_configure(mode="stream" if request_obj.stream else "json", channel="cookie")
-    try:
-        validate_openai_request(request_obj)
-        error = cookie_feature_error(request_obj, structured_output=app_state.get_setting("cookie_structured_output", False))
-        if error:
-            raise SchemaValidationError(error)
-    except SchemaValidationError as exc:
-        # 统一错误形状：message/type/code/param 四字段，与 Express 通道及
-        # OpenAI SDK 重试逻辑的读取口径一致（旧实现缺 code/param）。
-        return JSONResponse(
-            status_code=400,
-            content=create_openai_error_response(
-                400, str(exc), "invalid_request_error"
-            ),
-        )
+def _cookie_credentials(
+    request_obj: OpenAIRequest, credential_record: dict | None
+) -> tuple[dict | None, str, str, str] | JSONResponse:
+    """校验凭据与 Project ID（_prepare_cookie_generation 第 1–2 步）。
 
-    # ===== 1. 验证认证 =====
+    返回 (record, cookie_str, project_id, account_id)；校验失败返回 400/401 JSONResponse。
+    """
     scope = cookie_model_scope(request_obj.model)
     try:
         record = credential_record or credential_manager.get_cookie_record(scope=scope)
@@ -184,7 +165,6 @@ def _prepare_cookie_generation(
             ),
         )
 
-    # ===== 2. 校验认证字段 =====
     # 认证头包含实时时间戳、每次出站都重算；这里只做一次字段校验。
     if not build_headers(cookie_str):
         return JSONResponse(
@@ -201,8 +181,14 @@ def _prepare_cookie_generation(
 
     # 账号健康隔离钩子：鉴权类失败累计冷却、成功清零（credential_manager）。
     account_id = (record or {}).get("id", "")
+    return record, cookie_str, project_id, account_id
 
-    # ===== 2.5 工具流量处理：原生函数调用 =====
+
+def _tool_selection(request_obj: OpenAIRequest) -> tuple[bool, bool, bool, bool, bool]:
+    """决定内建搜索与自定义函数的取舍并打印说明（_prepare_cookie_generation 第 2.5 步）。
+
+    返回 (force_builtin_search, search_selected, native_custom_tools, forced_search, has_tools)。
+    """
     _tool_info = classify_tool_traffic(request_obj.messages, request_obj.tools)
     force_builtin_search = bool(_tool_info["builtin_search"])
     _forced_search = is_forced_builtin_search(request_obj)
@@ -210,25 +196,55 @@ def _prepare_cookie_generation(
     native_custom_tools = bool(_tool_info["custom_names"] or _tool_info["history"]) and not search_selected
     if (force_builtin_search or search_selected) and _tool_info["custom_names"]:
         if search_selected:
-            print(
+            log.info(
                 "🔎 [Studio 搜索] batchGraphql 不支持内建搜索与自定义函数混用；"
                 "本轮按搜索后缀或显式选择优先搜索，仅启用 googleSearch，跳过可选自定义函数。"
             )
         else:
-            print(
+            log.warn(
                 "⚠️ [Studio] batchGraphql 不支持内建搜索与自定义函数混用；本轮优先启用自定义函数，忽略搜索声明。"
             )
     elif force_builtin_search:
-        print("🔎 [Studio] 请求声明了搜索类工具，已映射为 Studio 内建 googleSearch。")
+        log.info("[Studio] 请求声明了搜索类工具，已映射为 Studio 内建 googleSearch。")
     if _tool_info["custom_names"] and not search_selected:
-        print(
+        log.info(
             f"🛠️ [Studio] 原生函数调用：{'、'.join(_tool_info['custom_names'][:5])}"
             f"{' 等' if len(_tool_info['custom_names']) > 5 else ''}。"
         )
+    has_tools = bool(_tool_info["declared"] or _tool_info["history"])
+    return force_builtin_search, search_selected, native_custom_tools, _forced_search, has_tools
+
+
+def _prepare_cookie_generation(
+    request_obj: OpenAIRequest, fastapi_request: Request, credential_record: dict | None
+) -> CookieGeneration | JSONResponse:
+    """Validate credentials and snapshot model/delivery settings before streaming."""
+    track_configure(mode="stream" if request_obj.stream else "json", channel="cookie")
+    try:
+        validate_openai_request(request_obj)
+        error = cookie_feature_error(request_obj, structured_output=app_state.get_setting("cookie_structured_output", False))
+        if error:
+            raise SchemaValidationError(error)
+    except SchemaValidationError as exc:
+        # 统一错误形状：message/type/code/param 四字段，与 Express 通道及
+        # OpenAI SDK 重试逻辑的读取口径一致（旧实现缺 code/param）。
+        return JSONResponse(
+            status_code=400,
+            content=create_openai_error_response(
+                400, str(exc), "invalid_request_error"
+            ),
+        )
+
+    credentials = _cookie_credentials(request_obj, credential_record)
+    if isinstance(credentials, JSONResponse):
+        return credentials
+    record, cookie_str, project_id, account_id = credentials
+
+    force_builtin_search, search_selected, native_custom_tools, _forced_search, has_tools = _tool_selection(request_obj)
 
     # ===== 3. 解析模型名 =====
     model_display = request_obj.model
-    base_model_name, _ = split_model_alias(model_display)
+    base_model_name, _ = mc.split_model_alias(model_display)
     try:
         base_model_name = cookie_model_id(base_model_name, project_id)
         base_model_name, is_grounded_search = mc.translated_model_and_search(base_model_name)
@@ -247,7 +263,7 @@ def _prepare_cookie_generation(
         request_obj,
         _profile,
         _inj_settings,
-        has_tools=bool(_tool_info["declared"] or _tool_info["history"]),
+        has_tools=has_tools,
     )
 
     request_obj, text_transport = prepare_transport(
@@ -292,13 +308,13 @@ def _prepare_cookie_generation(
         thinking.get("mode") and not thinking.get("include_thoughts", True) and not request_obj._claude_disable_thinking
     )
     if strip_thoughts and cookie_debug:
-        print(
+        log.info(
             "🔎 [Studio 调试] 已启用响应侧思考剥离（batchGraphql 不支持 includeThoughts=false）。"
         )
 
     # 打印请求日志
     msg_count = len(request_obj.messages)
-    print(
+    log.info(
         f"→ [Studio] {base_model_name} | {msg_count} 条消息 | {'流式' if is_stream else '非流式'}"
     )
 

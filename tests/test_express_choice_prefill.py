@@ -8,7 +8,8 @@ from google.genai import types
 
 from main import app
 from runtime_state import app_state
-from test_req_round15_contracts import Round15Harness, chunks, request as sdk_request
+from response_harness import DualChannelHarness, request as sdk_request
+from sse_payloads import chunks
 from upstreams import express_pipeline, express_sdk
 
 
@@ -48,7 +49,7 @@ def visible_by_index(items):
     return result
 
 
-class ExpressChoicePrefillTests(Round15Harness):
+class ExpressChoicePrefillTests(DualChannelHarness):
     async def test_split_echoes_match_json_and_fake_sse_when_candidate_order_changes(self):
         self.settings.update(inject_prefill=PREFIX, prefill_mode="smart")
         generate = mock.AsyncMock(return_value=packet(

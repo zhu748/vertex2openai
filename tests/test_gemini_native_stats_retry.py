@@ -123,7 +123,7 @@ class NativeStatsRetryTests(unittest.TestCase):
         store = FailedRequestBodies()
         n = 0
         with (mock.patch.object(runtime_state.app_state, "failed_request_bodies", store),
-              mock.patch.object(native_passthrough, "_log_native_usage", wraps=native_passthrough._log_native_usage) as usage):
+              mock.patch.object(native_passthrough, "log_native_usage", wraps=native_passthrough.log_native_usage) as usage):
             for diagnostics in (False, True):
                 for capture in (False, True):
                     with self.subTest(diagnostics=diagnostics, capture=capture):
@@ -535,7 +535,7 @@ class NativeStatsRetryTests(unittest.TestCase):
                                   headers={"content-type": "text/event-stream"})
 
         async def run():
-            response = await gemini_native._relay_stream(upstream)
+            response = await native_passthrough.relay_stream(upstream)
             with self.assertRaises(httpx.ReadError):
                 async for _ in response.body_iterator:
                     pass
@@ -553,7 +553,7 @@ class NativeStatsRetryTests(unittest.TestCase):
             await asyncio.sleep(0.15)  # 异步延迟：超过 0.05s 快路径窗口
             return gemini_native._native_error(500, "boom")
 
-        with mock.patch.object(native_passthrough, "_passthrough_request", side_effect=slow_passthrough):
+        with mock.patch.object(native_passthrough, "passthrough_request", side_effect=slow_passthrough):
             response = self.post("streamGenerateContent", params={"alt": "sse"},
                                  headers={"x-goog-api-key": "client-key", "x-resumable": "1"})
         self.assertEqual(response.status_code, 200)  # 慢路径：SSE 先行
@@ -574,9 +574,9 @@ class NativeStatsRetryTests(unittest.TestCase):
 
         async def slow_passthrough(request, model, action, query, payload):
             await asyncio.sleep(0.15)
-            return await gemini_native._relay_stream(upstream)
+            return await native_passthrough.relay_stream(upstream)
 
-        with mock.patch.object(native_passthrough, "_passthrough_request", side_effect=slow_passthrough):
+        with mock.patch.object(native_passthrough, "passthrough_request", side_effect=slow_passthrough):
             response = self.post("streamGenerateContent", params={"alt": "sse"},
                                  headers={"x-goog-api-key": "client-key", "x-resumable": "1"})
         self.assertEqual(response.status_code, 200)
@@ -682,14 +682,14 @@ class NativeStatsRetryTests(unittest.TestCase):
 
     def test_upstream_base_url_trailing_slash_is_normalized(self):
         with mock.patch.object(native_catalog, "EXPRESS_BASE", "https://example.test/"):
-            self.assertEqual(gemini_native._build_upstream_url("gemini-test", "countTokens"),
+            self.assertEqual(native_catalog.build_upstream_url("gemini-test", "countTokens"),
                              "https://example.test/v1beta1/publishers/google/models/gemini-test:countTokens")
 
 
 class BufferedErrorInspectionTests(unittest.TestCase):
     def _record(self, body, *, action="generateContent", status=200, mime="application/json"):
         with (mock.patch.object(native_passthrough.json, "loads", wraps=json.loads) as loads,
-              mock.patch.object(native_passthrough, "stats") as stats, mock.patch.object(native_passthrough, "_log_native_usage") as log):
+              mock.patch.object(native_passthrough, "stats") as stats, mock.patch.object(native_passthrough, "log_native_usage") as log):
             native_passthrough._record_buffered_outcome("fixture", action, 0, status, mime, body)
         log.assert_called_once()
         return loads.call_count, log.call_args.args[0], stats.method_calls
@@ -770,10 +770,10 @@ class NativeResponseLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     is_disconnected=mock.AsyncMock(return_value=False))
                 async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: upstream)) as client:
                     with mock.patch.object(native_passthrough, "get_retry_settings", return_value=(retries, 0, 0)), \
-                         mock.patch.object(gemini_native, "_resolve_upstream_model_path", return_value="gemini-test"), \
+                         mock.patch.object(native_catalog, "resolve_upstream_model_path", return_value="gemini-test"), \
                          mock.patch("proxy_failover.get_effective_proxy_uris_for_account", return_value=[""]), \
                          mock.patch.object(native_passthrough, "passthrough_client_pool", types.SimpleNamespace(get=lambda *args: client)):
-                        task = asyncio.create_task(gemini_native._passthrough_request(
+                        task = asyncio.create_task(native_passthrough.passthrough_request(
                             request, "gemini-test", "streamGenerateContent", "alt=sse", b"{}"))
                         await asyncio.wait_for(started.wait(), 1)
                         task.cancel()
@@ -799,7 +799,7 @@ class NativeResponseLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     if message["type"] == fail_at:
                         raise OSError("disconnected")
                 with mock.patch.object(gemini_native, "stats", stats), mock.patch.object(native_passthrough, "stats", stats):
-                    response = await gemini_native._relay_stream(upstream)
+                    response = await native_passthrough.relay_stream(upstream)
                     with self.assertRaises((OSError, ClientDisconnect)):
                         await response({"type": "http", "asgi": {"spec_version": "2.4"}}, mock.AsyncMock(), send)
                 self.assertTrue(closed.is_set())
@@ -818,7 +818,7 @@ class NativeResponseLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 closed.set()
         upstream = httpx.Response(200, stream=Waiting(), headers={"content-type": "text/event-stream"})
         with mock.patch.object(gemini_native, "stats", ProxyStats()), mock.patch.object(native_passthrough, "stats", ProxyStats()):
-            response = await gemini_native._relay_stream(upstream)
+            response = await native_passthrough.relay_stream(upstream)
             with anyio.CancelScope() as scope:
                 async def send(message):
                     scope.cancel()

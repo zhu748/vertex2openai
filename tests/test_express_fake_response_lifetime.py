@@ -17,11 +17,12 @@ from PIL import Image
 
 import image_delivery
 import main
-from test_req_round15_contracts import Round15Harness, chunks, content, response
+from response_harness import DualChannelHarness, response
+from sse_payloads import chunks, content
 from upstreams import express_sdk
 
 
-class FakeImageLifetimeTests(Round15Harness):
+class FakeImageLifetimeTests(DualChannelHarness):
     async def drive_gated_request(self, *, cancel):
         self.settings.update(channel_mode="api_key", fake_streaming=True)
         store = Path(self.enterContext(TemporaryDirectory()))

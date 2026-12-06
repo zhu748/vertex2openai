@@ -31,7 +31,7 @@ from upstreams.cookie_response import (  # noqa: E402
     make_openai_chunk,
 )
 from upstreams.express_response import (  # noqa: E402
-    _chunk_openai_response_dict_for_sse,
+    chunk_openai_response_dict_for_sse,
 )
 
 
@@ -92,7 +92,7 @@ class ExpressFakeStreamFramingTests(unittest.TestCase):
 
     def _deltas(self, response_dict):
         frames = _collect_frames(
-            _chunk_openai_response_dict_for_sse(openai_response_dict=response_dict)
+            chunk_openai_response_dict_for_sse(openai_response_dict=response_dict)
         )
         payloads = [p for p in (_parse_sse(f) for f in frames) if p is not None]
         content_deltas = []

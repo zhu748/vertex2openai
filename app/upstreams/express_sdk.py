@@ -1,5 +1,6 @@
 from functools import partial
 
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import Request
@@ -10,7 +11,7 @@ from generation_config import create_generation_config
 from express_endpoint import resolve_express_model_path
 from model_resource import parse_google_model_resource
 from upstream_errors import create_openai_error_response
-from anti_truncation import prepare_transport, split_model_alias
+from anti_truncation import prepare_transport
 from upstreams.base import BaseUpstream
 from upstreams.request_preparation import prepare_messages
 from upstreams.express_pipeline import execute_gemini_call
@@ -35,10 +36,11 @@ OPENAI_SEARCH_SUFFIX = "-openaisearch"
 # 日志掩码统一用 express_key_probe.mask_key（2026-11 审查收敛：原先两处
 # 平行实现，短 Key 的掩码口径还不一致——空值 "(空)" vs "****"）。
 from express_key_probe import mask_key  # noqa: E402
+from logger import log
 
 
-def _normalize_model_name(model_name: str) -> tuple[str, bool, str | None]:
-    base_model_name, _ = split_model_alias(model_name)
+def normalize_model_name(model_name: str) -> tuple[str, bool, str | None]:
+    base_model_name, _ = mc.split_model_alias(model_name)
     if base_model_name == LEGACY_EXPRESS_PREFIX.strip():
         return "", False, "模型名称不能为空。"
 
@@ -103,7 +105,7 @@ def _build_thinking_config(
         thinking_config["thinking_level"] = t["level"].upper()
 
     if app_state.get_setting("debug_outbound", False):
-        print(f"🔎 [出站调试] Express 通道 模型={base_model_name} thinkingConfig={thinking_config}")
+        log.info(f"[出站调试] Express 通道 模型={base_model_name} thinkingConfig={thinking_config}")
 
     return thinking_config
 
@@ -135,14 +137,14 @@ def _log_resolved_endpoint(client: Any) -> None:
             if base_url == "https://aiplatform.googleapis.com/"
             else "自定义/区域端点"
         )
-        print(
+        log.info(
             f"🌐 [上游端点] 标准模式解析结果：base_url={base_url} api_version={api_version} "
             f"project={api.project} location={api.location} → {scope}。"
             "Express Key 模式下具体区域由 Google 后端路由，无法在客户端指定"
             "（如需强制指向某端点，可设环境变量 VERTEX_BASE_URL）。"
         )
     except Exception as e:
-        print(f"⚠️ [上游端点] 读取端点解析结果失败（不影响调用）：{e}")
+        log.warn(f"[上游端点] 读取端点解析结果失败（不影响调用）：{e}")
 
 
 class ExpressSDKUpstream(BaseUpstream):
@@ -153,43 +155,11 @@ class ExpressSDKUpstream(BaseUpstream):
 
     async def chat_completions(self, request_obj: OpenAIRequest, fastapi_request: Request, *, credential_record: dict=None) -> Response:
         track_configure(channel="express")
-        try:
-            validate_openai_request(request_obj, sdk_schema=True)
-        except SchemaValidationError as exc:
-            return JSONResponse(
-                status_code=400,
-                content=create_openai_error_response(400, str(exc), "invalid_request_error"),
-            )
-
+        admitted = self._admit_express_request(request_obj, fastapi_request, credential_record)
+        if isinstance(admitted, JSONResponse):
+            return admitted
+        base_model_name, is_grounded_search, key_record = admitted
         express_key_manager_instance = fastapi_request.app.state.express_key_manager
-
-        base_model_name, is_grounded_search, model_error = _normalize_model_name(request_obj.model)
-        if model_error:
-            print(f"❌ [模型名称] {model_error} 收到的模型名：{request_obj.model}")
-            return JSONResponse(
-                status_code=400,
-                content=create_openai_error_response(400, model_error, "invalid_request_error"),
-            )
-
-        if credential_record is None and express_key_manager_instance.get_total_keys() == 0:
-            error_msg = (
-                "未配置任何 Express API Key，无法调用 Gemini Express Mode"
-                "（请在控制台「通道与凭证」页添加，或设环境变量 VERTEX_EXPRESS_API_KEY）。"
-            )
-            print(f"❌ [密钥配置] {error_msg}")
-            return JSONResponse(
-                status_code=401,
-                content=create_openai_error_response(401, error_msg, "authentication_error"),
-            )
-
-        key_record = credential_record or express_key_manager_instance.get_express_record()
-        if not key_record:
-            error_msg = "没有可用的 Express API Key。"
-            print(f"❌ [密钥配置] {error_msg}")
-            return JSONResponse(
-                status_code=401,
-                content=create_openai_error_response(401, error_msg, "authentication_error"),
-            )
 
         express_api_key = key_record["key"]
         # The token outlives a rebuilt SDK facade but never leaves this generation.
@@ -225,99 +195,14 @@ class ExpressSDKUpstream(BaseUpstream):
         if client_to_use.chain.current:
             client_to_use.chain.log_current()
         _log_resolved_endpoint(client_to_use)
-        print(f"🌐 [上游端点] 使用官方 Gemini Express Mode SDK 调用模型 {base_model_name}。")
+        log.info(f"[上游端点] 使用官方 Gemini Express Mode SDK 调用模型 {base_model_name}。")
         if model_to_call != base_model_name:
-            print(f"🌐 [上游端点] 已钉定 location：{model_to_call}")
+            log.info(f"[上游端点] 已钉定 location：{model_to_call}")
 
-        profile = mc.get_profile(base_model_name)
-
-        # The qualified Search row may own distinct generation settings.
-        # Use its existing defaults snapshot for injection and thinking too,
-        # but leave location, retries, and synthetic-alias admission on base.
-        search_alias = _qualified_search_alias(request_obj.model, base_model_name)
-        search_settings = None
-        generation_policy = _inj_settings
-        if search_alias:
-            search_settings, exact_row = app_state.get_model_settings_with_owner(search_alias)
-            if exact_row:
-                generation_policy = search_settings
-        request_obj, prefill_text, prefill_active = prepare_messages(
-            request_obj, profile, generation_policy
+        generation = self._prepare_generation(
+            request_obj, base_model_name, is_grounded_search,
+            route_path=getattr(getattr(fastapi_request, "scope", {}).get("route"), "path", None),
         )
-
-        # Only Chat exposes this exact Part extension. Claude's shared SDK
-        # adapter must retain its existing buffered block ordering.
-        matched_route = getattr(fastapi_request, "scope", {}).get("route")
-        request_obj, text_transport = prepare_transport(
-            request_obj,
-            base_model_name,
-            _inj_settings,
-            search=is_grounded_search,
-            # Record request/model eligibility; the actual SDK method is chosen
-            # after prompt preparation, which may span a Console settings save.
-            native_stream=True,
-            prefill=prefill_active or bool(prefill_text),
-            preserve_exact_empty_thought=getattr(matched_route, "path", None) == "/v1/chat/completions",
-        )
-        # Only identical lookup keys share the prepared sampling defaults. Aliases
-        # may own a distinct raw row; global wire controls still resolve at build time.
-        sampling = _inj_settings if not profile["is_image"] and request_obj.model.strip() == base_model_name else None
-        gen_config_dict = create_generation_config(request_obj, settings=search_settings, sampling=sampling)
-        # The translated endpoint owns this terminal and output budget. Do not
-        # let the SDK consume CONTINUATION by issuing a second generation.
-        gen_config_dict["automatic_continuation"] = False
-        thinking_config = _build_thinking_config(
-            base_model_name, request_obj, prefill_active=prefill_active, settings=generation_policy
-        )
-        if thinking_config:
-            gen_config_dict["thinking_config"] = thinking_config
-
-        _tools_disabled = (
-            isinstance(request_obj.tool_choice, str) and request_obj.tool_choice.lower() == "none"
-        )
-        if is_grounded_search and not _tools_disabled:
-            search_tool = {"google_search": {}}
-            if "tools" in gen_config_dict and isinstance(gen_config_dict["tools"], list):
-                if search_tool not in gen_config_dict["tools"]:
-                    gen_config_dict["tools"].append(search_tool)
-            else:
-                gen_config_dict["tools"] = [search_tool]
-            print(f"🔎 [搜索增强] 已为模型 {base_model_name} 启用 Google Search 工具。")
-
-        if request_obj.tools or is_grounded_search or "tools" in gen_config_dict:
-            functions = [item["name"] for tool in gen_config_dict.get("tools", [])
-                         for item in tool.get("function_declarations", [])]
-            search_enabled = any("google_search" in tool for tool in gen_config_dict.get("tools", []))
-            choice_label = (normalized_tool_name(request_obj.tool_choice)
-                            if isinstance(request_obj.tool_choice, dict) else request_obj.tool_choice or "auto")
-            print(f"🛠️ [Express 工具] 函数声明：{'、'.join(functions[:5]) or '无'}"
-                  f" | 内建搜索：{'启用' if search_enabled else '关闭'}"
-                  f" | tool_choice={choice_label}。")
-
-        # 传入真实模型名：create_gemini_prompt 需要它来判断是否对缺失的思考签名
-        # 启用官方哨兵（仅 Gemini 3.x 强校验，见 thought_signatures.resolve_tool_call_signature）
-        prompt_func = partial(create_gemini_prompt, model_name=base_model_name)
-        if request_obj._completion_target == "responses":
-            prompt_func = partial(prompt_func, literal_text=True)
-
-        if app_state.get_setting("debug_outbound", False):
-            _dbg = {
-                k: v
-                for k, v in gen_config_dict.items()
-                if k
-                in (
-                    "temperature",
-                    "top_p",
-                    "top_k",
-                    "candidate_count",
-                    "max_output_tokens",
-                    "stop_sequences",
-                    "thinking_config",
-                    "response_modalities",
-                    "image_config",
-                )
-            }
-            print(f"🔎 [出站调试] Express 通道 生成参数={_dbg}")
 
         # 本轮请求内已被隔离的坏凭证（鉴权失败/欠费）
         dead_keys: set = set()
@@ -368,21 +253,27 @@ class ExpressSDKUpstream(BaseUpstream):
             pid = (key_record or {}).get("project_id") or "未绑定"
             return f"{pos} Express API Key（{mask_key(express_api_key)} | 项目={pid}）"
 
+        # 传入真实模型名：create_gemini_prompt 需要它来判断是否对缺失的思考签名
+        # 启用官方哨兵（仅 Gemini 3.x 强校验，见 thought_signatures.resolve_tool_call_signature）
+        prompt_func = partial(create_gemini_prompt, model_name=base_model_name)
+        if generation.request_obj._completion_target == "responses":
+            prompt_func = partial(prompt_func, literal_text=True)
+
         return await execute_gemini_call(
             client_to_use,
             model_to_call,
             prompt_func,
-            gen_config_dict,
-            request_obj,
+            generation.gen_config_dict,
+            generation.request_obj,
             fastapi_request=fastapi_request,
-            prefill_text=prefill_text,
+            prefill_text=generation.prefill_text,
             # 钉定路径万一不对（Project ID 与 Key 不同项目、该区域没有此模型），
             # 自动退回裸模型名重试一次。退回重试复用同一个池化客户端
             # （同 Key 同签名 → 同实例，零额外开销）。
             fallback_model=(base_model_name if model_to_call != base_model_name else None),
             fallback_client_factory=(lambda: client_to_use),
             retry_target_factory=retry_target_factory,
-            text_transport=text_transport,
+            text_transport=generation.text_transport,
             credential_describer=_describe_current_credential,
             bind_signature_replay=True,
             pin_route_identity=pin_route_identity,
@@ -390,4 +281,149 @@ class ExpressSDKUpstream(BaseUpstream):
 
 
 # 公共别名（2026-11 P2-7）：claude_api 不再 import 下划线私有名。
-normalize_model_name = _normalize_model_name
+
+    def _admit_express_request(self, request_obj: OpenAIRequest, fastapi_request: Request,
+                                   credential_record: dict | None) -> Response | tuple[str, bool, dict]:
+        """协议校验、模型名归一与 Key 选择；任一前置条件不满足时返回对应的错误响应。"""
+        try:
+            validate_openai_request(request_obj, sdk_schema=True)
+        except SchemaValidationError as exc:
+            return JSONResponse(
+                status_code=400,
+                content=create_openai_error_response(400, str(exc), "invalid_request_error"),
+            )
+
+        manager = fastapi_request.app.state.express_key_manager
+
+        base_model_name, is_grounded_search, model_error = normalize_model_name(request_obj.model)
+        if model_error:
+            print(f"❌ [模型名称] {model_error} 收到的模型名：{request_obj.model}")
+            return JSONResponse(
+                status_code=400,
+                content=create_openai_error_response(400, model_error, "invalid_request_error"),
+            )
+
+        if credential_record is None and manager.get_total_keys() == 0:
+            error_msg = (
+                "未配置任何 Express API Key，无法调用 Gemini Express Mode"
+                "（请在控制台「通道与凭证」页添加，或设环境变量 VERTEX_EXPRESS_API_KEY）。"
+            )
+            log.error(f"[密钥配置] {error_msg}")
+            return JSONResponse(
+                status_code=401,
+                content=create_openai_error_response(401, error_msg, "authentication_error"),
+            )
+
+        key_record = credential_record or manager.get_express_record()
+        if not key_record:
+            error_msg = "没有可用的 Express API Key。"
+            log.error(f"[密钥配置] {error_msg}")
+            return JSONResponse(
+                status_code=401,
+                content=create_openai_error_response(401, error_msg, "authentication_error"),
+            )
+
+        return base_model_name, is_grounded_search, key_record
+
+    def _prepare_generation(self, request_obj: OpenAIRequest, base_model_name: str, is_grounded_search: bool,
+                            *, route_path: str | None) -> "_ExpressGeneration":
+        """消息准备、传输桥与生成参数装配（含搜索工具、思考配置与出站调试输出）；只装配，不发请求。"""
+        _inj_settings = app_state.get_model_settings(base_model_name)
+        profile = mc.get_profile(base_model_name)
+
+        # The qualified Search row may own distinct generation settings.
+        # Use its existing defaults snapshot for injection and thinking too,
+        # but leave location, retries, and synthetic-alias admission on base.
+        search_alias = _qualified_search_alias(request_obj.model, base_model_name)
+        search_settings = None
+        generation_policy = _inj_settings
+        if search_alias:
+            search_settings, exact_row = app_state.get_model_settings_with_owner(search_alias)
+            if exact_row:
+                generation_policy = search_settings
+        request_obj, prefill_text, prefill_active = prepare_messages(
+            request_obj, profile, generation_policy
+        )
+
+        # Only Chat exposes this exact Part extension. Claude's shared SDK
+        # adapter must retain its existing buffered block ordering.
+        request_obj, text_transport = prepare_transport(
+            request_obj,
+            base_model_name,
+            _inj_settings,
+            search=is_grounded_search,
+            # Record request/model eligibility; the actual SDK method is chosen
+            # after prompt preparation, which may span a Console settings save.
+            native_stream=True,
+            prefill=prefill_active or bool(prefill_text),
+            preserve_exact_empty_thought=route_path == "/v1/chat/completions",
+        )
+        # Only identical lookup keys share the prepared sampling defaults. Aliases
+        # may own a distinct raw row; global wire controls still resolve at build time.
+        sampling = _inj_settings if not profile["is_image"] and request_obj.model.strip() == base_model_name else None
+        gen_config_dict = create_generation_config(request_obj, settings=search_settings, sampling=sampling)
+        # The translated endpoint owns this terminal and output budget. Do not
+        # let the SDK consume CONTINUATION by issuing a second generation.
+        gen_config_dict["automatic_continuation"] = False
+        thinking_config = _build_thinking_config(
+            base_model_name, request_obj, prefill_active=prefill_active, settings=generation_policy
+        )
+        if thinking_config:
+            gen_config_dict["thinking_config"] = thinking_config
+
+        _tools_disabled = (
+            isinstance(request_obj.tool_choice, str) and request_obj.tool_choice.lower() == "none"
+        )
+        if is_grounded_search and not _tools_disabled:
+            search_tool = {"google_search": {}}
+            if "tools" in gen_config_dict and isinstance(gen_config_dict["tools"], list):
+                if search_tool not in gen_config_dict["tools"]:
+                    gen_config_dict["tools"].append(search_tool)
+            else:
+                gen_config_dict["tools"] = [search_tool]
+            log.info(f"[搜索增强] 已为模型 {base_model_name} 启用 Google Search 工具。")
+
+        if request_obj.tools or is_grounded_search or "tools" in gen_config_dict:
+            functions = [item["name"] for tool in gen_config_dict.get("tools", [])
+                         for item in tool.get("function_declarations", [])]
+            search_enabled = any("google_search" in tool for tool in gen_config_dict.get("tools", []))
+            choice_label = (normalized_tool_name(request_obj.tool_choice)
+                            if isinstance(request_obj.tool_choice, dict) else request_obj.tool_choice or "auto")
+            log.info(f"[Express 工具] 函数声明：{'、'.join(functions[:5]) or '无'}"
+                  f" | 内建搜索：{'启用' if search_enabled else '关闭'}"
+                  f" | tool_choice={choice_label}。")
+
+        if app_state.get_setting("debug_outbound", False):
+            _dbg = {
+                k: v
+                for k, v in gen_config_dict.items()
+                if k
+                in (
+                    "temperature",
+                    "top_p",
+                    "top_k",
+                    "candidate_count",
+                    "max_output_tokens",
+                    "stop_sequences",
+                    "thinking_config",
+                    "response_modalities",
+                    "image_config",
+                )
+            }
+            print(f"🔎 [出站调试] Express 通道 生成参数={_dbg}")
+
+        return _ExpressGeneration(
+            request_obj=request_obj, prefill_text=prefill_text, prefill_active=prefill_active,
+            text_transport=text_transport, gen_config_dict=gen_config_dict,
+        )
+
+
+@dataclass(frozen=True)
+class _ExpressGeneration:
+    """`_prepare_generation` 的产物：装配完成、可直接交给 execute_gemini_call 的一组对象。"""
+
+    request_obj: OpenAIRequest
+    prefill_text: str
+    prefill_active: bool
+    text_transport: Any
+    gen_config_dict: dict[str, Any]

@@ -21,7 +21,7 @@ class SdkCapacityTests(unittest.IsolatedAsyncioTestCase):
 
         for patcher in (
             mock.patch.object(client_pool, "express_sdk_pool", self.pool),
-            mock.patch.object(client_pool, "_closer", self.closer),
+            mock.patch.object(client_pool, "closer", self.closer),
             mock.patch.object(client_pool, "_sdk_signature", return_value=("local",)),
             mock.patch.object(client_pool, "get_http_options", return_value=None),
             mock.patch.object(client_pool.genai, "Client", side_effect=make),

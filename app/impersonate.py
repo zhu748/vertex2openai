@@ -19,7 +19,7 @@ from proxy_tls import build_httpx_proxy
 from stream_cleanup import AttemptCancellation
 
 from runtime_state import app_state
-from client_pool import _LeasedAsyncClientPool, _closer, register_extra_pool_closer, schedule_graceful_close
+from client_pool import LeasedAsyncClientPool, closer, register_extra_pool_closer, schedule_graceful_close
 
 # 控制台可选的伪装档案（curl_cffi 泛别名会跟随其内置的最新浏览器版本）
 SUPPORTED_PROFILES = ("off", "chrome", "edge", "safari", "firefox", "safari_ios")
@@ -372,7 +372,7 @@ def _create_upstream_client(client_kwargs: dict, shape: tuple[str, int | None] |
 _UPSTREAM_POOL_MAX = 16
 
 
-class _UpstreamClientPool(_LeasedAsyncClientPool):
+class _UpstreamClientPool(LeasedAsyncClientPool):
     """按生效的 Cookie 传输形态分桶；纯 HTTPX 不因 curl 容量变化分桶。"""
 
     _namespace = "cookie"
@@ -398,7 +398,7 @@ class _UpstreamClientPool(_LeasedAsyncClientPool):
     def get(self, client_kwargs: dict, factory: Callable[[dict, tuple[str, int | None]], Any], *, usage=None) -> Any:
         shape = _transport_shape()
         sig = self._signature(client_kwargs, shape)
-        return self._get_or_create(sig, _closer, factory, client_kwargs, shape,
+        return self._get_or_create(sig, closer, factory, client_kwargs, shape,
                                    usage=usage, schedule=schedule_graceful_close)
 
 

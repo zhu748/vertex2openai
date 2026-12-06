@@ -9,7 +9,8 @@ from google.genai import types
 
 from claude_protocol import openai_completion_to_anthropic
 from routes import chat_api
-from test_req_round15_contracts import Round15Harness, chunks, request, response
+from response_harness import DualChannelHarness, request, response
+from sse_payloads import chunks
 from upstreams import cookie_delivery, cookie_proxy
 from upstreams.cookie_native import NativeAssembler
 from upstreams.cookie_response import extract_events
@@ -19,7 +20,7 @@ def wire(parts, finish):
     return {"results": [{"data": {"candidates": [{"content": {"parts": parts}, "finishReason": finish}]}}]}
 
 
-class TerminalSemanticsTests(Round15Harness):
+class TerminalSemanticsTests(DualChannelHarness):
     async def express_modes(self, source):
         async def generate(**kwargs):
             return source
@@ -34,7 +35,7 @@ class TerminalSemanticsTests(Round15Harness):
 
         self.http_request.headers = {}
         self.http_request.query_params = {}
-        with mock.patch.object(chat_api, "_call_upstream", invoke):
+        with mock.patch.object(chat_api, "call_upstream", invoke):
             yield "json", await chat_api.chat_completions(self.http_request, request(), "test")
             for fake in (False, True):
                 self.settings["fake_streaming"] = fake

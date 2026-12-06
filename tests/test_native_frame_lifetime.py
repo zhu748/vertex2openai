@@ -33,8 +33,8 @@ class FrameLifetime(IsolatedAsyncioTestCase):
             refs.append(weakref.ref(obj))
             return obj
 
-        state = native._NativeStreamState()
-        source = native._native_sse_frames(Wire(first, heartbeat), state=state)
+        state = native.NativeStreamState()
+        source = native.native_sse_frames(Wire(first, heartbeat), state=state)
         self.addAsyncCleanup(source.aclose)
         with patch.object(native.json, "loads", tracked):
             self.assertEqual(await anext(source), first)
@@ -80,8 +80,8 @@ class FrameLifetime(IsolatedAsyncioTestCase):
                     parsed.append((type(data), weakref.ref(tree)))
                     return tree
 
-                state = native._NativeStreamState()
-                source = native._native_sse_frames(Wire(frame[:1024], frame[1024:-1], frame[-1:], heartbeat), state=state)
+                state = native.NativeStreamState()
+                source = native.native_sse_frames(Wire(frame[:1024], frame[1024:-1], frame[-1:], heartbeat), state=state)
                 try:
                     with patch.object(native.json, "loads", tracked):
                         self.assertEqual(await anext(source), frame)

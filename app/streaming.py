@@ -173,7 +173,7 @@ def _close_late_setup(setup: asyncio.Task):
 async def close_setup_task(setup: asyncio.Task, *, join: bool = False) -> None:
     """等待/取消快窗口 setup 任务，并关闭其持有的流式结果。
 
-    chat_api._call_upstream 与 prepare_sse 的快窗口包装共用：
+    chat_api.call_upstream 与 prepare_sse 的快窗口包装共用：
     - 未完成且未在取消中的任务先取消（cancelling 检查避免重复取消）；
     - StreamingResponse 结果统一走 aclose（触发响应 cleanup 链）。
     """

@@ -61,7 +61,7 @@ class NativeDisconnectTests(unittest.IsolatedAsyncioTestCase):
               patch.object(credential_manager, "has_cookie_record", return_value=cookie),
               patch.object(gemini_native.app_state, "get_channel_mode", return_value="web_proxy" if cookie else "api_key"),
               patch.object(cookie_native if cookie else native_passthrough,
-                           "_handle_native_request_impl" if cookie else "_passthrough_request_impl", upstream)):
+                           "_handle_native_request_impl" if cookie else "passthrough_request_impl", upstream)):
             if stream:
                 # A successful handoff retains the leased array body through
                 # ASGI delivery. The cancellation helper must not consume it.

@@ -86,8 +86,8 @@ class CredentialsRepository:
         return [rec for item in stored if (rec := self._normalize_express_record(item))]
 
     def get_express_keys(self) -> list:
-        with self._host._lock:
-            return self._express_records(self._host._committed)
+        with self._host.state_lock:
+            return self._express_records(self._host.committed_state)
 
     def _cookie_records(self, state: dict) -> list:
         return [rec for item in self._cookie_items(state) if (rec := self._normalize_cookie_record(item))]
@@ -104,8 +104,8 @@ class CredentialsRepository:
         return records, revision
 
     def credential_snapshot(self, kind: str, *, committed=True) -> tuple[list, str]:
-        with self._host._lock:
-            return self._snapshot_from(self._host._committed if committed else self._host._state, kind)
+        with self._host.state_lock:
+            return self._snapshot_from(self._host.committed_state if committed else self._host.live_state, kind)
 
     def _check_credential_revision(self, kind: str, expected_revision: str | None) -> None:
         # Called while the mutation lock is held; optional for legacy API clients.
@@ -121,10 +121,10 @@ class CredentialsRepository:
         """
         clean = self._clean_express_records(records)
         saved = []
-        with self._host._write_transaction(on_saved=saved.append) as commit:
+        with self._host.write_transaction(on_saved=saved.append) as commit:
             self._check_credential_revision("keys", expected_revision)
-            self._host._state["express_keys"] = clean
-            self._host._state["express_keys_initialized"] = True
+            self._host.live_state["express_keys"] = clean
+            self._host.live_state["express_keys_initialized"] = True
             commit()
         log.info(f"🔑 [状态管理器] 已保存 {len(clean)} 个 Express API Key。")
         return self._snapshot_from(saved[0], "keys")
@@ -151,8 +151,8 @@ class CredentialsRepository:
         project_id = (project_id or "").strip()
         source = source if source in ("auto", "manual") else ""
         saved = []
-        with self._host._write_transaction(on_saved=saved.append) as commit:
-            stored = self._host._state.get("express_keys")
+        with self._host.write_transaction(on_saved=saved.append) as commit:
+            stored = self._host.live_state.get("express_keys")
             if not isinstance(stored, list):
                 return False
             changed = False
@@ -171,7 +171,7 @@ class CredentialsRepository:
                 new_list.append(rec)
             if not changed:
                 return False
-            self._host._state["express_keys"] = new_list
+            self._host.live_state["express_keys"] = new_list
             commit()
         # Reload may supersede the whole snapshot. Only the two fields this
         # editor owns determine a conflict; return the winning list/revision.
@@ -192,17 +192,17 @@ class CredentialsRepository:
         因此用户在控制台把 Key 全删光并保存后，重启也不会被环境变量重新灌回来。
         """
         result = 0
-        with self._host._write_transaction() as commit:
-            if self._host._state.get("express_keys_initialized"):
+        with self._host.write_transaction() as commit:
+            if self._host.live_state.get("express_keys_initialized"):
                 return 0
-            existing = self._host._state.get("express_keys")
+            existing = self._host.live_state.get("express_keys")
             if isinstance(existing, list) and existing:
-                self._host._state["express_keys_initialized"] = True
+                self._host.live_state["express_keys_initialized"] = True
                 result = 0
             else:
                 clean = self._clean_express_records(env_keys)
-                self._host._state["express_keys"] = clean
-                self._host._state["express_keys_initialized"] = True
+                self._host.live_state["express_keys"] = clean
+                self._host.live_state["express_keys_initialized"] = True
                 result = len(clean)
                 if clean:
                     log.info(f"📥 [状态管理器] 已从环境变量 VERTEX_EXPRESS_API_KEY 一次性导入 {len(clean)} 个 Key，"
@@ -241,8 +241,8 @@ class CredentialsRepository:
         return app_config.initial_cookie_accounts(project)
 
     def get_cookie_accounts(self, *, committed=True) -> list:
-        with self._host._lock:
-            return self._cookie_records(self._host._committed if committed else self._host._state)
+        with self._host.state_lock:
+            return self._cookie_records(self._host.committed_state if committed else self._host.live_state)
 
     def _enabled_cookie_by_id(self, state: dict, account_id: str) -> dict | None:
         if account_id:
@@ -258,9 +258,9 @@ class CredentialsRepository:
 
     def get_cookie_dispatch_account(self, account_id: str) -> dict | None:
         """A queued job carries an identity, never authority to send a stale credential."""
-        with self._host._lock:
-            saved = self._enabled_cookie_by_id(self._host._committed, account_id)
-            if saved and self._host._inflight and saved != self._enabled_cookie_by_id(self._host._state, account_id):
+        with self._host.state_lock:
+            saved = self._enabled_cookie_by_id(self._host.committed_state, account_id)
+            if saved and self._host.has_inflight_save and saved != self._enabled_cookie_by_id(self._host.live_state, account_id):
                 # An edit of THIS account is pending. Neither its old nor provisional
                 # credentials should start new traffic, and we never wait on disk I/O.
                 return None
@@ -285,21 +285,21 @@ class CredentialsRepository:
 
     def _store_cookie_accounts(self, clean: list) -> None:
         """Replace records and their revision together inside a write transaction."""
-        self._host._state["cookie_accounts"] = clean
-        epoch = self._host._state.get("cookie_accounts_revision", 0)
-        self._host._state["cookie_accounts_revision"] = (epoch if isinstance(epoch, int) else 0) + 1
-        self._host._state["cookie_accounts_initialized"] = True
-        self._host._state.pop("google_cookie", None)
+        self._host.live_state["cookie_accounts"] = clean
+        epoch = self._host.live_state.get("cookie_accounts_revision", 0)
+        self._host.live_state["cookie_accounts_revision"] = (epoch if isinstance(epoch, int) else 0) + 1
+        self._host.live_state["cookie_accounts_initialized"] = True
+        self._host.live_state.pop("google_cookie", None)
 
     def set_legacy_cookie(self, cookie: str, project_id: str = "", *, clear: bool = False) -> bool:
         """Edit the first enabled account under the same lock as manual list saves."""
-        with self._host._write_transaction() as commit:
+        with self._host.write_transaction() as commit:
             records = self.get_cookie_accounts(committed=False)
             active = next((rec for rec in records if rec["enabled"]), None)
             if clear:
                 if active is not None:
                     records.remove(active)
-                if active is not None or "cookie_accounts" not in self._host._state:
+                if active is not None or "cookie_accounts" not in self._host.live_state:
                     self._store_cookie_accounts(records)
                     commit()
                 return True
@@ -326,8 +326,8 @@ class CredentialsRepository:
                 # background rotation uses update_cookie_account_cookie, not this epoch.
                 self._store_cookie_accounts(records)
                 commit()
-            if project_id and project_id != self._host._state.get("google_project_id"):
-                self._host._state["google_project_id"] = project_id
+            if project_id and project_id != self._host.live_state.get("google_project_id"):
+                self._host.live_state["google_project_id"] = project_id
                 commit()
             return True
 
@@ -337,7 +337,7 @@ class CredentialsRepository:
         # identities before applying blank-cookie preservation by ID or touching state.
         clean = self._clean_cookie_accounts(records, reject_duplicates=True)
         saved = []
-        with self._host._write_transaction(on_saved=saved.append) as commit:
+        with self._host.write_transaction(on_saved=saved.append) as commit:
             self._check_credential_revision("cookies", expected_revision)
             if preserve_cookie_ids:
                 current = {rec["id"]: rec for rec in self.get_cookie_accounts(committed=False)}
@@ -356,8 +356,8 @@ class CredentialsRepository:
 
 
     def import_env_cookie_accounts_once(self) -> int:
-        with self._host._write_transaction() as commit:
-            if self._host._state.get("cookie_accounts_initialized"):
+        with self._host.write_transaction() as commit:
+            if self._host.live_state.get("cookie_accounts_initialized"):
                 return 0
             records = self._clean_cookie_accounts(self.get_cookie_accounts(committed=False))
             self._store_cookie_accounts(records)
@@ -377,8 +377,8 @@ class CredentialsRepository:
         new_cookie = str(new_cookie or "").strip()
         if not account_id or not new_cookie:
             return False
-        with self._host._write_transaction() as commit:
-            records = self._host._state.get("cookie_accounts")
+        with self._host.write_transaction() as commit:
+            records = self._host.live_state.get("cookie_accounts")
             if not isinstance(records, list) or not records:
                 return False
             hit = False
@@ -400,7 +400,7 @@ class CredentialsRepository:
             # under this transaction; never delete/merge the other account.
             if any(rec["id"] != account_id and rec["cookie"] == new_cookie for rec in cleaned):
                 raise CookieAccountConflictError("新令牌与另一已保存账号的 Cookie 重复；未更改任何账号。")
-            self._host._state["cookie_accounts"] = cleaned
-            self._host._state["cookie_accounts_initialized"] = True
+            self._host.live_state["cookie_accounts"] = cleaned
+            self._host.live_state["cookie_accounts_initialized"] = True
             commit()
         return True

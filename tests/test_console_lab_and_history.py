@@ -237,7 +237,7 @@ def test_console_abort_publishes_one_retained_terminal_and_preserves_partial_out
                         closed.set()
                 return StreamingResponse(chunks(), media_type="text/event-stream")
 
-        with patch.object(chat_api, "_call_upstream", upstream):
+        with patch.object(chat_api, "call_upstream", upstream):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
                 assert (await client.post("/api/login", json={"password": "lab-test-password"})).status_code == 200
                 body = {"model": "fixture-live", "stream": stream,

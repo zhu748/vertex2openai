@@ -18,6 +18,7 @@ from google.genai import types
 from google.genai.errors import ServerError  # B017 断言收窄用
 
 import upstreams.express_pipeline as api_helpers
+from upstreams.express_response import sse_frame  # noqa: E402
 import client_pool
 import config
 import cookie_auth
@@ -43,7 +44,7 @@ class StreamSizeTests(unittest.TestCase):
             response = types.GenerateContentResponse(candidates=[types.Candidate(
                 content=types.Content(role="model", parts=[types.Part(text="x" * 64)]),
                 finish_reason="STOP" if i == count - 1 else None)])
-            frame = api_helpers.convert_chunk_to_openai(response, "gemini-3.6-flash", "fixed", indexer=indexer)
+            frame = sse_frame(api_helpers.build_chunk_payload(response, "gemini-3.6-flash", "fixed", indexer=indexer))
             total += len(frame.encode())
             if i < count - 1:
                 self.assertNotIn("ordinary_parts", frame)
@@ -136,7 +137,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             client = SimpleNamespace(close=mock.Mock(), aio=SimpleNamespace(aclose=mock.AsyncMock()))
             made.append(client)
             return client
-        with mock.patch.object(client_pool, "_closer", closer), \
+        with mock.patch.object(client_pool, "closer", closer), \
              mock.patch.object(client_pool, "_sdk_signature", return_value=("one-shape",)), \
              mock.patch.object(client_pool, "get_http_options", return_value=None), \
              mock.patch.object(client_pool.genai, "Client", side_effect=make):
@@ -155,7 +156,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         closer = client_pool._GracefulCloser()
         pool = client_pool.HttpxClientPool(maxsize=1)
         factory = mock.Mock(side_effect=lambda: SimpleNamespace(aclose=mock.AsyncMock()))
-        with mock.patch.object(client_pool, "_closer", closer), \
+        with mock.patch.object(client_pool, "closer", closer), \
              mock.patch.object(client_pool, "_direct_signature", side_effect=lambda uri: (uri,)):
             first = pool.get(factory, "one")
             pool.get(factory, "two")
@@ -172,7 +173,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             c = SimpleNamespace(aclose=mock.AsyncMock())
             made.append(c)
             return c
-        with mock.patch.object(client_pool, "_closer", closer), \
+        with mock.patch.object(client_pool, "closer", closer), \
              mock.patch.object(client_pool, "_direct_signature", side_effect=lambda uri: (uri,)):
             usage = proxy_resolver.ProxyUsage()
             token = proxy_resolver.current_proxy_usage.set(usage)

@@ -4,7 +4,8 @@ import unittest
 from google.genai import types
 
 from prefill import PrefillDeduper, strip_prefill_overlap
-from test_req_round15_contracts import Round15Harness, chunks, content, request, response
+from response_harness import DualChannelHarness, request, response
+from sse_payloads import chunks, content
 
 
 FORECAST = "".join(f"{i:04d} weather bulletin for city A; " for i in range(230))
@@ -65,7 +66,7 @@ class LongPrefillTests(unittest.TestCase):
         self.assertEqual(middle.feed("0001 weather"), "0001 weather")
 
 
-class LongPrefillDeliveryTests(Round15Harness):
+class LongPrefillDeliveryTests(DualChannelHarness):
     async def test_both_true_streams_emit_one_forecast_and_keep_signature_and_finish(self):
         self.settings.update(inject_prefill=UNICODE, prefill_mode="smart", fake_streaming=False)
         # Cross the old cap before reaching the end of the template. A signed,

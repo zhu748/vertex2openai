@@ -27,7 +27,8 @@ from proxy_failover import ProxyChain
 from request_connection import BodyTooLargeError
 from request_tracking import RequestTrace
 from response_validation import IncompleteResponseError
-from routes import chat_api, claude_api, gemini_native
+from routes import chat_api, claude_api
+from upstreams import native_passthrough
 
 
 class JSONBoundaryTests(unittest.TestCase):
@@ -334,7 +335,7 @@ class IngressASGITests(unittest.IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://test') as client:
             headers = {'Authorization': 'Bearer ' + config.API_KEY, 'Content-Type': 'application/json'}
             body = b'{"model":"gemini-2.5-flash","messages":[],"unused":[' + b'{},' * 100 + b'{}]}'
-            with mock.patch.object(ingress, 'MAX_JSON_ITEMS', 100), mock.patch('routes.chat_api._call_upstream') as upstream:
+            with mock.patch.object(ingress, 'MAX_JSON_ITEMS', 100), mock.patch('routes.chat_api.call_upstream') as upstream:
                 response = await client.post('/v1/chat/completions', content=body, headers=headers)
                 self.assertEqual(response.status_code, 413)
                 upstream.assert_not_called()
@@ -374,7 +375,7 @@ class IngressASGITests(unittest.IsolatedAsyncioTestCase):
         store = resumable.ResumableStore()
         with mock.patch.object(chat_api, 'resumable_store', store), \
              mock.patch.object(chat_api, 'resumable_enabled', return_value=True), \
-             mock.patch.object(chat_api, '_call_upstream', side_effect=upstream):
+             mock.patch.object(chat_api, 'call_upstream', side_effect=upstream):
             task = asyncio.create_task(main.app(self.scope('/v1/chat/completions', [
                 (b'authorization', b'Bearer ' + config.API_KEY.encode())]), incoming.get, send))
             try:
@@ -552,7 +553,7 @@ class ProxyAndProtocolTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(expected, frames)
 
     async def test_native_terminal_state_rejects_content_but_accepts_usage_and_other_candidates(self):
-        state = gemini_native._NativeStreamState()
+        state = native_passthrough.NativeStreamState()
         state.inspect({'candidates': [{'index': 0, 'finishReason': 'STOP', 'content': {'parts': [{'text': 'first'}]}}]})
         state.inspect({'usageMetadata': {'totalTokenCount': 1}})
         state.inspect({'candidates': [{'index': 1, 'content': {'parts': [{'text': 'other'}]}, 'finishReason': 'STOP'}]})

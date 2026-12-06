@@ -104,7 +104,7 @@ class NativeErrorBodyStatusTests(unittest.IsolatedAsyncioTestCase):
         request = SimpleNamespace(app=app, is_disconnected=AsyncMock(return_value=False))
         limiter = admission.GenerationLimiter(default_limit=1)
         with patch.object(admission, "generation_limiter", limiter):
-            task = asyncio.create_task(native._passthrough_request(
+            task = asyncio.create_task(native.passthrough_request(
                 request, "gemini-3.6-flash", "generateContent", "", b"{}"))
             try:
                 await asyncio.wait_for(started.wait(), 1)
@@ -123,7 +123,7 @@ class NativeErrorBodyStatusTests(unittest.IsolatedAsyncioTestCase):
         send = Mock(side_effect=lambda _: httpx.Response(429, stream=stream))
         await self.setup_transport(send, retries=2)
         request = SimpleNamespace(app=app, is_disconnected=AsyncMock(return_value=False))
-        task = asyncio.create_task(native._passthrough_request_impl(
+        task = asyncio.create_task(native.passthrough_request_impl(
             request, "gemini-3.6-flash", "generateContent", "", b"{}"))
         await asyncio.wait_for(stream.reading.wait(), 1)
         task.cancel()

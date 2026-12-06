@@ -53,7 +53,7 @@ SINGBOX_PROXY_SCHEMES = {
 ALL_PROXY_SCHEMES = NATIVE_PROXY_SCHEMES | SINGBOX_PROXY_SCHEMES | BRIDGE_PROXY_SCHEMES
 
 
-def _uri_scheme(uri: str) -> str:
+def uri_scheme(uri: str) -> str:
     try:
         return (urlsplit(uri).scheme or "").strip().lower()
     except Exception:
@@ -70,7 +70,7 @@ def classify_proxy_uri(uri: str) -> str:
         return "direct"
     if value.lower() in DIRECT_TOKENS:
         return "direct"
-    scheme = _uri_scheme(value)
+    scheme = uri_scheme(value)
     if scheme in NATIVE_PROXY_SCHEMES:
         return "native"
     if scheme in SINGBOX_PROXY_SCHEMES:
@@ -597,7 +597,7 @@ def _parse_tuic(uri: str) -> dict:
 
 def parse_share_uri_to_outbound(uri: str) -> dict:
     """代理分享 URI → sing-box outbound JSON（dict）。只接受 sing-box 系协议。"""
-    scheme = _uri_scheme(uri)
+    scheme = uri_scheme(uri)
     if scheme == "vless":
         return _parse_vless(uri)
     if scheme == "vmess":
@@ -656,7 +656,7 @@ def validate_proxy_uri(uri: str) -> str:
             return ""
         except ProxyFormatError as exc:
             return str(exc)
-    scheme = _uri_scheme(value)
+    scheme = uri_scheme(value)
     return (
         f"协议必须是 {'/'.join(sorted(ALL_PROXY_SCHEMES))} 之一"
         f"（或 direct = 强制直连），收到的是「{scheme or '（无协议）'}」"
@@ -679,7 +679,7 @@ def mask_proxy_uri(uri: str) -> str:
         return ""
     if value.lower() in DIRECT_TOKENS:
         return "direct（强制直连）"
-    scheme = _uri_scheme(value)
+    scheme = uri_scheme(value)
     try:
         if scheme in BRIDGE_PROXY_SCHEMES:
             config = parse_bridge_proxy_uri(value)

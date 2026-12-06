@@ -50,6 +50,7 @@ from thought_signatures import (
     thought_signature_extra,
 )
 from usage import map_usage
+from logger import log
 
 if TYPE_CHECKING:
     from signature_replay import SDKSignatureReplay
@@ -169,7 +170,7 @@ def _extract_markdown_images_to_parts(text: str) -> Tuple[List[types.Part], str]
         try:
             parts.append(_markdown_image_part(match))
         except Exception as e:
-            print(f"⚠️ [图片处理] 提取 Markdown 图片失败，已跳过该图片：{e}")
+            log.warn(f"[图片处理] 提取 Markdown 图片失败，已跳过该图片：{e}")
             # Never forward rejected Base64 as text, even if every image failed.
             kept.append("[图片无法处理，已省略]")
         cursor = match.end()
@@ -610,7 +611,7 @@ def create_gemini_prompt(
     literal_text: bool = False,
 ) -> List[types.Content]:
     """Convert OpenAI messages to Gemini contents, preserving tool/signature boundaries."""
-    print("🔄 [消息转换] 正在将 OpenAI 格式消息转换为 Gemini contents。")
+    log.info("[消息转换] 正在将 OpenAI 格式消息转换为 Gemini contents。")
     # Responses input is typed text, even when it quotes a Chat attachment URL.
     history = None if literal_text else ManagedImageHistory.for_request()
     require_sig = requires_signature(model_name)
@@ -910,7 +911,7 @@ def _convert_image_to_markdown(image_data: bytes, mime_type: str) -> str:
         b64_data = base64.b64encode(image_data).decode("utf-8")
         return f"![Image](data:{mime_type};base64,{b64_data})"
     except Exception as e:
-        print(f"⚠️ [图片处理] 将 Gemini 图片转换为 Markdown 失败：{e}")
+        log.warn(f"[图片处理] 将 Gemini 图片转换为 Markdown 失败：{e}")
         return "[Image could not be displayed]"
 
 

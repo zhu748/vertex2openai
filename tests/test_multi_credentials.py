@@ -28,6 +28,7 @@ import main
 from models import OpenAIRequest
 import auth
 from routes import chat_api, gemini_native, models_api
+import channel_dispatch
 import runtime_state
 from runtime_state import AppState, app_state, get_effective_proxy_uri_for_key, get_effective_proxy_uris_for_account
 from upstreams import cookie_delivery, cookie_proxy
@@ -379,14 +380,14 @@ class RoutingTests(StateFixture, unittest.IsolatedAsyncioTestCase):
             return JSONResponse({"ok": True})
         request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(express_key_manager=ExpressKeyManager())),
                                   is_disconnected=mock.AsyncMock(return_value=False))
-        with mock.patch.object(chat_api.express_upstream, "chat_completions", side_effect=response), \
-             mock.patch.object(chat_api.cookie_upstream, "chat_completions", side_effect=response):
+        with mock.patch.object(channel_dispatch.express_upstream, "chat_completions", side_effect=response), \
+             mock.patch.object(channel_dispatch.cookie_upstream, "chat_completions", side_effect=response):
             for _ in range(4):
-                await chat_api._call_upstream(OpenAIRequest(model="gemini-test", messages=[]), request)
+                await chat_api.call_upstream(OpenAIRequest(model="gemini-test", messages=[]), request)
             self.assertEqual([r["project_id"] for r in called], ["kp1", "kp2", "cp1", "cp2"])
             called.clear()
             for _ in range(3):
-                await chat_api._call_upstream(OpenAIRequest(model="gemini-test", messages=[],
+                await chat_api.call_upstream(OpenAIRequest(model="gemini-test", messages=[],
                                                             response_format={"type": "json_object"}), request)
             self.assertTrue(all(r["channel"] == "express" for r in called))
 

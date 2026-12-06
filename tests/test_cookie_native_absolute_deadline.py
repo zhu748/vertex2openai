@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 import streaming
-from test_req_round15_contracts import chunks
+from sse_payloads import chunks
 from test_schema_contract_fidelity import MODEL, SchemaRouteHarness
 from upstreams import cookie_native
 

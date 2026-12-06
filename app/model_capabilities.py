@@ -24,6 +24,7 @@
 import re
 from typing import Any, Dict, Optional
 
+from capability_overrides import get_capability_override
 from model_resource import model_id_for_policy
 from models import normalize_content_part
 
@@ -132,7 +133,7 @@ def _clamp_level(level: str, levels: set) -> str:
     return sorted(levels)[0]
 
 
-def _collapse_level(level: str, levels: set) -> str:
+def collapse_level(level: str, levels: set) -> str:
     """把请求档位折叠到该模型的合法档位集合。
 
     对齐 vertex-master internal/transform/thinking.go supportedThinkingLevel
@@ -204,7 +205,7 @@ def supports_transport(model: str) -> bool:
             and not re.search(r"audio|tts|live|embed|video|robotics", name, re.I))
 
 
-def _strip_known_suffixes(name: str) -> str:
+def strip_known_suffixes(name: str) -> str:
     """去掉抗截断 / -search / 分辨率 / 思考档位别名，得到判断家族用的基础名。"""
     n, _ = split_model_alias(name.lower())
     for suf in ("-search", "-1k", "-2k", "-4k", "-512"):
@@ -251,7 +252,7 @@ def get_profile(model_name: str) -> Dict[str, Any]:
     cached = _profile_cache.get(raw)
     if cached is not None:
         return cached
-    profile = _apply_config_capability_override(_compute_profile(raw), _strip_known_suffixes(raw))
+    profile = _apply_config_capability_override(_compute_profile(raw), strip_known_suffixes(raw))
     if len(_profile_cache) >= _PROFILE_CACHE_LIMIT:
         _profile_cache.clear()
     _profile_cache[raw] = profile
@@ -267,9 +268,7 @@ def clear_profile_cache() -> None:
 
 
 def _apply_config_capability_override(profile: Dict[str, Any], name: str) -> Dict[str, Any]:
-    from model_loader import get_cached_model_capability_override
-
-    override = get_cached_model_capability_override(name)
+    override = get_capability_override(name)
     if not override:
         return profile
 
@@ -299,7 +298,7 @@ def _apply_config_capability_override(profile: Dict[str, Any], name: str) -> Dic
 
 def _compute_profile(name: str) -> Dict[str, Any]:
     """能力档案的实际计算（入参已 lower，由 get_profile 缓存后调用）。"""
-    name = _strip_known_suffixes(name)
+    name = strip_known_suffixes(name)
 
     # ---- 生图模型 ----
     # 识别规则："image" in name 覆盖 3.x 生图；"nano-banana" in name 覆盖 Nano Banana 家族
@@ -422,7 +421,7 @@ _EFFORT_ALIASES = {
 }
 
 
-def _norm_effort(e: Optional[str]) -> Optional[str]:
+def norm_effort(e: Optional[str]) -> Optional[str]:
     if not isinstance(e, str):
         return None
     s = e.strip().lower()
@@ -435,7 +434,7 @@ def _effort(request: Any) -> Optional[str]:
     e = getattr(request, "reasoning_effort", None)
     if not e and getattr(request, "model_extra", None):
         e = request.model_extra.get("reasoning_effort")
-    return _norm_effort(e)
+    return norm_effort(e)
 
 
 def _extra(request: Any, key: str) -> Any:
@@ -493,7 +492,7 @@ def resolve_thinking(model_name: str, request: Any, settings: Dict[str, Any],
         if suppress:
             # 压制：3.x 无法完全关闭思考 → 压到该模型最低合法档并隐藏
             # （NoMinimal 模型上 minimal 收敛为 low，对齐 vertex-master NONE→LOW）
-            return {"mode": "level", "level": _collapse_level("minimal", levels),
+            return {"mode": "level", "level": collapse_level("minimal", levels),
                     "include_thoughts": False}
         level = req_effort or settings.get("thinking_g3_level") or prof.get("default_level", "high")
         level = str(level).lower()
@@ -501,7 +500,7 @@ def resolve_thinking(model_name: str, request: Any, settings: Dict[str, Any],
             level = "minimal"
         # 折叠到该模型合法档位（缺 MEDIUM 的两档模型上 MEDIUM→HIGH，
         # 其余向下就近；对齐 vertex-master supportedThinkingLevel）
-        level = _collapse_level(level, levels)
+        level = collapse_level(level, levels)
         return {"mode": "level", "level": level, "include_thoughts": include_thoughts}
 
     return {"mode": None}

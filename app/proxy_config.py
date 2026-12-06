@@ -260,7 +260,7 @@ def _normalize_bridge_input(scheme, authority, *, allow_incomplete=False):
                            name=unquote(urlsplit(uri).fragment, errors="strict"))
 
 
-def _unique_json_object(pairs):
+def unique_json_object(pairs):
     obj = {}
     for key, value in pairs:
         if key in obj:
@@ -277,7 +277,7 @@ def parse_proxy_list(value, *, default_scheme="socks5", allow_incomplete=False):
         stripped = value.strip()
         if stripped.startswith("{") or (stripped.startswith("[") and not re.match(r"^\[[0-9a-fA-F:]+\]:", stripped)):
             try:
-                value = json.loads(stripped, object_pairs_hook=_unique_json_object)
+                value = json.loads(stripped, object_pairs_hook=unique_json_object)
             except (ValueError, RecursionError):
                 raise ProxyFormatError("代理 JSON 无效，请使用地址数组、ICE 配置或代理节点对象。") from None
         else:
@@ -293,7 +293,7 @@ def parse_proxy_list(value, *, default_scheme="socks5", allow_incomplete=False):
     for item in value:
         if isinstance(item, str) and item.lstrip().startswith("{"):
             try:
-                item = json.loads(item, object_pairs_hook=_unique_json_object)
+                item = json.loads(item, object_pairs_hook=unique_json_object)
             except (ValueError, RecursionError):
                 raise ProxyFormatError("代理节点 JSON 无效。") from None
         expanded.extend(_proxy_object_uris(item, default_scheme) if isinstance(item, dict) else [item])
@@ -470,10 +470,10 @@ def parse_bridge_proxy_uri(uri, *, require_credentials=True):
         if not re.fullmatch(r"[0-9]{3,4}", query.get("mtu", "1400")):
             raise ValueError
         mtu = int(query.get("mtu", "1400"))
-        if not 576 <= mtu <= 9000:
+        if not 576 <= mtu <= 1400:  # 与 proxybridge main.go / sstp.go 的接受范围一致（ENG-P3-1）
             raise ValueError
     except ValueError:
-        raise ProxyFormatError("SSTP MTU 必须是 576–9000 的整数。") from None
+        raise ProxyFormatError("SSTP MTU 必须是 576–1400 的整数。") from None
     return {"scheme": scheme, "server": host, "server_port": port,
             "username": username, "password": password,
             "tls_server_name": query.get("sni") or host, "ca_file": query.get("ca", ""),

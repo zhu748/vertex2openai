@@ -22,15 +22,15 @@ from thought_signatures import (google_metadata, historical_literal_id, ordinary
 _KEY = secrets.token_bytes(32)
 _MAX_MESSAGES = 256
 _MAX_TEXT = 1024 * 1024  # Total UTF-8 proof work per history or candidate.
-_MAX_CALLS = 64
+MAX_CALLS = 64
 _MAX_ID_BYTES = 16 * 1024
 _MAX_ARGS_BYTES = 128 * 1024
 _MAX_OBJECT_DEPTH = 64
-_MAX_SIGNATURE_BYTES = 256 * 1024
-_MAX_ENCODED_SIGNATURE = 4 * ((_MAX_SIGNATURE_BYTES + 2) // 3)
-_MAX_BATCH_SIGNATURE_BYTES = 2 * _MAX_SIGNATURE_BYTES
+MAX_SIGNATURE_BYTES = 256 * 1024
+MAX_ENCODED_SIGNATURE = 4 * ((MAX_SIGNATURE_BYTES + 2) // 3)
+MAX_BATCH_SIGNATURE_BYTES = 2 * MAX_SIGNATURE_BYTES
 _MAX_ORDINARY_SLOTS = 512
-_MAX_BLOCKS = 8192
+MAX_BLOCKS = 8192
 _BLOCK_COST = 16
 _UTF8_CHUNK = 16384
 _NULL_SDK_FIELDS = frozenset(("annotations", "audio", "function_call"))
@@ -42,19 +42,19 @@ class _Unsupported(ValueError):
     pass
 
 
-def _digest(domain):
+def digest(domain):
     return hashlib.blake2b(key=_KEY, digest_size=32, person=domain)
 
 
-def _feed_field(h, field):
+def feed_field(h, field):
     h.update(len(field).to_bytes(8, "big"))
     h.update(field)
 
 
-def _hash(domain, *fields):
-    h = _digest(domain)
+def hash(domain, *fields):
+    h = digest(domain)
     for field in fields:
-        _feed_field(h, field)
+        feed_field(h, field)
     return h.digest()
 
 
@@ -62,7 +62,7 @@ def _encode(obj):
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
-class _Budget:
+class Budget:
     def __init__(self):
         self.remaining = _MAX_TEXT
 
@@ -88,7 +88,7 @@ class _Budget:
         return digest
 
     def visible(self, text, *, reject_markdown=True):
-        return self.observed(_visible_field(text, self.remaining, reject_markdown=reject_markdown))
+        return self.observed(visible_field(text, self.remaining, reject_markdown=reject_markdown))
 
 
 def _bound_argument_object(value, remaining, depth=0):
@@ -149,7 +149,7 @@ def _argument_tag_bytes(raw, budget):
     return canonical
 
 
-def _call_tag(call, budget):
+def call_tag(call, budget):
     fn = call["function"]
     ident, name = call["id"], fn["name"]
     if (not ident or not name or
@@ -157,15 +157,15 @@ def _call_tag(call, budget):
             call.keys() - {"id", "type", "function", "index", "extra_content"} or fn.keys() - {"name", "arguments"}):
         raise _Unsupported
     arguments = _argument_tag_bytes(fn.get("arguments"), budget)
-    return _hash(b"tool-call-v1", budget.encode(ident, _MAX_ID_BYTES),
+    return hash(b"tool-call-v1", budget.encode(ident, _MAX_ID_BYTES),
                  budget.encode(name, _MAX_ID_BYTES), arguments)
 
 
-def _slot_keys(prefix, tags):
-    if not prefix or not tags or len(tags) > _MAX_CALLS:
+def slot_keys(prefix, tags):
+    if not prefix or not tags or len(tags) > MAX_CALLS:
         return ()
-    batch = _hash(b"tool-batch-v1", prefix, *tags)
-    return tuple(_hash(b"tool-slot-v1", batch, i.to_bytes(2, "big")) for i in range(len(tags)))
+    batch = hash(b"tool-batch-v1", prefix, *tags)
+    return tuple(hash(b"tool-slot-v1", batch, i.to_bytes(2, "big")) for i in range(len(tags)))
 
 
 def responses_item_token(value: object) -> bytes:
@@ -179,15 +179,15 @@ def responses_item_witness(tokens: list[bytes | None]) -> bytes | None:
     """None is the only state that permits the older, item-ID-less lookup."""
     if all(token is None for token in tokens):
         return None
-    if len(tokens) > _MAX_CALLS or not all(tokens) or len(set(tokens)) != len(tokens):
+    if len(tokens) > MAX_CALLS or not all(tokens) or len(set(tokens)) != len(tokens):
         return b""
-    return _hash(b"resp-items-v1", *tokens)
+    return hash(b"resp-items-v1", *tokens)
 
 
 def _responses_item_key(keys: tuple[bytes, ...], witness: bytes | None,
                         predecessor: bytes | None, ordinary: bytes | None) -> bytes:
     if keys and witness and predecessor is not None and ordinary is not None:
-        return _hash(b"resp-origin-v3", predecessor, witness, ordinary, *keys)
+        return hash(b"resp-origin-v3", predecessor, witness, ordinary, *keys)
     return b""
 
 
@@ -227,7 +227,7 @@ class VisibleText:
             return
         try:
             if self._digest is None:
-                self._digest = _digest(b"tool-visible-v1")
+                self._digest = digest(b"tool-visible-v1")
             for start in range(0, len(text), _UTF8_CHUNK):
                 raw = text[start:start + _UTF8_CHUNK].encode()
                 self.size += len(raw)
@@ -244,22 +244,22 @@ class VisibleText:
         return self.size, self._digest.digest() if self._digest and self.size >= 0 else b""
 
 
-def _visible_field(text, limit=None, *, reject_markdown=True):
+def visible_field(text, limit=None, *, reject_markdown=True):
     field = VisibleText(limit, reject_markdown=reject_markdown)
     field.feed(text)
     return field.result()
 
 
-def _step_prefix(prefix, text, reasoning):
-    return _hash(b"tool-observed-v1", prefix, text, reasoning) if text or reasoning else prefix
+def step_prefix(prefix, text, reasoning):
+    return hash(b"tool-observed-v1", prefix, text, reasoning) if text or reasoning else prefix
 
 
 def _signature_size(value):
     if value is None:
         return 0
-    if isinstance(value, str) and value.isascii() and len(value) <= _MAX_ENCODED_SIGNATURE:
+    if isinstance(value, str) and value.isascii() and len(value) <= MAX_ENCODED_SIGNATURE:
         return len(value)
-    if isinstance(value, bytes) and len(value) <= _MAX_SIGNATURE_BYTES:
+    if isinstance(value, bytes) and len(value) <= MAX_SIGNATURE_BYTES:
         return len(value)
     raise _Unsupported
 
@@ -275,11 +275,11 @@ def _plain_google(extra, count):
             or google.get("thought_signature_part") not in (None, "text", "thought")):
         raise _Unsupported
     parts = google.get("ordinary_parts", ())
-    if "ordinary_parts" in google and (not isinstance(parts, list) or len(parts) > _MAX_BLOCKS):
+    if "ordinary_parts" in google and (not isinstance(parts, list) or len(parts) > MAX_BLOCKS):
         raise _Unsupported
     slots = size = 0
     prior_unsigned = None
-    sig_left = _MAX_BATCH_SIGNATURE_BYTES * 2 - _signature_size(google.get("thought_signature"))
+    sig_left = MAX_BATCH_SIGNATURE_BYTES * 2 - _signature_size(google.get("thought_signature"))
     for part in parts:
         if (not isinstance(part, dict) or part.keys() - {"kind", "text", "thought_signature"}
                 or part.get("kind") not in ("text", "thought") or not isinstance(part.get("text"), str)):
@@ -309,7 +309,7 @@ def _plain_google(extra, count):
     return google
 
 
-def _plain_metadata(extra, count):
+def plain_metadata(extra, count):
     try:
         _plain_google(extra, count)
     except _Unsupported:
@@ -345,13 +345,13 @@ def _history_text(content, budget, *, can_embed_media, is_tool_result):
             budget.consume(_BLOCK_COST)
             content = text
     if isinstance(content, str):
-        return _hash(b"hist-scalar-v2", _plain_text_tag(content, budget, can_embed_media=can_embed_media))
-    if not isinstance(content, list) or len(content) > _MAX_BLOCKS:
+        return hash(b"hist-scalar-v2", _plain_text_tag(content, budget, can_embed_media=can_embed_media))
+    if not isinstance(content, list) or len(content) > MAX_BLOCKS:
         raise _Unsupported
-    h = _digest(b"hist-list-v2")
+    h = digest(b"hist-list-v2")
     for part in content:
         budget.consume(_BLOCK_COST)
-        _feed_field(h, _plain_text_tag(_block_text(part), budget, can_embed_media=can_embed_media))
+        feed_field(h, _plain_text_tag(_block_text(part), budget, can_embed_media=can_embed_media))
     return h.digest()
 
 
@@ -417,13 +417,13 @@ def _responses_ordinary_tag(google, content, reasoning, budget):
             parts.append(("text", "", sig))
         ordinary_first = False
 
-    h = _digest(b"resp-ordinary-v1")
-    _feed_field(h, b"first" if ordinary_first else b"last")
+    h = digest(b"resp-ordinary-v1")
+    feed_field(h, b"first" if ordinary_first else b"last")
     for kind, text, sig in parts:
         budget.consume(_BLOCK_COST)
-        _feed_field(h, kind.encode())
-        _feed_field(h, budget.visible(text))
-        _feed_field(h, sig or b"")
+        feed_field(h, kind.encode())
+        feed_field(h, budget.visible(text))
+        feed_field(h, sig or b"")
     return h.digest()
 
 
@@ -432,7 +432,7 @@ def responses_ordinary_witness(message):
     try:
         google = _plain_google(message.get("extra_content"), len(message["tool_calls"]))
         return _responses_ordinary_tag(google, _tool_text(message.get("content")),
-                                       message.get("reasoning_content"), _Budget())
+                                       message.get("reasoning_content"), Budget())
     except (TypeError, AttributeError, KeyError, ValueError):
         return None
 
@@ -441,21 +441,21 @@ def _prior_assistant_extra(extra, budget):
     google = _plain_google(extra, 0)
     if not google:
         return b""
-    h = _digest(b"hist-extra-v2")
+    h = digest(b"hist-extra-v2")
 
     def feed_signature(value):
         budget.consume(_signature_size(value))
         # An internal bytes carrier is not the same value as its wire string.
-        _feed_field(h, b"bytes" if isinstance(value, bytes) else b"text")
-        _feed_field(h, value if isinstance(value, bytes) else (value or "").encode("ascii"))
+        feed_field(h, b"bytes" if isinstance(value, bytes) else b"text")
+        feed_field(h, value if isinstance(value, bytes) else (value or "").encode("ascii"))
 
-    _feed_field(h, (google.get("thought_signature_part") or "").encode())
+    feed_field(h, (google.get("thought_signature_part") or "").encode())
     feed_signature(google.get("thought_signature"))
-    _feed_field(h, b"1" if "ordinary_parts" in google else b"0")
+    feed_field(h, b"1" if "ordinary_parts" in google else b"0")
     for part in google.get("ordinary_parts", ()):
         budget.consume(_BLOCK_COST)
-        _feed_field(h, part["kind"].encode())
-        _feed_field(h, budget.visible(part["text"]))
+        feed_field(h, part["kind"].encode())
+        feed_field(h, budget.visible(part["text"]))
         feed_signature(part.get("thought_signature"))
     return h.digest()
 
@@ -469,7 +469,7 @@ def _history_tag(message, budget):
     if role == "assistant":
         # Claude's visible thinking is identity evidence but not Google wire
         # reasoning. Keep it in a distinct domain from OpenAI reasoning.
-        reasoning = (_hash(b"hist-observed-v2", budget.observed(observed_reasoning))
+        reasoning = (hash(b"hist-observed-v2", budget.observed(observed_reasoning))
                      if observed_reasoning else budget.visible(reason))
         extra = _prior_assistant_extra(message.extra_content, budget)
     else:
@@ -487,7 +487,7 @@ def _history_tag(message, budget):
             extra = b"error" if anthropic["tool_result_is_error"] else b"success"
     content = (b"" if message.content is None and reasoning else _history_text(
         message.content, budget, can_embed_media=role in ("user", "assistant"), is_tool_result=role == "tool"))
-    return _hash(b"hist-message-v2", role.encode(), content, reasoning, extra,
+    return hash(b"hist-message-v2", role.encode(), content, reasoning, extra,
                  budget.encode(message.name or "", _MAX_ID_BYTES),
                  budget.encode(message.tool_call_id or "", _MAX_ID_BYTES))
 
@@ -556,8 +556,8 @@ def bind_signature_origins(request, api_key):
     if not has_tools:
         return
     try:
-        budget = _Budget()
-        prefix = _hash(b"tool-prefix-v2", budget.encode(api_key, _MAX_ID_BYTES),
+        budget = Budget()
+        prefix = hash(b"tool-prefix-v2", budget.encode(api_key, _MAX_ID_BYTES),
                        budget.encode(request.model.strip(), _MAX_ID_BYTES))
         lineage = ResponsesLineage() if request._completion_target == "responses" else None
         stop = min(len(request.messages), _MAX_MESSAGES)
@@ -568,7 +568,7 @@ def bind_signature_origins(request, api_key):
             if m.refusal or not _compatible_sdk_defaults(m.model_extra):
                 raise _Unsupported
             calls = m.tool_calls or ()
-            if len(calls) > _MAX_CALLS:
+            if len(calls) > MAX_CALLS:
                 raise _Unsupported
             if calls:
                 if m.role != "assistant" or m.name or m.tool_call_id:
@@ -578,11 +578,11 @@ def bind_signature_origins(request, api_key):
                 text_tag = budget.visible(tool_text)
                 reason_tag = (budget.observed(m._signature_observed_reasoning) if m._signature_observed_reasoning
                               else budget.visible(m.reasoning_content))
-                tags = [_call_tag(c, budget) for c in calls]
+                tags = [call_tag(c, budget) for c in calls]
                 if len({c["id"] for c in calls}) != len(calls):
                     raise _Unsupported
-                prefix = _step_prefix(prefix, text_tag, reason_tag)
-                keys = _slot_keys(prefix, tags)
+                prefix = step_prefix(prefix, text_tag, reason_tag)
+                keys = slot_keys(prefix, tags)
                 witness = m._responses_item_witness
                 ordinary = (_responses_ordinary_tag(google, tool_text, m.reasoning_content, budget)
                             if lineage is not None else b"")
@@ -604,9 +604,9 @@ def bind_signature_origins(request, api_key):
                                                    lineage.signed_ordinary or bool(ordinary))
                     else:
                         lineage = ResponsesLineage(None, legacy_only=legacy)
-                prefix = _hash(b"tool-step-v1", prefix, *tags)
+                prefix = hash(b"tool-step-v1", prefix, *tags)
                 continue
-            prefix = _hash(b"tool-message-v2", prefix, _history_tag(m, budget))
+            prefix = hash(b"tool-message-v2", prefix, _history_tag(m, budget))
         if cutoff is None and stop == len(request.messages):
             request._signature_output_prefix = prefix
             request._responses_lineage = lineage
@@ -687,7 +687,7 @@ def _responses_slot_bounds(data, count):
             return ()
         length = int.from_bytes(data[offset:start], "big")
         offset = start + length
-        if length > _MAX_SIGNATURE_BYTES or offset > len(data):
+        if length > MAX_SIGNATURE_BYTES or offset > len(data):
             return ()
         bounds.append((start, offset))
     return bounds if offset == len(data) else ()
@@ -733,7 +733,7 @@ def _responses_legacy_contradicts(keys, calls, budget):
 
 def responses_item_record(scope: bytes | None, count: int, index: int) -> SignatureRecord:
     """A present but missing or invalid witness always vetoes weaker lookup."""
-    if not scope or not 0 <= index < count <= _MAX_CALLS:
+    if not scope or not 0 <= index < count <= MAX_CALLS:
         return UNRESTORABLE_ORIGIN
     record = _responses_receipt(scope)
     if record is None:
@@ -905,8 +905,8 @@ class OriginBatch:
         self.tags = []
         self.signatures = []
         self.ids = set()
-        self.budget = _Budget()
-        self.signature_bytes_left = _MAX_BATCH_SIGNATURE_BYTES
+        self.budget = Budget()
+        self.signature_bytes_left = MAX_BATCH_SIGNATURE_BYTES
         self.withheld = False
         self.stream_terminal = None
         self.can_fence_terminal = True
@@ -933,10 +933,10 @@ class OriginBatch:
         if not self.prefix:
             return
         try:
-            if len(self.tags) >= _MAX_CALLS:
+            if len(self.tags) >= MAX_CALLS:
                 raise _Unsupported
-            tag = _call_tag(call, self.budget)
-            ident = _hash(b"tool-id-v1", call["id"].encode())
+            tag = call_tag(call, self.budget)
+            ident = hash(b"tool-id-v1", call["id"].encode())
             if ident in self.ids:
                 raise _Unsupported
             if self.can_fence_terminal:
@@ -953,14 +953,14 @@ class OriginBatch:
             _signature_size(encoded)
             signature = ordinary_signature(encoded)
             self.signature_bytes_left -= len(signature or b"")
-            if self.signature_bytes_left < 0 or len(signature or b"") > _MAX_SIGNATURE_BYTES:
+            if self.signature_bytes_left < 0 or len(signature or b"") > MAX_SIGNATURE_BYTES:
                 raise _Unsupported
             self.signatures.append(signature)
         except (TypeError, AttributeError, KeyError, ValueError, OverflowError, RecursionError):
             self.withhold()
 
     def finish_plain_parts(self, parts, order, *, finish_reason="tool_calls", stage_origin=None, destination=None):
-        if not self.prefix or len(parts) > _MAX_BLOCKS:
+        if not self.prefix or len(parts) > MAX_BLOCKS:
             self.discard()
             return
         for p in parts:
@@ -974,7 +974,7 @@ class OriginBatch:
             else:
                 self.discard()
                 return
-        if not _plain_metadata({"google": {"ordinary_parts": parts, "part_order": order}}, len(self.tags)):
+        if not plain_metadata({"google": {"ordinary_parts": parts, "part_order": order}}, len(self.tags)):
             self.reject_topology()
         self.finish(finish_reason=finish_reason, stage_origin=stage_origin, destination=destination)
 
@@ -989,8 +989,8 @@ class OriginBatch:
                 or terminal_fence and not self.can_fence_terminal):
             self.discard()
             return
-        prefix = _step_prefix(self.prefix, text, reasoning) if self.prefix else None
-        keys = _slot_keys(prefix, self.tags)
+        prefix = step_prefix(self.prefix, text, reasoning) if self.prefix else None
+        keys = slot_keys(prefix, self.tags)
         if keys:
             signatures = None if self.withheld or terminal_fence else self.signatures
             if stage_origin is not None:
@@ -1008,12 +1008,12 @@ def publish_completed_origins(prefix, choices, *, stage_origin=None, destination
         calls = message.get("tool_calls") or ()
         finish = choice.get("finish_reason")
         terminal_fence = is_unrestorable_tool_terminal(finish)
-        if (finish != "tool_calls" and not terminal_fence) or not 0 < len(calls) <= _MAX_CALLS:
+        if (finish != "tool_calls" and not terminal_fence) or not 0 < len(calls) <= MAX_CALLS:
             continue
         origin = OriginBatch(prefix)
         if terminal_fence:
             origin.withhold()
-        if not _plain_metadata(message.get("extra_content"), len(calls)):
+        if not plain_metadata(message.get("extra_content"), len(calls)):
             origin.reject_topology()
         origin.text.feed(message.get("content"))
         origin.reasoning.feed(message.get("reasoning_content"))
@@ -1048,9 +1048,9 @@ def observe_stream_origin(batches, prefix, choice):
     origin.text.feed(delta.get("content"))
     origin.reasoning.feed(delta.get("reasoning_content"))
     calls = delta.get("tool_calls") or ()
-    if not _plain_metadata(delta.get("extra_content"), len(origin.tags) + len(calls)):
+    if not plain_metadata(delta.get("extra_content"), len(origin.tags) + len(calls)):
         origin.reject_topology()
-    if len(calls) > _MAX_CALLS:
+    if len(calls) > MAX_CALLS:
         origin.discard()
     if origin.prefix:
         for call in calls:

@@ -6,7 +6,7 @@ import httpx
 from google import genai
 from google.genai import types
 
-from test_req_round15_contracts import chunks
+from sse_payloads import chunks
 from test_schema_contract_fidelity import MESSAGES, MODEL, SchemaRouteHarness
 from upstreams import express_sdk
 

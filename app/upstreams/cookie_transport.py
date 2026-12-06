@@ -46,6 +46,7 @@ from upstreams.cookie_response import (
     has_pending_inline_image,
     iter_json_objects,
 )
+from logger import log
 
 
 def cookie_generation_client_options(chain: ProxyChain) -> dict:
@@ -201,7 +202,7 @@ def is_native_tool_error_response(status_code: int, payload: str | bytes) -> boo
     return False
 
 
-def _event_has_reply(event: tuple[str, Any]) -> bool:
+def event_has_reply(event: tuple[str, Any]) -> bool:
     kind, data = event
     if kind == "native_part":
         return native_part_has_reply(data)
@@ -316,7 +317,7 @@ def _cookie_backoff_delay(*, retry_after: Optional[str], backoff_sec: float, att
     """
     delay = retry_delay(retry_after, backoff_sec, attempt, jitter_sec,
                         error=error, identity_rotates=False)
-    print(f"⚠️ {log_tag} {label}（尝试 {attempt + 1}）: {str(error)[:300]} | {delay:.1f}s 后重试...")
+    log.warn(f"{log_tag} {label}（尝试 {attempt + 1}）: {str(error)[:300]} | {delay:.1f}s 后重试...")
     return delay
 
 
@@ -359,6 +360,64 @@ class StreamRequestError(str):
         return value
 
 
+async def _status_error_event(response: Any) -> tuple[str, StreamRequestError]:
+    """非 200 响应 → (事件种类, 错误)。
+
+    判定顺序：查询签名错误 → 原生函数 Schema 被拒（可降级）→ Cookie/项目
+    类鉴权失效 → 按状态码可重试与否。原生 Schema 拒绝优先于 Cookie/项目
+    分类（与事件流分支一致；旧实现反序，且 "invalid argument" 被归进项目
+    关键词，导致可降级的协议拒绝永远走不到降级重试）。
+    """
+    error_text = await read_status_body(response)
+    if error_text is None:
+        error_text = UNAVAILABLE_DIAGNOSTIC
+    error_msg = error_text[:4000].decode("utf-8", errors="replace")[:1000]
+    hint_value = response_retry_after(response)
+    if response.status_code == 400 and is_query_signature_error(error_text):
+        return "fatal_error", StreamRequestError(QUERY_SIGNATURE_ERROR, hint_value, 400)
+    if is_native_tool_error_response(response.status_code, error_text):
+        return "native_tool_unsupported", StreamRequestError(error_msg, hint_value, response.status_code)
+    if (
+        response.status_code in (401, 403)
+        or is_cookie_expired_error(error_msg)
+        or is_project_error(error_msg)
+    ):
+        hint = PROJECT_ERROR_HINT if is_project_error(error_msg) else COOKIE_REFRESH_HINT
+        return "cookie_error", StreamRequestError(error_msg + hint, hint_value, response.status_code)
+    is_retryable = is_retryable_status(response.status_code)
+    return "retryable_error" if is_retryable else "fatal_error", StreamRequestError(
+        error_msg, hint_value, response.status_code,
+    )
+
+
+def _stream_error_event(data: Any, response: Any, *, has_content: bool, got_finish: bool) -> tuple[str, StreamRequestError]:
+    """事件流内的 error 块 → (事件种类, 错误)；每条路径都终止本次尝试。
+
+    鉴权失效判定收敛进 api_error_details（2026-11）：code 已含结构化
+    401/403 与文本兜底（Cookie/项目类文案 → 403），此处只看结果码；提示语
+    仍按项目/Cookie 区分。数字 HTTP 状态优先于文案关键词。
+    """
+    code, err_msg = api_error_details(data)
+    error = StreamRequestError(err_msg, response_retry_after(response), code)
+    explicit_code = data.get("code") if isinstance(data, dict) else None
+    # 在还没发送任何有效数据前遇到错误，尝试走顶层重试
+    if not has_content and not got_finish and is_native_tool_rejection(data):
+        return "native_tool_unsupported", error
+    if code in (401, 403) and not has_content:
+        hint = PROJECT_ERROR_HINT if is_project_error(err_msg) else COOKIE_REFRESH_HINT
+        return "cookie_error", StreamRequestError(err_msg + hint, error.retry_after, code)
+    # Numeric HTTP status wins over message keywords. The consumer knows
+    # whether thoughts were actually exposed and decides whether replay is
+    # still safe.
+    retryable = (
+        is_retryable_status(code)
+        if (isinstance(explicit_code, int) and 400 <= explicit_code <= 599)
+        or grpc_status_code(data) in _GRPC_TO_HTTP
+        else is_retryable_error(err_msg)
+    )
+    return "retryable_error" if retryable else "fatal_error", error
+
+
 async def _execute_stream_request_generator_once(
     client: Any,
     headers: dict,
@@ -385,49 +444,8 @@ async def _execute_stream_request_generator_once(
         ) as response:
             # 1. 拦截 HTTP 状态码错误
             if response.status_code != 200:
-                error_text = await read_status_body(response)
-                if error_text is None:
-                    error_text = UNAVAILABLE_DIAGNOSTIC
-                error_msg = error_text[:4000].decode("utf-8", errors="replace")[:1000]
-                hint_value = response_retry_after(response)
-                if response.status_code == 400 and is_query_signature_error(error_text):
-                    yield "fatal_error", StreamRequestError(QUERY_SIGNATURE_ERROR, hint_value, 400)
-                    return
-
-                # 原生函数 Schema 被拒优先于 Cookie/项目分类（与事件流分支
-                # 的判定顺序一致；旧实现反序，且 "invalid argument" 被归进
-                # 项目关键词，导致可降级的协议拒绝永远走不到降级重试）。
-                if is_native_tool_error_response(response.status_code, error_text):
-                    yield (
-                        "native_tool_unsupported",
-                        StreamRequestError(error_msg, hint_value, response.status_code),
-                    )
-                    return
-
-                if (
-                    response.status_code in (401, 403)
-                    or is_cookie_expired_error(error_msg)
-                    or is_project_error(error_msg)
-                ):
-                    hint = (
-                        PROJECT_ERROR_HINT
-                        if is_project_error(error_msg)
-                        else COOKIE_REFRESH_HINT
-                    )
-                    yield (
-                        "cookie_error",
-                        StreamRequestError(
-                            error_msg + hint, hint_value, response.status_code
-                        ),
-                    )
-                    return
-                is_retryable = is_retryable_status(response.status_code)
-                error = StreamRequestError(
-                    error_msg,
-                    hint_value,
-                    response.status_code,
-                )
-                yield "retryable_error" if is_retryable else "fatal_error", error
+                kind, error = await _status_error_event(response)
+                yield kind, error
                 return
 
             # 2. 实时遍历并抛出流式 JSON 事件块
@@ -475,7 +493,7 @@ async def _execute_stream_request_generator_once(
                         "native_parts",
                     ):
                         has_content = (has_content or event_type not in ("native_part", "native_parts")
-                                       or _event_has_reply((event_type, data)))
+                                       or event_has_reply((event_type, data)))
                         yield event_type, data
 
                     elif event_type in ("finish", "usage", "blocked", "safety", "candidate_metadata"):
@@ -484,42 +502,8 @@ async def _execute_stream_request_generator_once(
                         yield event_type, data
 
                     elif event_type == "error":
-                        code, err_msg = api_error_details(data)
-                        error = StreamRequestError(err_msg, response_retry_after(response), code)
-                        explicit_code = (
-                            data.get("code") if isinstance(data, dict) else None
-                        )
-
-                        # 在还没发送任何有效数据前遇到错误，尝试走顶层重试
-                        if not has_content and not got_finish and is_native_tool_rejection(data):
-                            yield "native_tool_unsupported", error
-                            return
-                        # 鉴权失效判定收敛进 api_error_details（2026-11）：
-                        # code 已含结构化 401/403 与文本兜底（Cookie/项目类
-                        # 文案 → 403），此处只看结果码；提示语仍按项目/
-                        # Cookie 区分。
-                        if code in (401, 403) and not has_content:
-                            hint = (
-                                PROJECT_ERROR_HINT
-                                if is_project_error(err_msg)
-                                else COOKIE_REFRESH_HINT
-                            )
-                            yield (
-                                "cookie_error",
-                                StreamRequestError(err_msg + hint, error.retry_after, code),
-                            )
-                            return
-                        # Numeric HTTP status wins over message keywords. The
-                        # consumer knows whether thoughts were actually exposed
-                        # and decides whether replay is still safe.
-                        retryable = (
-                            is_retryable_status(code)
-                            if (isinstance(explicit_code, int)
-                                and 400 <= explicit_code <= 599)
-                            or grpc_status_code(data) in _GRPC_TO_HTTP
-                            else is_retryable_error(err_msg)
-                        )
-                        yield "retryable_error" if retryable else "fatal_error", error
+                        kind, error = _stream_error_event(data, response, has_content=has_content, got_finish=got_finish)
+                        yield kind, error
                         return
                     del data
                 del events
@@ -583,7 +567,7 @@ async def _execute_stream_request_generator_raw(
     if hasattr(resolved_fallback, "__await__"):
         resolved_fallback = await resolved_fallback
         await check_private_retry()
-    print(
+    log.warn(
         "⚠️ [Studio] 当前模型/协议拒绝原生工具字段；本次及后续重试固定降级为文本工具观测，图片保留为视觉输入。"
     )
     events = _execute_stream_request_generator_once(
@@ -623,7 +607,7 @@ async def stream_events(
         try:
             async for item in guard.iterate(
                 source,
-                _event_has_reply,
+                event_has_reply,
             ):
                 status, data = item
                 if status in (

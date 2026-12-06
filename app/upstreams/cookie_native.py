@@ -45,7 +45,7 @@ from cookie_auth import build_headers
 from credential_config import credential_target
 from credential_manager import credential_manager
 from impersonate import open_upstream_client
-from logger import stats
+from logger import log, stats
 from proxy_failover import ProxyChain
 from protojson import int32_value, standard_base64
 from request_connection import ClientConnection
@@ -73,7 +73,7 @@ from upstreams.cookie_candidate_metadata import check_grounding_references, merg
 from upstreams.cookie_native_parts import UserFunctionCallPart
 from upstreams.cookie_response import RawSampler
 from upstreams.cookie_transport import (
-    _event_has_reply,
+    event_has_reply,
     cookie_generation_client_options,
     cookie_retry_backoff_heartbeats,
     stream_events,
@@ -142,7 +142,7 @@ def _normalize_thinking_config(gen: dict, profile: dict) -> None:
     if tc is None:
         return
     if not isinstance(tc, dict):
-        print("⚠️ [Cookie 原生桥] thinkingConfig 非法（需对象），已丢弃。")
+        log.warn("[Cookie 原生桥] thinkingConfig 非法（需对象），已丢弃。")
         gen.pop("thinkingConfig", None)
         return
     cleaned = dict(tc)
@@ -159,7 +159,7 @@ def _normalize_thinking_config(gen: dict, profile: dict) -> None:
     if kind is None:
         if budget is not None:
             raise SchemaValidationError("Cookie 通道未验证该模型的 thinkingBudget，请改用支持目标预算的通道。")
-        print("⚠️ [Cookie 原生桥] 该模型不支持思考参数，已丢弃 thinkingConfig。")
+        log.warn("[Cookie 原生桥] 该模型不支持思考参数，已丢弃 thinkingConfig。")
         gen.pop("thinkingConfig", None)
         return
 
@@ -172,7 +172,7 @@ def _normalize_thinking_config(gen: dict, profile: dict) -> None:
             if raw in ("auto", "dynamic", ""):   # 动态思考 → 模型默认档
                 lv = profile.get("default_level", "high")
             else:
-                lv = mc._norm_effort(raw) or profile.get("default_level", "high")
+                lv = mc.norm_effort(raw) or profile.get("default_level", "high")
             if lv in ("off", "none", "disabled"):
                 lv = "minimal"
         elif budget is not None:
@@ -184,13 +184,13 @@ def _normalize_thinking_config(gen: dict, profile: dict) -> None:
                 "low" if budget <= 1024 else "medium" if budget <= 8192 else "high")
         else:
             lv = None
-        out = {"thinkingLevel": mc._collapse_level(lv, levels).upper()} if lv else {}
+        out = {"thinkingLevel": mc.collapse_level(lv, levels).upper()} if lv else {}
 
     if include is not None:
         out["includeThoughts"] = include
     unknown = [k for k in cleaned if k != "includeThoughts"]
     if unknown:
-        print(f"⚠️ [Cookie 原生桥] thinkingConfig 不支持的字段已丢弃：{sorted(unknown)}")
+        log.warn(f"[Cookie 原生桥] thinkingConfig 不支持的字段已丢弃：{sorted(unknown)}")
     if out:
         gen["thinkingConfig"] = out
     else:
@@ -504,7 +504,7 @@ def _sanitize_tool_config(tool_config: Any, declared_names: list[str]) -> Option
         else:
             fcc.pop("allowedFunctionNames", None)
         if set(allowed) != set(kept):
-            print("⚠️ [Cookie 原生桥] toolConfig.allowedFunctionNames 含未声明函数，已收窄到已声明集合。")
+            log.warn("[Cookie 原生桥] toolConfig.allowedFunctionNames 含未声明函数，已收窄到已声明集合。")
     cleaned["functionCallingConfig"] = fcc
     return cleaned
 
@@ -553,14 +553,14 @@ def native_request_to_variables(parsed: dict, model_name: str, project_id: str,
         raise SchemaValidationError("Cookie 通道暂不支持 responseLogprobs / logprobs。")
     unknown_gen = [k for k in gen if k not in NATIVE_GENERATION_KEYS]
     if unknown_gen:
-        print(f"⚠️ [Cookie 原生桥] generationConfig 未经验证的字段将原样透传：{unknown_gen}")
+        log.warn(f"[Cookie 原生桥] generationConfig 未经验证的字段将原样透传：{unknown_gen}")
     # 采样参数与 thinkingConfig 按模型档案规范化（不注入默认值，只剥离/换算
     # 必败字段）：batchGraphql 是 GraphQL 强类型校验，透传官方已废弃或该模型
     # 不接受的字段会直接 400（Invalid value for variable $generationConfig）。
     allowed = profile.get("allowed_sampling", set())
     for native_key, prof_key in _NATIVE_SAMPLING_KEYS.items():
         if native_key in gen and prof_key not in allowed:
-            print(f"⚠️ [Cookie 原生桥] 该模型不支持 {native_key}，已剥离。")
+            log.warn(f"[Cookie 原生桥] 该模型不支持 {native_key}，已剥离。")
             gen.pop(native_key, None)
     _normalize_thinking_config(gen, profile)
     # Gemini's explicit default is ordinary text, not a request for the
@@ -581,7 +581,7 @@ def native_request_to_variables(parsed: dict, model_name: str, project_id: str,
 
     for key in _DROPPED_NATIVE_KEYS:
         if parsed.get(key) is not None:
-            print(f"⚠️ [Cookie 原生桥] 上游 GraphQL 协议不支持 {key}，已丢弃。")
+            log.warn(f"[Cookie 原生桥] 上游 GraphQL 协议不支持 {key}，已丢弃。")
 
     variables: dict[str, Any] = {
         "contents": parsed.get("contents") or [],
@@ -612,10 +612,10 @@ def native_request_to_variables(parsed: dict, model_name: str, project_id: str,
     if declarations and use_search:
         if has_search_suffix(requested_model or model_name) and mode in ("AUTO", "MODE_UNSPECIFIED"):
             declarations = []
-            print("🔎 [Cookie 原生桥] 搜索后缀优先内建搜索，跳过可选自定义函数。")
+            log.info("[Cookie 原生桥] 搜索后缀优先内建搜索，跳过可选自定义函数。")
         else:
             use_search = False
-            print("⚠️ [Cookie 原生桥] batchGraphql 不支持函数与内建搜索混用；已保留自定义函数，忽略 googleSearch。")
+            log.warn("[Cookie 原生桥] batchGraphql 不支持函数与内建搜索混用；已保留自定义函数，忽略 googleSearch。")
     if declarations:
         variables["tools"] = [{"functionDeclarations": declarations}]
         if tool_config:
@@ -882,7 +882,7 @@ async def _events_with_retry(fastapi_request: Request, record: dict, body: dict,
                     status, data = item
                     if status in ("text", "thought", "image", "function_call", "thought_signature", "native_part", "native_parts",
                                   "finish", "usage", "blocked", "safety", "candidate_metadata"):
-                        if not committed and _event_has_reply(item):
+                        if not committed and event_has_reply(item):
                             committed = True
                             for prefix in pending.drain():
                                 yield prefix
@@ -1011,7 +1011,7 @@ async def _handle_native_request_impl(fastapi_request: Request, model: str, acti
     model = body["variables"]["model"].rpartition("/")[2]
     is_stream = action == "streamGenerateContent"
     use_sse = fastapi_request.query_params.get("alt") == "sse"
-    print(f"🍪 [Cookie 原生桥] {requested_model or model}:{action} | "
+    log.info(f"[Cookie 原生桥] {requested_model or model}:{action} | "
           f"{'SSE' if use_sse and is_stream else 'JSON'} | 协议转码")
 
     if is_stream:
@@ -1063,7 +1063,7 @@ async def _handle_native_request_impl(fastapi_request: Request, model: str, acti
                     yield chunk
                 stats.add_success()
                 credential_manager.record_cookie_success(account_id, credential=record)
-                print(f"✅ [Cookie 原生桥] {model} | 流式完成 | {assembler.part_count} parts")
+                log.info(f"[Cookie 原生桥] {model} | 流式完成 | {assembler.part_count} parts")
             except asyncio.CancelledError:
                 raise
             except _NativeClientDisconnected:
@@ -1111,6 +1111,6 @@ async def _handle_native_request_impl(fastapi_request: Request, model: str, acti
         return _native_error(502, str(exc)[:1024], "UNAVAILABLE")
     stats.add_success()
     credential_manager.record_cookie_success(account_id, credential=record)
-    print(f"✅ [Cookie 原生桥] {model} | 非流式完成 | {assembler.part_count} parts")
+    log.info(f"[Cookie 原生桥] {model} | 非流式完成 | {assembler.part_count} parts")
     response_class = LargeJSONResponse if mc.get_profile(model)["is_image"] else JSONResponse
     return response_class(content=payload)

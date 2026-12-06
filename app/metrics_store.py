@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 from datetime import date, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Sequence, Any, Dict, List, Optional
 
 from logger import log
 
@@ -249,32 +249,19 @@ class MetricsStore:
     ) -> Dict[str, Any]:
         rk = range_key if range_key in ("today", "7d", "all") else "all"
         today_d = date.today()
-        today_s = today_d.isoformat()
         week_start_s = (today_d - timedelta(days=6)).isoformat()
+        where_sql, params = _range_filter(rk, today_d)
 
-        total = ok = err = retries = 0
-        prompt_tk = cached_tk = thought_tk = output_tk = 0
-        express_req = cookie_req = 0
+        totals = _EmptyTotals()
         models_out: List[Dict[str, Any]] = []
         day_totals: Dict[str, int] = {}
-
         with self._lock:
             if self._conn is not None:
                 try:
-                    where_sql = ""
-                    params: tuple = ()
-                    if rk == "today":
-                        where_sql = "WHERE day = ?"
-                        params = (today_s,)
-                    elif rk == "7d":
-                        where_sql = "WHERE day >= ?"
-                        params = (week_start_s,)
-
                     rows = self._conn.execute(
                         f"""
                         SELECT
-                            model,
-                            channel,
+                            model, channel,
                             SUM(req_total)  AS req_total,
                             SUM(req_ok)     AS req_ok,
                             SUM(req_err)    AS req_err,
@@ -293,97 +280,7 @@ class MetricsStore:
                         """,
                         params,
                     ).fetchall()
-
-                    by_model: Dict[str, Dict[str, Any]] = {}
-                    for r in rows:
-                        rt = int(r["req_total"] or 0)
-                        ro = int(r["req_ok"] or 0)
-                        re_ = int(r["req_err"] or 0)
-                        rr = int(r["retries"] or 0)
-                        pt = int(r["prompt_tk"] or 0)
-                        ct = int(r["cached_tk"] or 0)
-                        tt = int(r["thought_tk"] or 0)
-                        ot = int(r["output_tk"] or 0)
-                        ch = str(r["channel"] or "express")
-
-                        total += rt
-                        ok += ro
-                        err += re_
-                        retries += rr
-                        prompt_tk += pt
-                        cached_tk += ct
-                        thought_tk += tt
-                        output_tk += ot
-                        if ch == "cookie":
-                            cookie_req += rt
-                        elif ch == "express":
-                            express_req += rt
-
-                        mname = str(r["model"] or "unknown")
-                        agg = by_model.get(mname)
-                        if agg is None:
-                            agg = {
-                                "model": mname,
-                                "channels": set(),
-                                "calls": 0,
-                                "ok": 0,
-                                "err": 0,
-                                "retries": 0,
-                                "prompt_tk": 0,
-                                "cached_tk": 0,
-                                "thought_tk": 0,
-                                "output_tk": 0,
-                                "ttft_sum": 0.0,
-                                "ttft_cnt": 0,
-                                "tps_sum": 0.0,
-                                "tps_cnt": 0,
-                            }
-                            by_model[mname] = agg
-                        if rt > 0:
-                            agg["channels"].add(ch)
-                        agg["calls"] += rt
-                        agg["ok"] += ro
-                        agg["err"] += re_
-                        agg["retries"] += rr
-                        agg["prompt_tk"] += pt
-                        agg["cached_tk"] += ct
-                        agg["thought_tk"] += tt
-                        agg["output_tk"] += ot
-                        agg["ttft_sum"] += float(r["ttft_sum"] or 0.0)
-                        agg["ttft_cnt"] += int(r["ttft_cnt"] or 0)
-                        agg["tps_sum"] += float(r["tps_sum"] or 0.0)
-                        agg["tps_cnt"] += int(r["tps_cnt"] or 0)
-
-                    for mname, agg in by_model.items():
-                        if agg["calls"] <= 0:
-                            continue
-                        chs = agg["channels"]
-                        if chs == {"cookie"}:
-                            ch_label = "Cookie"
-                        elif chs == {"express"}:
-                            ch_label = "Express"
-                        elif {"cookie", "express"} <= chs:
-                            ch_label = "双通道"
-                        else:
-                            ch_label = "未确定"
-                        total_m_tk = agg["prompt_tk"] + agg["thought_tk"] + agg["output_tk"]
-                        models_out.append({
-                            "model": mname,
-                            "channel": ch_label,
-                            "calls": agg["calls"],
-                            "ok": agg["ok"],
-                            "err": agg["err"],
-                            "retries": agg["retries"],
-                            "prompt_tk": agg["prompt_tk"],
-                            "cached_tk": agg["cached_tk"],
-                            "thought_tk": agg["thought_tk"],
-                            "output_tk": agg["output_tk"],
-                            "total_tk": total_m_tk,
-                            "avg_ttft": round(agg["ttft_sum"] / agg["ttft_cnt"], 2) if agg["ttft_cnt"] > 0 else None,
-                            "avg_tps": round(agg["tps_sum"] / agg["tps_cnt"], 1) if agg["tps_cnt"] > 0 else None,
-                        })
-                    models_out.sort(key=lambda x: (-x["calls"], -x["total_tk"], x["model"]))
-
+                    totals, models_out = _aggregate_model_rows(rows)
                     # 近 7 天每日请求总量（固定 7 天连续数组）
                     sp_rows = self._conn.execute(
                         "SELECT day, SUM(req_total) AS total FROM daily_model_stats WHERE day >= ? GROUP BY day",
@@ -393,32 +290,140 @@ class MetricsStore:
                 except Exception as e:
                     log.warn(f"[统计持久化] 查询概览统计失败：{e}")
 
-        sparkline_7d = []
-        day_labels = ["6天前", "5天前", "4天前", "3天前", "前天", "昨天", "今日"]
-        for i in range(7):
-            d_obj = today_d - timedelta(days=6 - i)
-            d_s = d_obj.isoformat()
-            sparkline_7d.append({
-                "day": d_s,
-                "label": day_labels[i],
-                "total": int(day_totals.get(d_s, 0)),
-            })
-
-        completion_tk = thought_tk + output_tk
+        completion_tk = totals.thought_tk + totals.output_tk
         return {
             "range": rk,
             "uptime": round(float(uptime), 2),
-            "total": total,
-            "success": ok,
-            "error": err,
-            "retries": retries,
-            "prompt_tokens": prompt_tk,
-            "cached_tokens": cached_tk,
-            "thought_tokens": thought_tk,
-            "output_tokens": output_tk,
+            "total": totals.total,
+            "success": totals.ok,
+            "error": totals.err,
+            "retries": totals.retries,
+            "prompt_tokens": totals.prompt_tk,
+            "cached_tokens": totals.cached_tk,
+            "thought_tokens": totals.thought_tk,
+            "output_tokens": totals.output_tk,
             "completion_tokens": completion_tk,
-            "express_requests": express_req,
-            "cookie_requests": cookie_req,
-            "sparkline_7d": sparkline_7d,
+            "express_requests": totals.express_req,
+            "cookie_requests": totals.cookie_req,
+            "sparkline_7d": _sparkline_7d(day_totals, today_d),
             "models": models_out,
         }
+
+
+class _EmptyTotals:
+    """聚合行的累加器；行数为零时各项保持 0。"""
+
+    def __init__(self) -> None:
+        self.total = self.ok = self.err = self.retries = 0
+        self.prompt_tk = self.cached_tk = self.thought_tk = self.output_tk = 0
+        self.express_req = self.cookie_req = 0
+
+
+def _range_filter(range_key: str, today_d: date) -> tuple[str, tuple]:
+    """把 today / 7d / all 翻译成 SQL WHERE 片段与参数。"""
+    if range_key == "today":
+        return "WHERE day = ?", (today_d.isoformat(),)
+    if range_key == "7d":
+        return "WHERE day >= ?", ((today_d - timedelta(days=6)).isoformat(),)
+    return "", ()
+
+
+def _aggregate_model_rows(rows: Sequence[Any]) -> tuple[_EmptyTotals, List[Dict[str, Any]]]:
+    """把 (model, channel) 聚合行累加成总量与按模型统计（通道标签、均值、排序在此完成）。"""
+    totals = _EmptyTotals()
+    by_model: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        rt = int(r["req_total"] or 0)
+        ro = int(r["req_ok"] or 0)
+        re_ = int(r["req_err"] or 0)
+        rr = int(r["retries"] or 0)
+        pt = int(r["prompt_tk"] or 0)
+        ct = int(r["cached_tk"] or 0)
+        tt = int(r["thought_tk"] or 0)
+        ot = int(r["output_tk"] or 0)
+        ch = str(r["channel"] or "express")
+
+        totals.total += rt
+        totals.ok += ro
+        totals.err += re_
+        totals.retries += rr
+        totals.prompt_tk += pt
+        totals.cached_tk += ct
+        totals.thought_tk += tt
+        totals.output_tk += ot
+        if ch == "cookie":
+            totals.cookie_req += rt
+        elif ch == "express":
+            totals.express_req += rt
+
+        mname = str(r["model"] or "unknown")
+        agg = by_model.get(mname)
+        if agg is None:
+            agg = {
+                "model": mname,
+                "channels": set(),
+                "calls": 0, "ok": 0, "err": 0, "retries": 0,
+                "prompt_tk": 0, "cached_tk": 0, "thought_tk": 0, "output_tk": 0,
+                "ttft_sum": 0.0, "ttft_cnt": 0, "tps_sum": 0.0, "tps_cnt": 0,
+            }
+            by_model[mname] = agg
+        if rt > 0:
+            agg["channels"].add(ch)
+        agg["calls"] += rt
+        agg["ok"] += ro
+        agg["err"] += re_
+        agg["retries"] += rr
+        agg["prompt_tk"] += pt
+        agg["cached_tk"] += ct
+        agg["thought_tk"] += tt
+        agg["output_tk"] += ot
+        agg["ttft_sum"] += float(r["ttft_sum"] or 0.0)
+        agg["ttft_cnt"] += int(r["ttft_cnt"] or 0)
+        agg["tps_sum"] += float(r["tps_sum"] or 0.0)
+        agg["tps_cnt"] += int(r["tps_cnt"] or 0)
+
+    models_out: List[Dict[str, Any]] = []
+    for mname, agg in by_model.items():
+        if agg["calls"] <= 0:
+            continue
+        total_m_tk = agg["prompt_tk"] + agg["thought_tk"] + agg["output_tk"]
+        models_out.append({
+            "model": mname,
+            "channel": _channel_label(agg["channels"]),
+            "calls": agg["calls"],
+            "ok": agg["ok"],
+            "err": agg["err"],
+            "retries": agg["retries"],
+            "prompt_tk": agg["prompt_tk"],
+            "cached_tk": agg["cached_tk"],
+            "thought_tk": agg["thought_tk"],
+            "output_tk": agg["output_tk"],
+            "total_tk": total_m_tk,
+            "avg_ttft": round(agg["ttft_sum"] / agg["ttft_cnt"], 2) if agg["ttft_cnt"] > 0 else None,
+            "avg_tps": round(agg["tps_sum"] / agg["tps_cnt"], 1) if agg["tps_cnt"] > 0 else None,
+        })
+    models_out.sort(key=lambda x: (-x["calls"], -x["total_tk"], x["model"]))
+    return totals, models_out
+
+
+def _channel_label(channels: set) -> str:
+    if channels == {"cookie"}:
+        return "Cookie"
+    if channels == {"express"}:
+        return "Express"
+    if {"cookie", "express"} <= channels:
+        return "双通道"
+    return "未确定"
+
+
+def _sparkline_7d(day_totals: Dict[str, int], today_d: date) -> List[Dict[str, Any]]:
+    """固定 7 天连续数组：日期、中文标签与当日请求总量（无数据补 0）。"""
+    day_labels = ["6天前", "5天前", "4天前", "3天前", "前天", "昨天", "今日"]
+    return [
+        {
+            "day": (d_obj := today_d - timedelta(days=6 - i)).isoformat(),
+            "label": day_labels[i],
+            "total": int(day_totals.get(d_obj.isoformat(), 0)),
+        }
+        for i in range(7)
+    ]

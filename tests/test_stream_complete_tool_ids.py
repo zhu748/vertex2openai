@@ -11,7 +11,7 @@ from google.genai import types
 from signature_store import SignatureRecord, SignatureState, signature_store
 from test_express_candidate_terminal import candidate, packet
 from test_parallel_tool_controls import _request
-from test_req_round15_contracts import chunks
+from sse_payloads import chunks
 from test_schema_contract_fidelity import MODEL, SchemaRouteHarness
 from upstreams import cookie_delivery, express_sdk
 

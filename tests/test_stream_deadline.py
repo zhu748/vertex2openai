@@ -17,7 +17,7 @@ from request_connection import ClientConnection
 from resumable import ResumableStore
 from routes import chat_api, gemini_native
 from streaming import DONE_FRAME, HEARTBEAT_FRAME
-from upstreams.native_passthrough import _relay_stream
+from upstreams.native_passthrough import relay_stream
 
 
 class LateResponseStream(httpx.AsyncByteStream):
@@ -43,7 +43,7 @@ class StreamDeadlineTests(unittest.IsolatedAsyncioTestCase):
             await release_setup.wait()
             upstream = httpx.Response(200, headers={"content-type": "text/event-stream"},
                                       stream=source)
-            return await _relay_stream(upstream, keepalive=True, deadline=time.monotonic() + .06)
+            return await relay_stream(upstream, keepalive=True, deadline=time.monotonic() + .06)
 
         frames = []
         body = json.dumps({"contents": [{"role": "user", "parts": [{"text": "hello"}]}]}).encode()
@@ -69,7 +69,7 @@ class StreamDeadlineTests(unittest.IsolatedAsyncioTestCase):
                  "raw_path": path.encode(), "query_string": b"alt=sse", "server": ("test", 80),
                  "client": ("test", 1), "root_path": "",
                  "headers": [(b"content-type", b"application/json"), (b"x-goog-api-key", b"test-key")]}
-        with (patch.object(gemini_native, "_passthrough_request", prepare),
+        with (patch.object(gemini_native, "passthrough_request", prepare),
               patch.object(app.state.express_key_manager, "get_total_keys", return_value=1),
               patch.object(gemini_native.app_state, "get_channel_mode", return_value="api_key")):
             await asyncio.wait_for(app(scope, receive, send), 2)
@@ -89,11 +89,11 @@ class StreamDeadlineTests(unittest.IsolatedAsyncioTestCase):
         request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
         with (patch.object(channel_dispatch.app_state, "get_channel_mode", return_value="api_key"),
               patch.object(channel_dispatch.app_state, "is_web_proxy_enabled", return_value=False),
-              patch.object(channel_dispatch, "_other_channel", return_value=None),
+              patch.object(channel_dispatch, "other_channel", return_value=None),
               patch.object(channel_dispatch, "request_timeout_seconds", return_value=.05),
               patch.object(channel_dispatch.express_upstream, "chat_completions",
                            new=AsyncMock(return_value=StreamingResponse(events())))):
-            response = await channel_dispatch._dispatch_upstream(model, request)
+            response = await channel_dispatch.dispatch_upstream(model, request)
             try:
                 self.assertEqual(await anext(response.body_iterator), HEARTBEAT_FRAME)
                 # Simulate the ASGI sender (not the upstream reader) slowly flushing a frame.
@@ -122,11 +122,11 @@ class StreamDeadlineTests(unittest.IsolatedAsyncioTestCase):
                 request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
                 with (patch.object(channel_dispatch.app_state, "get_channel_mode", return_value="api_key"),
                       patch.object(channel_dispatch.app_state, "is_web_proxy_enabled", return_value=False),
-                      patch.object(channel_dispatch, "_other_channel", return_value=None),
+                      patch.object(channel_dispatch, "other_channel", return_value=None),
                       patch.object(channel_dispatch, "request_timeout_seconds", return_value=.15),
                       patch.object(channel_dispatch.express_upstream, "chat_completions",
                                    new=AsyncMock(return_value=StreamingResponse(events())))):
-                    response = await channel_dispatch._dispatch_upstream(model, request)
+                    response = await channel_dispatch.dispatch_upstream(model, request)
                     try:
                         self.assertEqual(await anext(response.body_iterator), HEARTBEAT_FRAME)
                         self.assertEqual(await anext(response.body_iterator), done)
@@ -161,11 +161,11 @@ class StreamDeadlineTests(unittest.IsolatedAsyncioTestCase):
                 request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
                 with (patch.object(channel_dispatch.app_state, "get_channel_mode", return_value="api_key"),
                       patch.object(channel_dispatch.app_state, "is_web_proxy_enabled", return_value=False),
-                      patch.object(channel_dispatch, "_other_channel", return_value=None),
+                      patch.object(channel_dispatch, "other_channel", return_value=None),
                       patch.object(channel_dispatch, "_TERMINAL_FINALIZE_TIMEOUT_SECONDS", .01),
                       patch.object(channel_dispatch.express_upstream, "chat_completions",
                                    new=AsyncMock(return_value=StreamingResponse(events())))):
-                    response = await channel_dispatch._dispatch_upstream(model, request)
+                    response = await channel_dispatch.dispatch_upstream(model, request)
                     try:
                         async with asyncio.timeout(.5):
                             frames = [frame async for frame in response.body_iterator]
@@ -218,7 +218,7 @@ class JsonDisconnectTests(unittest.IsolatedAsyncioTestCase):
                  if in_fallback else slow)
         with (patch.object(channel_dispatch.app_state, "get_channel_mode", return_value="api_key"),
               patch.object(channel_dispatch.app_state, "is_web_proxy_enabled", return_value=False),
-              patch.object(channel_dispatch, "_other_channel", return_value="cookie" if in_fallback else None),
+              patch.object(channel_dispatch, "other_channel", return_value="cookie" if in_fallback else None),
               patch.object(channel_dispatch.express_upstream, "chat_completions", new=first),
               patch.object(channel_dispatch.cookie_upstream, "chat_completions", new=slow),
               patch.object(chat_api, "resumable_store", store),

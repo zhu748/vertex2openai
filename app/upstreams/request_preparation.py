@@ -8,6 +8,7 @@ from prefill import (
     apply_prefill_compat,
 )
 from tool_history import has_tool_history
+from logger import log
 
 
 def _prefill_template(user_template: str, is_image: bool) -> str:
@@ -60,7 +61,7 @@ def prepare_messages(
         allow_image_prefill=bool(settings.get("inject_prefill_for_image", False)),
     )
     for note in notes:
-        print(note)
+        log.info(note)
     if messages is not request.messages:
         request = request.model_copy(update={"messages": messages})
 
@@ -77,7 +78,7 @@ def prepare_messages(
     )
     if messages is not request.messages:
         request = request.model_copy(update={"messages": messages})
-        print(_prefill_log(mode, prefill_text))
+        log.info(_prefill_log(mode, prefill_text))
     elif prefill_text:
         print(
             f"🩹 [预填充兼容] 该模型支持 model 结尾，预填充原生透传（{len(prefill_text)} 字），模型将直接续写。"

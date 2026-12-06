@@ -347,7 +347,7 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(events, ["slice", "closed"])
 
     def test_enabled_suffix_selects_mode_and_legacy_parameter_cannot_override_it(self):
-        for suffix, mode in at.SUFFIX_MODES.items():
+        for suffix, mode in mc.SUFFIX_MODES.items():
             req = request().model_copy(update={"model": MODEL + suffix})
             self.assertEqual(at.split_model_alias(req.model), (MODEL, mode))
             for legacy in (None, "off", "stream", "nonstream"):

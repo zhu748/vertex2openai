@@ -16,7 +16,7 @@ class InitialChannelTrace(unittest.IsolatedAsyncioTestCase):
         message = {"role": "user", "content": "hi"}
         model = "gemini-test"
         routes = (
-            ("/v1/chat/completions", "openai", chat_api, "_call_upstream", {"messages": [message]}),
+            ("/v1/chat/completions", "openai", chat_api, "call_upstream", {"messages": [message]}),
             ("/v1/messages", "claude", claude_api, "call_upstream", {"messages": [message], "max_tokens": 4}),
             ("/v1/responses", "responses", responses_api, "call_upstream", {"input": "hi"}),
         )

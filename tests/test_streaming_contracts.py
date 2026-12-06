@@ -189,9 +189,9 @@ class QuietStreamTests(unittest.IsolatedAsyncioTestCase):
         response = StreamingResponse(source(), media_type="text/event-stream")
         request = SimpleNamespace(is_disconnected=mock.AsyncMock(return_value=False))
         with mock.patch.object(chat_api.app_state, "is_web_proxy_enabled", return_value=True), \
-             mock.patch.object(chat_api.cookie_upstream, "chat_completions", return_value=response), \
+             mock.patch.object(channel_dispatch.cookie_upstream, "chat_completions", return_value=response), \
              mock.patch.object(channel_dispatch, "stats", stats):
-            result = await chat_api._call_upstream(req(stream=True), request)
+            result = await chat_api.call_upstream(req(stream=True), request)
             body = "".join([frame async for frame in result.body_iterator])
         self.assertTrue(closed.is_set())
         self.assertEqual(text_in(body), "partial")
@@ -447,7 +447,7 @@ class CookieStreamTests(unittest.IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(
                 200, json={"results": [{"data": {"candidates": [{"content": {"parts": [{"text": "partial"}]}}]}}]}))) as client:
             self.pool(client)
-            result = await cookie_proxy._collect_full_response(
+            result = await cookie_delivery.collect_full_response(
                 "project", "gemini-3.1-flash-image", req(), "SAPISID=test", {}, 0, 0, 0, self.request)
         self.assertEqual(result["kind"], "error")
         self.assertEqual(result["code"], 502)

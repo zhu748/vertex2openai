@@ -31,6 +31,7 @@ from proxy_failover import ProxyChain
 from request_tracking import redact
 from credential_repository import CookieAccountConflictError
 from runtime_state import app_state
+from logger import log
 
 ROTATE_COOKIES_URL = "https://accounts.google.com/RotateCookies"
 
@@ -297,7 +298,7 @@ async def _refresh_records(records: list | None, *, automatic: bool) -> list[dic
 def _log_round(results: list) -> None:
     for r in results:
         mark = {"refreshed": "🔄", "unchanged": "✅", "error": "⚠️"}.get(r.get("status"), "•")
-        print(f"{mark} [Cookie 续期] {r.get('label', '')}：{r.get('detail', '')}"
+        log.info(f"{mark} [Cookie 续期] {r.get('label', '')}：{r.get('detail', '')}"
               f"（{r.get('elapsed_ms', 0)} ms）" if r.get("status") != "unchanged" else
               f"{mark} [Cookie 续期] {r.get('label', '')}：上游未下发新的短期令牌。")
 
@@ -330,7 +331,7 @@ async def _run_refresh_loop(wake: asyncio.Event) -> None:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    print(f"⚠️ [Cookie 续期] 本轮异常（不影响服务）：{type(exc).__name__}: {exc}")
+                    log.warn(f"[Cookie 续期] 本轮异常（不影响服务）：{type(exc).__name__}: {exc}")
         try:
             async with asyncio.timeout(refresh_interval_seconds()):
                 await wake.wait()

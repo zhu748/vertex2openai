@@ -163,13 +163,13 @@ class NullIndexEvidence(unittest.TestCase):
         from native_thinking import wire_has_one_candidate
         with patch.object(native, "wire_has_one_candidate", wraps=wire_has_one_candidate) as proof:
             for rsp in (source, None):
-                state = native._NativeStreamState(index_source=rsp)
+                state = native.NativeStreamState(index_source=rsp)
                 for _ in range(20):
                     state.inspect(candidate([{"text": "hi"}]))
                 state.inspect(STOP)
                 state.finish()
             proof.assert_not_called()
-            state = native._NativeStreamState(index_source=source)
+            state = native.NativeStreamState(index_source=source)
             state.inspect(candidate([{"text": "hi"}], index=None))
             state.inspect(NULL_STOP)
             state.finish()
@@ -179,6 +179,6 @@ class NullIndexEvidence(unittest.TestCase):
                     httpx.Response(200, request=httpx.Request("POST", "http://local",
                         content=b'{"contents":[],"generationConfig":{"candidateCount":2}}'))):
             with self.subTest(source=rsp):
-                state = native._NativeStreamState(index_source=rsp)
+                state = native.NativeStreamState(index_source=rsp)
                 with self.assertRaises(IncompleteResponseError):
                     state.inspect(SIGNED)

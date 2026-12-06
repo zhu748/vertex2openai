@@ -74,10 +74,10 @@ class CrossChannelOwnershipTests(unittest.IsolatedAsyncioTestCase):
               patch.object(dispatch, "SETUP_FAST_WINDOW_SECONDS", .002),
               patch.object(dispatch.app_state, "get_channel_mode", return_value="api_key"),
               patch.object(dispatch.app_state, "is_web_proxy_enabled", return_value=False),
-              patch.object(dispatch, "_other_channel", return_value="cookie"),
+              patch.object(dispatch, "other_channel", return_value="cookie"),
               patch.object(dispatch.express_upstream, "chat_completions", primary),
               patch.object(dispatch, "_invoke_channel", new=AsyncMock(side_effect=alt)) as alternative):
-            response = await chat_api._call_upstream(model, request)
+            response = await chat_api.call_upstream(model, request)
             async def exhaust():
                 return [f async for f in response.body_iterator]
             try:
@@ -122,10 +122,10 @@ class CrossChannelOwnershipTests(unittest.IsolatedAsyncioTestCase):
         request = SimpleNamespace(scope={}, is_disconnected=AsyncMock(return_value=False))
         with (patch.object(dispatch.app_state, "get_channel_mode", return_value="api_key"),
               patch.object(dispatch.app_state, "is_web_proxy_enabled", return_value=False),
-              patch.object(dispatch, "_other_channel", return_value="cookie"),
+              patch.object(dispatch, "other_channel", return_value="cookie"),
               patch.object(dispatch, "_invoke_channel", new=AsyncMock()) as alt,
               patch.object(dispatch.express_upstream, "chat_completions", new=AsyncMock(return_value=primary))):
-            response = await chat_api._call_upstream(model, request)
+            response = await chat_api.call_upstream(model, request)
             await response.aclose()
             await response.aclose()
         self.assertFalse(body.entered.is_set())

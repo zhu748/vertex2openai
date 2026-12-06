@@ -111,7 +111,7 @@ _SNAPSHOT_SINGLETONS = tuple(
         main.app.state.express_key_manager,
         client_pool.express_sdk_pool,
         client_pool.passthrough_client_pool,
-        client_pool._closer,
+        client_pool.closer,
         impersonate._upstream_client_pool,
     )
 )

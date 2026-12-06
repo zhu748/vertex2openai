@@ -220,7 +220,7 @@ class AsyncProtocolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(pr.validate_proxy_uri(uri), "")
         # 草稿模式允许缺凭据（标记待补齐），但非法参数仍然拒绝。
         for uri in ("turn://host?transport=udp", "turn://host:0", "sstp://host?unknown=secret",
-                    "sstp://host?mtu=100", "turn://host?realm=a&realm=b", "vless://["):
+                    "sstp://host?mtu=100", "sstp://host?mtu=1401", "turn://host?realm=a&realm=b", "vless://["):
             response = await system_api.parse_proxy(system_api.ProxyParseBody(text=uri, draft=True), True)
             self.assertEqual(response.status_code, 400)
 

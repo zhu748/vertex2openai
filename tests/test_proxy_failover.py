@@ -24,9 +24,9 @@ from runtime_state import app_state
 import request_tracking
 from request_tracking import attempt_started_at, upstream_attempt
 from express_key_manager import ExpressKeyManager
-from routes import gemini_native
+from upstreams import native_passthrough
 from upstreams import native_catalog
-from upstreams import cookie_transport, cookie_proxy
+from upstreams import cookie_transport
 
 
 class FormatTests(unittest.TestCase):
@@ -544,7 +544,7 @@ class LoopbackTests(unittest.IsolatedAsyncioTestCase):
         request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(express_key_manager=ExpressKeyManager())),
                                   is_disconnected=mock.AsyncMock(return_value=False))
         with mock.patch.object(native_catalog, "EXPRESS_BASE", "http://unused.invalid"):
-            response = await gemini_native._passthrough_request(request, "gemini-test", "generateContent", "", b"{}")
+            response = await native_passthrough.passthrough_request(request, "gemini-test", "generateContent", "", b"{}")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(json.loads(response.body)["candidates"][0]["content"]["parts"][0]["text"], "answer")
         self.assertEqual([s for s, _ in self.hits], [407, None, 200])
@@ -559,7 +559,7 @@ class LoopbackTests(unittest.IsolatedAsyncioTestCase):
                  mock.patch.object(cookie_transport, "BATCH_GRAPHQL_URL", "http://unused.invalid/test"):
                 async with open_upstream_client({"timeout": httpx.Timeout(2), "trust_env": False,
                                                  "_proxy_chain": chain}) as client:
-                    events = [item async for item in cookie_proxy.stream_events(
+                    events = [item async for item in cookie_transport.stream_events(
                         client, {}, {}, model="gemini-test")]
             self.assertIn(("text", "answer"), events)
             self.assertNotIn("fatal_error", [status for status, _ in events])
@@ -572,7 +572,7 @@ class LoopbackTests(unittest.IsolatedAsyncioTestCase):
         request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(express_key_manager=ExpressKeyManager())),
                                   is_disconnected=mock.AsyncMock(return_value=False))
         with mock.patch.object(native_catalog, "EXPRESS_BASE", "http://unused.invalid"):
-            response = await gemini_native._passthrough_request(request, "gemini-test", "streamGenerateContent", "alt=sse", b"{}")
+            response = await native_passthrough.passthrough_request(request, "gemini-test", "streamGenerateContent", "alt=sse", b"{}")
             body = b"".join([chunk async for chunk in response.body_iterator])
         self.assertIn(b"answer", body)
         self.assertEqual([s for s, _ in self.hits], ["empty-body", 200])

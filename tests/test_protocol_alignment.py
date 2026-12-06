@@ -21,7 +21,7 @@ import httpx
 from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 
-import anti_truncation
+import model_catalog
 import config
 import main
 import translated_catalog
@@ -34,63 +34,63 @@ AVAILABLE = ["gemini-3.8-flash", "gemini-3.1-pro-preview", "gemini-3.1-flash-lit
 
 
 # ============================================================
-# 1. 目录变体展开（单一事实源：anti_truncation.catalog_variant_ids）
+# 1. 目录变体展开（单一事实源：model_catalog.catalog_variant_ids）
 # ============================================================
 class CatalogVariantTests(unittest.TestCase):
     def test_plain_text_model_expands_search_and_enabled_suffixes(self):
-        ids = anti_truncation.catalog_variant_ids(
+        ids = model_catalog.catalog_variant_ids(
             "gemini-3.8-flash", {"anti_truncation_mode": "stream"})
         self.assertEqual(ids, ["gemini-3.8-flash", "gemini-3.8-flash-search",
                                "gemini-3.8-flash-antitruncation-stream"])
 
     def test_plain_model_without_antitruncation_still_lists_search(self):
-        ids = anti_truncation.catalog_variant_ids("gemini-3.8-flash", {})
+        ids = model_catalog.catalog_variant_ids("gemini-3.8-flash", {})
         self.assertEqual(ids, ["gemini-3.8-flash", "gemini-3.8-flash-search"])
 
     def test_image_model_has_no_search_variant_but_lists_resolution_tiers(self):
         # 生图无 -search；2026-11 起目录展开分辨率后缀变体（gemini-image-gen
         # 走 pro/未知生图档案：1K/2K/4K 三档；flash 档案另含 512）。
         self.assertEqual(
-            anti_truncation.catalog_variant_ids("gemini-image-gen", {}),
+            model_catalog.catalog_variant_ids("gemini-image-gen", {}),
             ["gemini-image-gen", "gemini-image-gen-1k", "gemini-image-gen-2k",
              "gemini-image-gen-4k"],
         )
-        self.assertFalse(anti_truncation.search_variant_available("nano-banana-2.1"))
+        self.assertFalse(model_catalog.search_variant_available("nano-banana-2.1"))
         # flash 生图含 512 档；单档模型（flash-lite 仅 1K）不展开。
         self.assertEqual(
-            anti_truncation.catalog_variant_ids("gemini-3.1-flash-image", {}),
+            model_catalog.catalog_variant_ids("gemini-3.1-flash-image", {}),
             ["gemini-3.1-flash-image", "gemini-3.1-flash-image-512",
              "gemini-3.1-flash-image-1k", "gemini-3.1-flash-image-2k",
              "gemini-3.1-flash-image-4k"],
         )
         self.assertEqual(
-            anti_truncation.catalog_variant_ids("gemini-3.1-flash-lite-image", {}),
+            model_catalog.catalog_variant_ids("gemini-3.1-flash-lite-image", {}),
             ["gemini-3.1-flash-lite-image"],
         )
         # 文本模型不展开分辨率变体（与 -search 互不影响）。
         self.assertEqual(
-            anti_truncation.catalog_variant_ids("gemini-3.8-flash", {}),
+            model_catalog.catalog_variant_ids("gemini-3.8-flash", {}),
             ["gemini-3.8-flash", "gemini-3.8-flash-search"],
         )
 
     def test_suffixed_raw_entry_lists_itself_only_when_enabled(self):
         raw = "gemini-3.8-flash-antitruncation-nonstream"
-        self.assertEqual(anti_truncation.catalog_variant_ids(
+        self.assertEqual(model_catalog.catalog_variant_ids(
             raw, {"anti_truncation_mode": "nonstream"}), [raw])
-        self.assertEqual(anti_truncation.catalog_variant_ids(
+        self.assertEqual(model_catalog.catalog_variant_ids(
             raw, {"anti_truncation_mode": "off"}), [])
 
     def test_search_rule_requires_gemini_and_rejects_suffix(self):
-        self.assertTrue(anti_truncation.search_variant_available("gemini-3-pro"))
-        self.assertFalse(anti_truncation.search_variant_available("gemini-3-pro-search"))
-        self.assertFalse(anti_truncation.search_variant_available("claude-sonnet-4-5"))
+        self.assertTrue(model_catalog.search_variant_available("gemini-3-pro"))
+        self.assertFalse(model_catalog.search_variant_available("gemini-3-pro-search"))
+        self.assertFalse(model_catalog.search_variant_available("claude-sonnet-4-5"))
 
     def test_search_rule_excludes_image_family_by_profile(self):
         # 生图按档案判定而非 "image" 子串：nano-banana 家族名字里没有
         # "image"，旧判据漏网误列 -search（2026-11 修正）。
-        self.assertFalse(anti_truncation.search_variant_available("gemini-nano-banana-2.1"))
-        self.assertFalse(anti_truncation.search_variant_available("gemini-3.1-flash-image"))
-        self.assertTrue(anti_truncation.search_variant_available("gemini-3.8-flash"))
+        self.assertFalse(model_catalog.search_variant_available("gemini-nano-banana-2.1"))
+        self.assertFalse(model_catalog.search_variant_available("gemini-3.1-flash-image"))
+        self.assertTrue(model_catalog.search_variant_available("gemini-3.8-flash"))
 
 
 # ============================================================
@@ -118,7 +118,6 @@ class AnthropicCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("gemini-3.8-flash-antitruncation-stream", ids)
 
     async def test_payload_backcompat_single_argument(self):
-        payload = anti_truncation  # noqa: F841  （仅确认模块可导入；目录函数在下面直接断言）
         from claude_protocol import anthropic_models_payload
         result = anthropic_models_payload(["gemini-3.8-flash"])
         self.assertEqual([e["id"] for e in result["data"]][-1], "gemini-3.8-flash")
@@ -134,7 +133,7 @@ class NativeCatalogTests(unittest.IsolatedAsyncioTestCase):
         return request
 
     async def test_native_catalog_ids_rule(self):
-        ids = gemini_native._native_catalog_ids(
+        ids = model_catalog.native_catalog_ids(
             ["gemini-3-pro", "nano-banana-2.1", "gemini-3-pro-search",
              "gemini-3.1-flash-image", "gemini-3.1-flash-lite-image",
              "gemini-nano-banana-2.1"])
@@ -366,13 +365,13 @@ class NativeUsageTests(unittest.TestCase):
     def test_body_usage_extraction(self):
         body = json.dumps({"candidates": [], "usageMetadata": {
             "promptTokenCount": 7, "totalTokenCount": 9}}).encode()
-        usage = gemini_native._native_body_usage(body)
+        usage = native_passthrough.native_body_usage(body)
         self.assertEqual(usage["promptTokenCount"], 7)
-        self.assertIsNone(gemini_native._native_body_usage(b'{"candidates": []}'))
-        self.assertIsNone(gemini_native._native_body_usage(b"not-json-but-has-usageMetadata"))
+        self.assertIsNone(native_passthrough.native_body_usage(b'{"candidates": []}'))
+        self.assertIsNone(native_passthrough.native_body_usage(b"not-json-but-has-usageMetadata"))
 
     def test_state_captures_last_usage_metadata(self):
-        state = gemini_native._NativeStreamState()
+        state = native_passthrough.NativeStreamState()
         state.inspect({"candidates": [{"content": {"parts": [{"text": "a"}]}}],
                        "usageMetadata": {"promptTokenCount": 1, "totalTokenCount": 2}})
         state.inspect({"candidates": [{"content": {"parts": [{"text": "b"}]},
@@ -384,7 +383,7 @@ class NativeUsageTests(unittest.TestCase):
     def test_usage_log_format(self):
         buffer = io.StringIO()
         with mock.patch("sys.stdout", buffer):
-            gemini_native._log_native_usage(
+            native_passthrough.log_native_usage(
                 {"promptTokenCount": 10, "candidatesTokenCount": 4,
                  "thoughtsTokenCount": 2, "totalTokenCount": 16})
         self.assertIn("💰 [算力消耗统计]", buffer.getvalue())
@@ -396,8 +395,8 @@ class NativeUsageTests(unittest.TestCase):
     def test_usage_log_skips_empty(self):
         buffer = io.StringIO()
         with mock.patch("sys.stdout", buffer):
-            gemini_native._log_native_usage(None)
-            gemini_native._log_native_usage({})
+            native_passthrough.log_native_usage(None)
+            native_passthrough.log_native_usage({})
         self.assertEqual(buffer.getvalue(), "")
 
 
@@ -439,7 +438,7 @@ class ClaudeCompletionLogTests(unittest.IsolatedAsyncioTestCase):
             parts = [chunk if isinstance(chunk, str) else chunk.decode()
                      async for chunk in result.body_iterator]
         log = buffer.getvalue()
-        self.assertIn("✅ [Claude] 模型 claude-sonnet-4-5 | 流式翻译完成", log)
+        self.assertIn("[INFO] [Claude] 模型 claude-sonnet-4-5 | 流式翻译完成", log)
         self.assertIn("输入 5 / 输出 2 tokens", log)
         self.assertTrue(parts)
 
@@ -456,7 +455,7 @@ class ClaudeCompletionLogTests(unittest.IsolatedAsyncioTestCase):
             result = await self._run(base_body(), JSONResponse(content=upstream_payload))
         self.assertEqual(result.status_code, 200)
         log = buffer.getvalue()
-        self.assertIn("✅ [Claude] 模型 claude-sonnet-4-5 | 非流式响应完成", log)
+        self.assertIn("[INFO] [Claude] 模型 claude-sonnet-4-5 | 非流式响应完成", log)
         self.assertIn("输入 3 / 输出 1 tokens", log)
 
     async def test_stream_failure_has_no_completion_log(self):

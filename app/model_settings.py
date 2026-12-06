@@ -6,19 +6,19 @@ from collections.abc import Callable, Iterator
 from typing import NamedTuple
 
 import config as app_config
-from model_capabilities import _strip_known_suffixes
+from model_capabilities import strip_known_suffixes
 from model_resource import model_id_for_policy
 
 
 def model_override_lookup_keys(key: str) -> Iterator[str]:
     """Exact key first, then normalized alias and typed resource fallbacks."""
     yield key
-    stripped = _strip_known_suffixes(key)
+    stripped = strip_known_suffixes(key)
     if stripped != key:
         yield stripped
     if (leaf := model_id_for_policy(key)) != key:
         yield leaf
-        if (stripped_leaf := _strip_known_suffixes(leaf)) != leaf:
+        if (stripped_leaf := strip_known_suffixes(leaf)) != leaf:
             yield stripped_leaf
 
 

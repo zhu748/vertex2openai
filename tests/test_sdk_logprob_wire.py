@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 from google.genai import types
 from message_processing import logprobs_payload_from_candidate
-from test_req_round15_contracts import Round15Harness, request, response
+from response_harness import DualChannelHarness, request, response
 from test_schema_contract_fidelity import MODEL
 
 
@@ -25,7 +25,7 @@ def probability_source(chosen, alternatives):
     return src
 
 
-class LogprobWire(Round15Harness):
+class LogprobWire(DualChannelHarness):
     async def test_invalid_optional_entries_cannot_break_json_or_either_sse_mode(self):
         expected = [("ok", -.2), ("", 0.), ("fine", -1.)]
         src = probability_source([scored()], [

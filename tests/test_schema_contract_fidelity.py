@@ -14,7 +14,7 @@ import main
 import translated_catalog
 from runtime_state import app_state
 from schema_validation import SchemaValidationError, sanitize_for_gemini
-from test_req_round15_contracts import Round15Harness
+from response_harness import DualChannelHarness
 from upstreams import cookie_delivery, cookie_native, cookie_proxy, express_sdk, native_passthrough
 
 
@@ -35,7 +35,7 @@ def property_of(wire, name):
     return properties[name]
 
 
-class SchemaRouteHarness(Round15Harness):
+class SchemaRouteHarness(DualChannelHarness):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.channel = "api_key"

@@ -58,7 +58,7 @@ async def assert_prefetch(framing, part, valid):
     try:
         with patch.object(first_reply, "time", clock):
             guard = FirstReplyGuard("test", seconds=10)
-            state = native._NativeStreamState(guard)
+            state = native.NativeStreamState(guard)
             if valid:
                 prefetched = await native._prefetch_stream_reply(response, guard, state, framing == "sse")
                 try:

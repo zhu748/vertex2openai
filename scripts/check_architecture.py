@@ -7,7 +7,6 @@ from pathlib import Path
 APP = Path(__file__).resolve().parents[1] / "app"
 ADAPTERS = (
     "routes",
-    "api_helpers",
     "upstreams.express_pipeline",
     "upstreams.cookie_proxy",
     "upstreams.cookie_native",
@@ -40,6 +39,46 @@ def imported_modules(node, module, packages):
             target = ".".join([*parent, *([target] if target else [])])
         return [target, *(f"{target}.{item.name}" for item in node.names)]
     return []
+
+
+def module_bindings(tree, trees):
+    """本模块内绑定到 app 内其他模块的局部名：`import a.b [as x]` / `from a import b [as x]`。"""
+    bindings = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for item in node.names:
+                bindings[item.asname or item.name] = item.name
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            for item in node.names:
+                if f"{node.module}.{item.name}" in trees:
+                    bindings[item.asname or item.name] = f"{node.module}.{item.name}"
+    return bindings
+
+
+def _is_private(name):
+    return name.startswith("_") and not name.startswith("__")
+
+
+def private_imports(trees):
+    """跨模块引用下划线私有名即封装泄漏：`from m import _x` 与 `m._x` 属性访问都算。
+
+    规则：被模块外（生产代码或测试）引用的顶层名一律去掉下划线；测试可以照常
+    patch 公开名。该闸基线为零，新增泄漏直接失败。
+    """
+    errors = []
+    for module, tree in trees.items():
+        bindings = module_bindings(tree, trees)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and not node.level:
+                base = node.module or ""
+                for item in node.names:
+                    if _is_private(item.name) and base in trees:
+                        errors.append(f"{module}:{node.lineno} imports private {base}.{item.name}")
+            elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                target = bindings.get(node.value.id)
+                if target and target != module and _is_private(node.attr):
+                    errors.append(f"{module}:{node.lineno} accesses private {target}.{node.attr}")
+    return errors
 
 
 def eager_imports(tree, module, packages):
@@ -83,6 +122,7 @@ def dependency_cycles(graph):
 
 def check_modules(trees, packages=frozenset()):
     errors = [f"Missing owned module: {module}" for module in sorted(LEAF_BOUNDARIES.keys() - trees.keys())]
+    errors.extend(private_imports(trees))
     for module, tree in trees.items():
         forbidden = ("routes",) if module.startswith("routes.") else LEAF_BOUNDARIES.get(module, ())
         if not forbidden:

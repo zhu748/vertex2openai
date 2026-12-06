@@ -57,7 +57,7 @@ class NativeFrameLifetimeTests(unittest.IsolatedAsyncioTestCase):
                     return frame
 
                 body = SplitBody()
-                relay = await native._relay_stream(body.response(), data_only=sdk_view)
+                relay = await native.relay_stream(body.response(), data_only=sdk_view)
                 with patch.object(streaming, "_frame_bytes", observed_frame):
                     async with asyncio.timeout(3), aclosing(relay.body_iterator) as events:
                         delivered = await anext(events)
@@ -79,7 +79,7 @@ class NativeFrameLifetimeTests(unittest.IsolatedAsyncioTestCase):
         for cancelled_read in (False, True):
             with self.subTest(cancelled_read=cancelled_read):
                 body = SplitBody()
-                relay = await native._relay_stream(body.response(), data_only=True)
+                relay = await native.relay_stream(body.response(), data_only=True)
                 async with asyncio.timeout(3), aclosing(relay.body_iterator) as events:
                     self.assertEqual(await anext(events), DATA)
                     if cancelled_read:

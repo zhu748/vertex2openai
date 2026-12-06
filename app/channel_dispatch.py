@@ -21,7 +21,7 @@ from starlette.requests import ClientDisconnect
 from admission import SETUP_FAST_WINDOW_SECONDS, ManagedStreamingResponse, limit_generation, run_with_image_limit
 from channel_capabilities import CookieModelScopeError, cookie_feature_error, cookie_model_scope
 from credential_manager import CookiePoolCoolingDown, credential_manager
-from logger import StreamCounts, discard_current_stream_attempt, stats
+from logger import log, StreamCounts, discard_current_stream_attempt, stats
 from models import OpenAIRequest
 from replay_event import ReplayEvent
 from request_tracking import current_trace
@@ -63,7 +63,7 @@ _EXPRESS_JSON_FAILURES = (GenAIAPIError, httpx.HTTPStatusError, httpx.NetworkErr
 # ============================================================
 
 
-def _fallback_eligible_code(code) -> bool:
+def fallback_eligible_code(code) -> bool:
     """可兜底状态码：429 拥堵、401/403 凭证与权限问题、5xx 服务端错误。
 
     400/404/422 等请求级错误换通道同样失败，不兜底，避免无谓二次调用。
@@ -74,7 +74,7 @@ def _fallback_eligible_code(code) -> bool:
 
 
 def _fallback_eligible_response(response, default_code: int) -> bool:
-    return (_fallback_eligible_code(getattr(response, "status_code", default_code))
+    return (fallback_eligible_code(getattr(response, "status_code", default_code))
             and not response_requests_delay(response))
 
 
@@ -126,13 +126,13 @@ def _stream_error_with_standby_delay(frame, value):
     return updated.encode("ascii") if binary else updated
 
 
-def _structured_locks_express(request_obj: OpenAIRequest) -> bool:
+def structured_locks_express(request_obj: OpenAIRequest) -> bool:
     """Requests with unsupported Cookie features must stay on Express."""
     return bool(cookie_feature_error(
         request_obj, structured_output=app_state.get_setting("cookie_structured_output", False)))
 
 
-def _express_manager(fastapi_request: Request):
+def express_manager(fastapi_request: Request):
     """从请求对象安全取出 Express Key 管理器（兼容测试桩与 DetachedRequest）。"""
     # Starlette always provides request.state, but the manager is registered
     # on app.state. An empty request state must not hide the real Key pool.
@@ -143,18 +143,18 @@ def _express_manager(fastapi_request: Request):
     return getattr(getattr(fastapi_request, "state", None), "express_key_manager", None)
 
 
-def _other_channel(fastapi_request: Request, primary: str, request_obj: OpenAIRequest) -> Optional[str]:
+def other_channel(fastapi_request: Request, primary: str, request_obj: OpenAIRequest) -> Optional[str]:
     """跨通道兜底开启且另一通道有可用凭证时，返回备用通道名；否则 None。"""
     if not app_state.get_setting("cross_channel_fallback", False):
         return None
     if primary == "express":
         # 结构化输出锁定 Express：没有可用的 Cookie 备用
-        if _structured_locks_express(request_obj):
+        if structured_locks_express(request_obj):
             return None
         scope = cookie_model_scope(request_obj.model)
         return "cookie" if credential_manager.has_cookie_record(scope=scope) else None
     if primary == "cookie":
-        manager = _express_manager(fastapi_request)
+        manager = express_manager(fastapi_request)
         if manager is None or manager.get_total_keys() == 0:
             return None
         return "express"
@@ -179,7 +179,7 @@ _CONTENT_FRAME_RE = re.compile(
     r'"(?:content|reasoning_content)":\s*"(?=[^"])|"tool_calls":\s*\[\s*\{')
 
 
-def _sse_frame_kind(frame: str) -> tuple[str, Optional[int]]:
+def sse_frame_kind(frame: str) -> tuple[str, Optional[int]]:
     """解析一帧 SSE：返回 (类型, 错误码)。
 
     类型 ∈ keepalive（注释帧/保活帧）/ done（[DONE]）/ error（含 advisory_error）/
@@ -247,7 +247,7 @@ def _sse_frame_kind(frame: str) -> tuple[str, Optional[int]]:
     return ("other", None)
 
 
-async def _try_channel_fallback(
+async def try_channel_fallback(
     request_obj: OpenAIRequest,
     fastapi_request: Request,
     fallback_channel: str,
@@ -296,7 +296,7 @@ def _stream_closer(response):
     return close
 
 
-async def _stream_with_fallback_frames(
+async def stream_with_fallback_frames(
     primary_response: StreamingResponse,
     request_obj: OpenAIRequest,
     fastapi_request: Request,
@@ -319,11 +319,11 @@ async def _stream_with_fallback_frames(
             if committed:
                 yield frame
                 continue
-            kind, code = _sse_frame_kind(frame)
+            kind, code = sse_frame_kind(frame)
             if kind == "keepalive":
                 yield frame
                 continue
-            if kind == "error" and _fallback_eligible_code(code if code is not None else 502):
+            if kind == "error" and fallback_eligible_code(code if code is not None else 502):
                 pending_error_frame = frame
                 pending_error_code = code if code is not None else 502
                 break  # close the losing attempt; never read or forward its trailers
@@ -364,7 +364,7 @@ async def _stream_with_fallback_frames(
         nonlocal standby_hint
         standby_hint = exception_retry_after(exc)
 
-    alt = await _try_channel_fallback(
+    alt = await try_channel_fallback(
         request_obj, fastapi_request, fallback_channel, primary_label,
         f"流式失败（HTTP {pending_error_code}）且尚未输出内容", deadline,
         record_failure=record_failure)
@@ -399,7 +399,7 @@ def _stream_fallback_candidate(result, fastapi_request, primary_channel, request
     if isinstance(result, StreamingResponse):
         return False
     return (_fallback_eligible_response(result, 502)
-            and _other_channel(fastapi_request, primary_channel, request_obj) is not None)
+            and other_channel(fastapi_request, primary_channel, request_obj) is not None)
 
 
 async def _apply_stream_fallback(
@@ -410,7 +410,7 @@ async def _apply_stream_fallback(
     deadline: float,
 ):
     """流式请求的主通道响应 → 附加跨通道兜底语义；不可兜底时原样返回。"""
-    fallback_channel = _other_channel(fastapi_request, primary_channel, request_obj)
+    fallback_channel = other_channel(fastapi_request, primary_channel, request_obj)
     if fallback_channel is None:
         return result
     if isinstance(result, StreamingResponse):
@@ -418,7 +418,7 @@ async def _apply_stream_fallback(
         headers.pop("content-length", None)
         close_primary = _stream_closer(result)
         return ManagedStreamingResponse(
-            _stream_with_fallback_frames(
+            stream_with_fallback_frames(
                 result, request_obj, fastapi_request, fallback_channel, primary_channel,
                 deadline, close_primary=close_primary),
             media_type="text/event-stream", headers=headers, background=result.background,
@@ -428,7 +428,7 @@ async def _apply_stream_fallback(
     if not _fallback_eligible_response(result, 502):
         return result
     code = getattr(result, "status_code", 502)
-    alt = await _try_channel_fallback(
+    alt = await try_channel_fallback(
         request_obj, fastapi_request, fallback_channel, _channel_label(primary_channel),
         f"请求初始化失败（HTTP {code}）", deadline,
         record_failure=lambda exc: _carry_stream_setup_standby_delay(result, exception_retry_after(exc)))
@@ -443,7 +443,7 @@ async def _apply_stream_fallback(
     return result
 
 
-async def _apply_json_fallback(
+async def apply_json_fallback(
     result,
     request_obj: OpenAIRequest,
     fastapi_request: Request,
@@ -455,10 +455,10 @@ async def _apply_json_fallback(
     if not _fallback_eligible_response(result, 200):
         return result
     code = getattr(result, "status_code", 200)
-    fallback_channel = fallback_channel or _other_channel(fastapi_request, primary_channel, request_obj)
+    fallback_channel = fallback_channel or other_channel(fastapi_request, primary_channel, request_obj)
     if fallback_channel is None:
         return result
-    alt = await _try_channel_fallback(
+    alt = await try_channel_fallback(
         request_obj, fastapi_request, fallback_channel, _channel_label(primary_channel),
         f"非流式失败（HTTP {code}）", deadline,
         record_failure=lambda exc: _carry_standby_delay(result, exception_retry_after(exc)))
@@ -557,7 +557,7 @@ def _relay_upstream_stream(response, request_obj, fastapi_request, deadline):
                 # The pending pull can mark an error before keepalive
                 # emits a comment. Comments never settle a generation.
                 if counts.failure is not None:
-                    kind, code = _sse_frame_kind(frame)
+                    kind, code = sse_frame_kind(frame)
                     if kind != "keepalive":
                         saw_error = True
                         counts.commit_error()
@@ -610,7 +610,7 @@ def _relay_upstream_stream(response, request_obj, fastapi_request, deadline):
             # message 错误帧；对齐 resumable 路径的固定文案。
             if not message and isinstance(exc, TimeoutError):
                 message = "本轮请求超过总执行期限。"
-            print(f"❌ [流式转发] {request_obj.model} | HTTP {code} | {message[:200]}")
+            log.error(f"[流式转发] {request_obj.model} | HTTP {code} | {message[:200]}")
             error = create_openai_error_response(code, message[:1024], "upstream_error")
             if (hint := bounded_sse_advisory(exception_retry_after(exc))) is not None:
                 error["error"]["retry_after"] = hint
@@ -642,7 +642,7 @@ def _relay_upstream_stream(response, request_obj, fastapi_request, deadline):
     return managed
 
 
-async def _dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Request, credential=None):
+async def dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Request, credential=None):
     """Select an enabled upstream credential using the saved channel mode."""
     deadline = note_retry_deadline(fastapi_request, time.monotonic() + request_timeout_seconds())
     # 本次请求选中的主通道（express / cookie）：跨通道兜底按它决定备用方向。
@@ -660,7 +660,7 @@ async def _dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Reques
         elif app_state.get_channel_mode() == "mixed":
             # 结构化输出默认只选 Express（Cookie 私有协议未验证）；控制台
             # 打开 cookie_structured_output 后 Cookie 记录同样参与选择。
-            structured = _structured_locks_express(request_obj)
+            structured = structured_locks_express(request_obj)
             try:
                 record = credential_manager.get_mixed_record(
                     fastapi_request.app.state.express_key_manager, express_only=structured,
@@ -757,14 +757,14 @@ async def _dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Reques
                 if _primary_channel() != "express":
                     raise
                 code, message = extract_upstream_error(exc)
-                if not _fallback_eligible_code(code) or retry_after_seconds(exception_retry_after(exc)):
+                if not fallback_eligible_code(code) or retry_after_seconds(exception_retry_after(exc)):
                     raise
-                fallback_channel = _other_channel(fastapi_request, "express", request_obj)
+                fallback_channel = other_channel(fastapi_request, "express", request_obj)
                 if fallback_channel is None:
                     raise
                 primary = JSONResponse(create_openai_error_response(code, message, "upstream_error"),
                                        status_code=code, headers=advisory_headers(exc))
-            return await _apply_json_fallback(
+            return await apply_json_fallback(
                 primary, request_obj, fastapi_request, _primary_channel(), deadline, fallback_channel=fallback_channel)
 
         # DetachedRequest forwards .scope and thus exposes the original
@@ -788,5 +788,5 @@ async def call_upstream(request_obj: OpenAIRequest, fastapi_request: Request, *,
     """Generate through the selected channel under shared request and image limits."""
     target = {"credential": credential} if credential is not None else {}
     return await run_with_image_limit(
-        request_obj.model, lambda: _dispatch_upstream(request_obj, fastapi_request, **target)
+        request_obj.model, lambda: dispatch_upstream(request_obj, fastapi_request, **target)
     )

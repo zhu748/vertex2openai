@@ -35,7 +35,7 @@ from cookie_auth import BATCH_GRAPHQL_URL, build_headers
 from credential_manager import credential_manager
 from first_reply import timed_call
 from impersonate import open_upstream_client
-from logger import stats
+from logger import log, stats
 from json_encoding import LargeJSONResponse, StructuredCompletion
 from message_processing import iter_giant_content, safety_ratings_presentation
 from models import wants_json_output
@@ -154,7 +154,7 @@ def _no_body_outcome(
     return desc, detail, notice, finish
 
 
-class _RequestBodyCache:
+class RequestBodyCache:
     """batchGraphql 请求体的「原生 / 降级」两形态缓存（流式与非流式共用）。
 
     构建内部含远程图片下载 + PIL 压缩，旧实现每次重试都重建 = 反复下载
@@ -199,11 +199,11 @@ class _RequestBodyCache:
         return await self.get(False)
 
 
-def _body_cache_for(gen: "CookieGeneration") -> _RequestBodyCache:
+def _body_cache_for(gen: "CookieGeneration") -> RequestBodyCache:
     """四条交付路径共用的请求体缓存构造（QUA-P1-2：流式/非流式两处
-    五参构造逐字重复收敛；生图整取走 _collect_full_response 的单形态
+    五参构造逐字重复收敛；生图整取（collect_full_response）走单形态
     构建不带降级）。"""
-    return _RequestBodyCache(
+    return RequestBodyCache(
         gen.project_id,
         gen.base_model_name,
         gen.request_obj,
@@ -213,7 +213,7 @@ def _body_cache_for(gen: "CookieGeneration") -> _RequestBodyCache:
     )
 
 
-async def _attempt_context(gen: "CookieGeneration", body_cache: _RequestBodyCache) -> tuple:
+async def _attempt_context(gen: "CookieGeneration", body_cache: RequestBodyCache) -> tuple:
     """单次尝试的 (body, fallback_body, req_headers) 装配（QUA-P1-2 收敛）。
 
     body 按「原生未锁定」取形态；降级 body 惰性构建（原生 Schema 首次
@@ -234,7 +234,7 @@ async def _attempt_context(gen: "CookieGeneration", body_cache: _RequestBodyCach
     )
     req_headers = build_headers(gen.cookie_str)
     if gen.cookie_debug:
-        print(
+        log.info(
             f"🔎 [Studio 调试] 出站 generationConfig: "
             f"{json.dumps(body['variables'].get('generationConfig', {}), ensure_ascii=False)}"
         )
@@ -346,7 +346,7 @@ def _stream_usage_fragments(prefix: str, ordinary: list) -> Iterator[str]:
             yield text
 
 
-async def _collect_full_response(
+async def collect_full_response(
     project_id: str,
     base_model_name: str,
     request_obj: "OpenAIRequest",
@@ -435,76 +435,18 @@ async def _collect_full_response(
             response_text = response.text
             response = None
 
-            full_text, reasoning_text, api_error, usage_meta = "", "", None, None
-            api_error_status = 502
-            finish_raw, blocked_msg = None, None
-            safety_html = ""
-            sampler = RawSampler()
-            # 正文/思考收集改「片段表 + 一次 join」（2026-11 第五轮）：生图响应
-            # 常见「导语文本 + 巨型图片 + 尾文本」，旧 `full_text += data` 对
-            # 每个事件都重建整串（尾文本一次就多拷一份 40MB 级全量；多图场景
-            # O(n²)）；join 恰好一次拷贝，片段表只持引用。
-            text_pieces: list[str] = []
-            thought_pieces: list[str] = []
-            ordinary_metadata, part_order, signature_extra = [], [], None
-            partial_projection = partial_file_link = False
-
-            # 拉取式游标：生成器形态在 yield 挂起期间其帧局部会把解析出的
-            # 巨型 dict（含整份 base64）钉到本对象消费完之后，del 也无济于事；
-            # 游标返回后不持引用，配合 del obj 让解析副本在事件消费前释放。
-            cursor = CompleteTextObjectCursor(response_text)
-            boundary = CookieCandidateBoundary()
-            while api_error is None:
-                obj = cursor.next_object()
-                if obj is None:
-                    break
-                sampler.add(obj)
-                # PRF-P1-1：含内联图片的对象在媒体线程解析（base64 解码 +
-                # 落盘 100-500ms 不能停在事件循环上，多用户生图会停摆全部
-                # 并发 SSE 流）；纯文本对象保持原地零开销解析。
-                if has_pending_inline_image(obj):
-                    events = await run_media_task(list, extract_events(obj, strip_thoughts=strip_thoughts, boundary=boundary), heavy=True)
-                else:
-                    events = list(extract_events(obj, strip_thoughts=strip_thoughts, boundary=boundary))
-                # 正文已到即停止留存诊断样本（样本只服务「无正文」日志）：
-                # 留存会把含巨型 inlineData 的本对象钉到函数返回，收集期
-                # 恒多一份全量驻留（2026-11 第五轮）。
-                if any(et in BODY_EVENT_TYPES for et, _ in events):
-                    sampler.stop_retaining()
-                del obj
-                # 与流式路径同口径：空分片/纯错误分片不计入「收到首个上游分片」。
-                if any(et != "error" for et, _ in events):
-                    upstream_chunk()
-                for et, data in events:
-                    if et in ("text", "image", "thought", "thought_image"):
-                        pieces = thought_pieces if et in ("thought", "thought_image") else text_pieces
-                        pieces.append(data)
-                        _record_output_slot(ordinary_metadata, part_order, et, data)
-                    elif et == "unprojected_native_part":
-                        partial_projection = True
-                        partial_file_link |= data == FILE_LINK_PROJECTION
-                    elif et == "thought_signature":
-                        signature = apply_wire_signature(data, ordinary_metadata, part_order)
-                        if signature:
-                            signature_extra = thought_signature_extra(signature, data.get("part_kind"))
-                    elif et == "finish":
-                        finish_raw = data
-                    elif et == "safety":
-                        safety_html = safety_ratings_presentation(data, structured_output=wants_json_output(request_obj))
-                    elif et == "blocked":
-                        blocked_msg = data
-                    elif et == "usage":
-                        usage_meta = merge_usage_metadata(usage_meta, data)
-                    elif et == "error":
-                        api_error_status, api_error = api_error_details(data)
-                        break
-                events = None
-            full_text = "".join(text_pieces)
-            reasoning_text = "".join(thought_pieces)
-            # 片段表与游标立即释放：join 后它们只是全量拷贝的额外钉子。
-            text_pieces = None
-            thought_pieces = None
-            cursor = None
+            # 解析与 Chat/Responses 整取共用 _collect_whole_body（游标 + 片段表
+            # join + 媒体线程分流 + 诊断样本即停留存）；生图只取正文/思考/
+            # 签名/用量槽位。
+            st = await _collect_whole_body(request_obj, strip_thoughts, response_text, None)
+            del response_text
+            full_text, reasoning_text = st.full_text, st.reasoning_text
+            api_error_status, api_error = st.api_error_status, st.api_error
+            finish_raw, blocked_msg = st.finish_raw, st.blocked_msg
+            usage_meta, safety_html = st.usage_meta, st.safety_html
+            ordinary_metadata = st.ordinary_metadata
+            signature_extra = st.message_extra
+            partial_projection, partial_file_link = st.partial_projection, st.partial_file_link
 
             if api_error and backoff.allows_status(api_error_status, attempt, hint):
                 if not await backoff.wait(
@@ -524,8 +466,8 @@ async def _collect_full_response(
             if not _has_reply_text(full_text):
                 # 无正文：给出可见的诊断信息，而不是静默空回复
                 detail = _no_body_detail(finish_raw, blocked_msg)
-                print(
-                    f"🔎 [Studio 诊断] 生图无正文（{detail}）：\n{sampler.dump()}"
+                log.info(
+                    f"🔎 [Studio 诊断] 生图无正文（{detail}）：\n{st.sampler.dump()}"
                 )
                 return {
                     "kind": "error",
@@ -568,14 +510,14 @@ async def deliver_image_frames(gen: "CookieGeneration") -> AsyncIterator[str]:
 
     if await gen.fastapi_request.is_disconnected():
         return
-    print(
+    log.info(
         f"🖼️ [生图保护] 图片模型 {gen.base_model_name} 已自动切换为假流式输出（Cookie 通道），生成期间持续保活。"
     )
     # 生图和重试等待期间也持续发心跳，避免前端或中间层按空闲超时断开。
     # 首心跳行为与 stream_frames / buffered_frames 保持一致。
     yield HEARTBEAT_FRAME
     collect_task = asyncio.create_task(
-        _collect_full_response(
+        collect_full_response(
             gen.project_id,
             gen.base_model_name,
             gen.request_obj,
@@ -617,7 +559,7 @@ async def deliver_image_frames(gen: "CookieGeneration") -> AsyncIterator[str]:
         yield _choice_frame(gen, role="assistant")
         if res.get("kind") != "ok":
             stats.add_error()
-            print(f"❌ [Studio] 生图失败 | {res.get('message', '')[:300]}")
+            log.error(f"[Studio] 生图失败 | {res.get('message', '')[:300]}")
             error = _cookie_error_payload(
                 res.get("code", 502), res.get("message", "生图失败"),
                 res.get("error_type", "upstream_error"), retry_after=res.get("retry_after"),
@@ -655,7 +597,7 @@ async def deliver_image_frames(gen: "CookieGeneration") -> AsyncIterator[str]:
             yield make_usage_chunk(gen.response_id, gen.model_display, usage, created=gen.response_created)
         yield _choice_frame(gen, finish_reason=res.get("finish_reason", "stop"))
         yield "data: [DONE]\n\n"
-        print(f"✅ [Studio] {gen.base_model_name} | 生图假流式完成")
+        log.info(f"[Studio] {gen.base_model_name} | 生图假流式完成")
     finally:
         # 生成器被提前关闭（断连/停机/缓冲淘汰都会 aclose 本生成器，
         # GeneratorExit 打进 asyncio.wait 的挂起点）时必须收尸：
@@ -780,7 +722,7 @@ def _ensure_role_frames(gen: "CookieGeneration", st: "_StreamAttemptState", *, a
         return []
     st.has_yielded = True
     if announce:
-        print(
+        log.info(
             f"⚡ [Studio] {gen.base_model_name} | 连接建立，正在实时流式输出..."
         )
     return [_choice_frame(gen, role="assistant")]
@@ -858,7 +800,7 @@ async def _stream_attempt_frames(gen: "CookieGeneration", events: AsyncIterator,
         preceding_kind, source_kind = source_kind, None
         if status == "transport_error":
             stats.add_error()
-            print(f"❌ [抗截断] {data}")
+            log.error(f"[抗截断] {data}")
             for frame in _safety_before_error_frames(gen, st):
                 yield frame
             for frame in _error_done_frames(502, data):
@@ -996,7 +938,7 @@ async def _stream_attempt_frames(gen: "CookieGeneration", events: AsyncIterator,
             stats.add_error()
             default_code = 429 if status == "retryable_error" else 502
             code = getattr(data, "status_code", None) or default_code
-            print(f"❌ [Studio] HTTP {code} | {str(data)[:300]}")
+            log.error(f"[Studio] HTTP {code} | {str(data)[:300]}")
             for frame in _safety_before_error_frames(gen, st):
                 yield frame
             for frame in _error_done_frames(code, data):
@@ -1077,10 +1019,10 @@ async def _finalize_cookie_stream(gen: "CookieGeneration", st: _StreamAttemptSta
             credential_manager.record_cookie_success(
                 gen.account_id, credential=gen.record
             )
-        print(
+        log.error(
             f"❌ [Studio] {gen.base_model_name} | 上游{desc}（{detail}）"
         )
-        print(f"🔎 [Studio 诊断]\n{st.sampler.dump()}")
+        log.info(f"[Studio 诊断]\n{st.sampler.dump()}")
         usage_prefix = notice  # Same logical content as the whole-response diagnostic.
         usage_meta = st.refusal_usage()
         yield _choice_frame(gen, content=f"\n{notice}")
@@ -1107,7 +1049,7 @@ async def _finalize_cookie_stream(gen: "CookieGeneration", st: _StreamAttemptSta
 
     elapsed = time.time() - gen.start_time
     if st.got_text or st.got_tool_call:
-        print(
+        log.info(
             f"✅ [Studio] {gen.base_model_name} | 流式传输顺利完毕 | 耗时 {elapsed:.1f}s"
         )
 
@@ -1192,7 +1134,7 @@ async def deliver_stream_frames(gen: "CookieGeneration") -> AsyncIterator[str]:
         # 与「半截答案不当成功、异常必须显式返回」的设计原则一致。
         stats.add_error()
         code, message = extract_upstream_error(e)
-        print(
+        log.error(
             f"❌ [Studio] {gen.base_model_name} | 流式响应意外中断 | HTTP {code} | {str(e)[:150]}"
         )
         err_type = "invalid_request_error" if isinstance(e, SchemaValidationError) else "upstream_error"
@@ -1232,6 +1174,7 @@ class _WholeBodyState:
     finish_raw: Optional[str] = None
     blocked_msg: Optional[str] = None
     prompt_refused: bool = False
+    partial_file_link: bool = False
     sampler: RawSampler = field(default_factory=RawSampler)
 
 
@@ -1254,11 +1197,11 @@ def _discard_responses_direct_text(st: _WholeBodyState) -> None:
     st.ordinary_metadata, st.part_order = parts, order
 
 
-def _apply_whole_body_event(gen: "CookieGeneration", st: _WholeBodyState, event_type: str, data: Any) -> None:
-    """单个解析事件 → 整取状态（deliver_collect_response 拆分）。
+def _apply_whole_body_event(request_obj: "OpenAIRequest", st: _WholeBodyState, event_type: str, data: Any) -> None:
+    """单个解析事件 → 整取状态（deliver_collect_response / collect_full_response 共用）。
 
     与流式路径的 _stream_attempt_frames 同口径的事件族；差异在整取
-    只积累不输出（除错误外），结束时由 _assemble_whole_response 统一装配。
+    只积累不输出（除错误外），结束时由调用方装配结果。
     """
     if event_type == "hidden_thought":
         st.got_thought = True
@@ -1271,6 +1214,7 @@ def _apply_whole_body_event(gen: "CookieGeneration", st: _WholeBodyState, event_
         _record_output_slot(st.ordinary_metadata, st.part_order, event_type, data)
     elif event_type == "unprojected_native_part":
         st.partial_projection = True
+        st.partial_file_link |= data == FILE_LINK_PROJECTION
     elif event_type == "responses_discard_direct":
         _discard_responses_direct_text(st)
     elif event_type == "responses_partial_call":
@@ -1287,8 +1231,8 @@ def _apply_whole_body_event(gen: "CookieGeneration", st: _WholeBodyState, event_
             st.message_extra = thought_signature_extra(sig, data.get("part_kind"))
     elif event_type == "finish":
         st.finish_raw = data
-    elif event_type == "safety" and gen.request_obj._completion_target != "responses":
-        st.safety_html = safety_ratings_presentation(data, structured_output=wants_json_output(gen.request_obj))
+    elif event_type == "safety" and getattr(request_obj, "_completion_target", "chat") != "responses":
+        st.safety_html = safety_ratings_presentation(data, structured_output=wants_json_output(request_obj))
     elif event_type == "blocked":
         st.blocked_msg = data
     elif event_type == "usage":
@@ -1313,17 +1257,18 @@ def _whole_object_events(obj: dict, strip_thoughts: bool, text_decoder: Any,
     return [(kind, None if kind == "responses_partial_call" else value) for kind, value in events]
 
 
-async def _collect_whole_body(gen: "CookieGeneration", response_text: str, text_decoder: Any) -> _WholeBodyState:
-    """整取响应体 → 事件状态（deliver_collect_response 拆分）。
+async def _collect_whole_body(request_obj: "OpenAIRequest", strip_thoughts: bool, response_text: str,
+                              text_decoder: Any) -> _WholeBodyState:
+    """整取响应体 → 事件状态（deliver_collect_response 与生图整取共用）。
 
     拉取式游标 + 片段表 join + 媒体线程分流（含内联图片对象的解析搬
-    线程）+ 诊断样本「正文即停留存」，与 _collect_full_response 同构但
-    覆盖全事件族（工具/签名/用量）。
+    线程）+ 诊断样本「正文即停留存」，覆盖全事件族（工具/签名/用量）。
     """
-    st = _WholeBodyState()
+    # 采样器按调用期查找构造（与原两处实现一致）：测试通过替换模块级 RawSampler 观测留存行为。
+    st = _WholeBodyState(sampler=RawSampler())
     cursor = CompleteTextObjectCursor(response_text)
     boundary = CookieCandidateBoundary()
-    responses_output = getattr(gen.request_obj, "_completion_target", "chat") == "responses"
+    responses_output = getattr(request_obj, "_completion_target", "chat") == "responses"
     while st.api_error is None and not (responses_output and st.blocked_msg):
         obj = cursor.next_object()
         if obj is None:
@@ -1332,10 +1277,10 @@ async def _collect_whole_body(gen: "CookieGeneration", response_text: str, text_
         # PRF-P1-1：含内联图片的对象整段解析搬媒体线程（解码 +
         # 落盘不在事件循环上）；纯文本对象保持原地零开销。
         if has_pending_inline_image(obj):
-            events = await run_media_task(_whole_object_events, obj, gen.strip_thoughts, text_decoder,
+            events = await run_media_task(_whole_object_events, obj, strip_thoughts, text_decoder,
                                           boundary, responses_output, heavy=True)
         else:
-            events = _whole_object_events(obj, gen.strip_thoughts, text_decoder, boundary, responses_output)
+            events = _whole_object_events(obj, strip_thoughts, text_decoder, boundary, responses_output)
         # 正文/工具内容已到即停止留存诊断样本（样本只服务
         # 「无正文」日志；留存会钉住含巨型 inlineData 的对象）。
         if any(et in BODY_EVENT_TYPES for et, _ in events):
@@ -1345,7 +1290,7 @@ async def _collect_whole_body(gen: "CookieGeneration", response_text: str, text_
         if any(et != "error" for et, _ in events):
             upstream_chunk()
         for event_type, data in events:
-            _apply_whole_body_event(gen, st, event_type, data)
+            _apply_whole_body_event(request_obj, st, event_type, data)
             if st.api_error is not None:
                 break
         events = None
@@ -1417,7 +1362,7 @@ def _assemble_whole_response(gen: "CookieGeneration", st: _WholeBodyState) -> "R
                     gen.prefill_text, st.full_text
                 )
             stats.add_success()
-            print(
+            log.info(
                 f"✅ [Studio] {gen.base_model_name} | {len(st.full_text)} 字符 | {elapsed:.1f}s"
             )
     else:
@@ -1435,10 +1380,10 @@ def _assemble_whole_response(gen: "CookieGeneration", st: _WholeBodyState) -> "R
             credential_manager.record_cookie_success(
                 gen.account_id, credential=gen.record
             )
-        print(
+        log.error(
             f"❌ [Studio] {gen.base_model_name} | 上游{desc}（{detail}）| {elapsed:.1f}s"
         )
-        print(f"🔎 [Studio 诊断]\n{st.sampler.dump()}")
+        log.info(f"[Studio 诊断]\n{st.sampler.dump()}")
         st.full_text = notice
 
     usage = _final_usage(st.usage_meta, gen.request_obj, st.full_text, st.reasoning_text)
@@ -1516,7 +1461,7 @@ async def _collect_with_tool_fallback(
             if gen.text_transport:
                 decoder = (gen.text_transport.decoder(allow_empty_incomplete=True)
                            if gen.request_obj._completion_target == "responses" else gen.text_transport.decoder())
-            st = await _collect_whole_body(gen, text, decoder)
+            st = await _collect_whole_body(gen.request_obj, gen.strip_thoughts, text, decoder)
             del text
             if st.api_error is not None:
                 st.api_error_hint = hint
@@ -1528,7 +1473,7 @@ async def _collect_with_tool_fallback(
             return response, None, None
         body = await fallback_body()
         fallback_body = None  # the cache also latches this shape for transient retries
-        print("⚠️ [Studio] 当前模型/协议拒绝原生函数 Schema；本次及后续重试固定降级为文本工具观测。")
+        log.warn("[Studio] 当前模型/协议拒绝原生函数 Schema；本次及后续重试固定降级为文本工具观测。")
 
 
 async def deliver_collect_response(gen: "CookieGeneration") -> "Response":
@@ -1570,7 +1515,7 @@ async def deliver_collect_response(gen: "CookieGeneration") -> "Response":
                     # Use the credential actually sent, not a possible replacement of this row.
                     credential_manager.record_cookie_auth_failure(gen.account_id, credential=gen.record)
                 elapsed = time.time() - gen.start_time
-                print(
+                log.error(
                     f"❌ [Studio] {gen.base_model_name} | HTTP {response.status_code} | {elapsed:.1f}s"
                 )
                 return JSONResponse(
@@ -1623,7 +1568,7 @@ async def deliver_collect_response(gen: "CookieGeneration") -> "Response":
                 continue
 
             elapsed = time.time() - gen.start_time
-            print(
+            log.error(
                 f"❌ [Studio] {gen.base_model_name} | 异常 | {elapsed:.1f}s: {err_msg[:300]}"
             )
             if not isinstance(e, (AntiTruncationError, IncompleteResponseError)):
@@ -1637,7 +1582,7 @@ async def deliver_collect_response(gen: "CookieGeneration") -> "Response":
             )
 
     elapsed = time.time() - gen.start_time
-    print(
+    log.error(
         f"❌ [Studio] {gen.base_model_name} | 重试 {gen.retry_max} 次后仍失败 | {elapsed:.1f}s"
     )
     return JSONResponse(

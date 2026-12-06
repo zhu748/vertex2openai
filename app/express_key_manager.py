@@ -3,6 +3,7 @@ import threading
 from typing import List, Optional
 import config as app_config
 from runtime_state import app_state
+from logger import log
 
 # Key 选择使用加密安全随机（random.shuffle 的 Mersenne Twister 可预测性
 # 与 Key 内容安全无关，但合规场景下“选中哪把 Key”不应可预测，换 SystemRandom
@@ -20,7 +21,7 @@ class ExpressKeyManager:
 
     def __init__(self):
         # 轮询游标的读-改-写持锁：当前调用点都在事件循环线程内串行执行，
-        # 但项目已有把热路径工作迁入 to_thread 的先例（api_helpers 的消息
+        # 但项目已有把热路径工作迁入 to_thread 的先例（express_pipeline 的消息
         # 转换、图片压缩等），一旦 Key 选择同样被并发化，无锁游标会退化成
         # 有偏随机（两请求拿到同一 index）。与 credential_manager._select
         # 的持锁口径对齐（2026-10 补齐）。
@@ -47,7 +48,7 @@ class ExpressKeyManager:
         # 结束本通道重试并交给跨通道兜底（对齐上游 dead_targets 语义）。
         records = self._eligible_records(exclude_keys)
         if not records:
-            print("❌ [密钥配置] 未配置任何可用的 Express API Key，无法调用 Gemini Express Mode。")
+            log.error("[密钥配置] 未配置任何可用的 Express API Key，无法调用 Gemini Express Mode。")
             return None
         indexed = list(enumerate(records))
         # 有其他 Key 时避开刚失败的那把（软偏好）；单 Key 仍可使用完整重试预算。
@@ -55,7 +56,7 @@ class ExpressKeyManager:
         # Select one item directly: shuffling the whole pool costs one secure
         # random draw per record even though only the first item is consumed.
         original_idx, rec = _sysrand.choice(alternatives or indexed)
-        print(f"🔑 [密钥选择] 已随机选择第 {original_idx + 1} 个 Express API Key"
+        log.info(f"[密钥选择] 已随机选择第 {original_idx + 1} 个 Express API Key"
               f"（项目：{rec.get('project_id') or '未探测'}）。")
         return dict(rec, index=original_idx)
 
@@ -66,7 +67,7 @@ class ExpressKeyManager:
     ) -> Optional[dict]:
         records = self._eligible_records(exclude_keys)
         if not records:
-            print("❌ [密钥配置] 未配置任何可用的 Express API Key，无法调用 Gemini Express Mode。")
+            log.error("[密钥配置] 未配置任何可用的 Express API Key，无法调用 Gemini Express Mode。")
             return None
         with self._rr_lock:
             if self.round_robin_index >= len(records):
@@ -79,7 +80,7 @@ class ExpressKeyManager:
                     break
             self.round_robin_index = (original_idx + 1) % len(records)
         rec = records[original_idx]
-        print(f"🔑 [密钥选择] 已按轮询策略选择第 {original_idx + 1} 个 Express API Key"
+        log.info(f"[密钥选择] 已按轮询策略选择第 {original_idx + 1} 个 Express API Key"
               f"（项目：{rec.get('project_id') or '未探测'}）。")
         return dict(rec, index=original_idx)
 
@@ -107,4 +108,4 @@ class ExpressKeyManager:
     def refresh_keys(self):
         with self._rr_lock:
             self.round_robin_index = 0
-        print(f"🔄 [密钥刷新] 当前共 {self.get_total_keys()} 个可用 Express API Key。")
+        log.info(f"[密钥刷新] 当前共 {self.get_total_keys()} 个可用 Express API Key。")

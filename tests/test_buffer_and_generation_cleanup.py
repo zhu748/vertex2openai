@@ -19,6 +19,8 @@ import resumable
 import proxy_resolver
 from models import OpenAIRequest
 from routes import chat_api, gemini_native
+from upstreams import native_passthrough
+import channel_dispatch
 from runtime_state import AppState
 
 
@@ -87,7 +89,7 @@ class BufferLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await original(buf, seq, 1)
         with mock.patch.object(chat_api, "resumable_store", self.store), \
              mock.patch.object(resumable.ResumableBuffer, "wait_for", wait), \
-             mock.patch.object(chat_api, "_call_upstream", mock.AsyncMock(return_value=Response(
+             mock.patch.object(chat_api, "call_upstream", mock.AsyncMock(return_value=Response(
                  content=b'{"choices":[]}', media_type="application/json"))):
             result = await chat_api._resumable_json(SimpleNamespace(headers={}),
                 OpenAIRequest(model="m", messages=[]), "key")
@@ -96,7 +98,7 @@ class BufferLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_upstream_json_is_reported_as_502(self):
         with mock.patch.object(chat_api, "resumable_store", self.store), \
-             mock.patch.object(chat_api, "_call_upstream", mock.AsyncMock(return_value=Response(
+             mock.patch.object(chat_api, "call_upstream", mock.AsyncMock(return_value=Response(
                  content=b'{"truncated":', media_type="application/json"))):
             result = await chat_api._resumable_json(SimpleNamespace(headers={}),
                 OpenAIRequest(model="m", messages=[]), "key")
@@ -108,7 +110,7 @@ class NativeFailuresTests(unittest.IsolatedAsyncioTestCase):
     async def test_empty_or_malformed_sse_is_not_counted_as_success(self):
         for body in (b": keep-alive\n\n", b'data: {"candidates":[null]}\n\n'):
             upstream = httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
-            result = await gemini_native._relay_stream(upstream, keepalive=True)
+            result = await native_passthrough.relay_stream(upstream, keepalive=True)
             frames = b"".join([frame async for frame in result.body_iterator])
             errors = [json.loads(line[5:])["error"] for line in frames.splitlines()
                       if line.startswith(b"data:") and b'"error"' in line]
@@ -117,9 +119,9 @@ class NativeFailuresTests(unittest.IsolatedAsyncioTestCase):
     async def test_pool_capacity_failure_uses_google_error_shape_and_503(self):
         request = SimpleNamespace(headers={}, query_params=httpx.QueryParams(),
                                   body=mock.AsyncMock(return_value=b'{"contents":[]}'))
-        with mock.patch.object(gemini_native, "_passthrough_request", mock.AsyncMock(
+        with mock.patch.object(gemini_native, "passthrough_request", mock.AsyncMock(
                 side_effect=client_pool.PoolCapacityError("pool full"))):
-            result = await gemini_native._passthrough_endpoint()("m:generateContent", request, config.API_KEY)
+            result = await gemini_native.passthrough_endpoint("m:generateContent", request, config.API_KEY)
         self.assertEqual(result.status_code, 503)
         self.assertEqual(json.loads(result.body)["error"]["code"], 503)
 
@@ -169,8 +171,8 @@ class GenerationCleanupTests(unittest.IsolatedAsyncioTestCase):
                 closed.set()
         with mock.patch.object(admission, "generation_limiter", limiter), \
              mock.patch.object(chat_api.app_state, "is_web_proxy_enabled", return_value=False), \
-             mock.patch.object(chat_api.express_upstream, "chat_completions", side_effect=prepare):
-            response = await chat_api._call_upstream(OpenAIRequest(model="m", messages=[], stream=True),
+             mock.patch.object(channel_dispatch.express_upstream, "chat_completions", side_effect=prepare):
+            response = await chat_api.call_upstream(OpenAIRequest(model="m", messages=[], stream=True),
                 SimpleNamespace(is_disconnected=mock.AsyncMock(return_value=False)))
             self.assertTrue(started.is_set())
             self.assertEqual(limiter.active, 1)

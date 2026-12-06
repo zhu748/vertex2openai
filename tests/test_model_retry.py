@@ -14,6 +14,7 @@ from google.genai import types
 from google import genai
 
 import upstreams.express_pipeline as api_helpers
+from upstreams.express_response import sse_frame  # noqa: E402
 import express_endpoint
 import retry_policy
 import upstream_errors
@@ -151,11 +152,11 @@ class StreamRetryTests(unittest.IsolatedAsyncioTestCase):
                     content=types.Content(parts=[types.Part(text="thinking", thought=True)]), finish_reason="MAX_TOKENS")])
             return iterate()
 
-        with mock.patch("builtins.print") as output:
+        with mock.patch("builtins.print") as output, mock.patch.object(api_helpers.log, "warn") as warned:
             body = await self.stream(factory)
         self.assertIn('"reasoning_content": "thinking"', body)
         self.assertNotIn('"error":', body)
-        self.assertTrue(any("上游仅返回思考" in str(call) for call in output.call_args_list))
+        self.assertTrue(any("上游仅返回思考" in str(call) for call in output.call_args_list + warned.call_args_list))
 
     async def test_content_filter_can_end_without_text(self):
         async def factory(**kwargs):
@@ -259,7 +260,13 @@ class StreamRetryTests(unittest.IsolatedAsyncioTestCase):
         trace = RequestTrace("/v1/chat/completions")
         trace.start_generation()
         token = current_trace.set(trace)
-        frames = api_helpers.gemini_fake_stream_generator(client, obj.model, [], {}, obj, False)
+        generation = api_helpers.SDKGeneration(
+            current_client=client, model_to_call=obj.model, gen_config_dict={}, request_obj=obj,
+            actual_prompt_for_call=[], is_auto_attempt=False, fastapi_request=None, prefill_text="",
+            fallback_model=None, fallback_client_factory=None, retry_target_factory=None,
+            text_transport=None, credential_describer=None,
+        )
+        frames = generation._fake_stream_frames()
 
         async def collect():
             return "".join([frame async for frame in frames])
@@ -456,7 +463,7 @@ class CookieRetryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_image_collection_reports_exhausted_api_error(self):
         obj = api_helpers.OpenAIRequest(model="gemini-3.1-flash-image", messages=[])
-        result = await cookie_proxy._collect_full_response("p", obj.model, obj, "SAPISID=test", {}, 0, 0, 0, self.request)
+        result = await cookie_delivery.collect_full_response("p", obj.model, obj, "SAPISID=test", {}, 0, 0, 0, self.request)
         self.assertEqual(result["kind"], "error")
         self.assertEqual(result["code"], 429)
 
@@ -467,7 +474,7 @@ class CookieRetryTests(unittest.IsolatedAsyncioTestCase):
         self.client.post = mock.AsyncMock(return_value=httpx.Response(401, text="unauthenticated"))
         record = object()
         with mock.patch.object(cookie_proxy.credential_manager, "record_cookie_auth_failure") as fail:
-            result = await cookie_proxy._collect_full_response(
+            result = await cookie_delivery.collect_full_response(
                 "p", obj.model, obj, "SAPISID=test", {}, 0, 0, 0, self.request,
                 account_id="acct-1", record=record)
         self.assertEqual(result["kind"], "error")
@@ -482,7 +489,7 @@ class CookieRetryTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(cookie_delivery, "extract_events",
                                return_value=[("error", {"message": "Request failed: permission denied for project"})]), \
              mock.patch.object(cookie_proxy.credential_manager, "record_cookie_auth_failure") as fail:
-            result = await cookie_proxy._collect_full_response(
+            result = await cookie_delivery.collect_full_response(
                 "p", obj.model, obj, "SAPISID=test", {}, 0, 0, 0, self.request,
                 account_id="acct-2", record=record)
         self.assertEqual(result["kind"], "error")
@@ -494,7 +501,7 @@ class CookieRetryTests(unittest.IsolatedAsyncioTestCase):
         obj = api_helpers.OpenAIRequest(model="gemini-3.1-flash-image", messages=[])
         self.client.post = mock.AsyncMock(return_value=httpx.Response(403, text="forbidden"))
         with mock.patch.object(cookie_proxy.credential_manager, "record_cookie_auth_failure") as fail:
-            result = await cookie_proxy._collect_full_response("p", obj.model, obj, "SAPISID=test", {}, 0, 0, 0, self.request)
+            result = await cookie_delivery.collect_full_response("p", obj.model, obj, "SAPISID=test", {}, 0, 0, 0, self.request)
         self.assertEqual(result["kind"], "error")
         self.assertEqual(result["code"], 403)
         fail.assert_not_called()
@@ -769,7 +776,7 @@ class RetryPolicyTests(unittest.TestCase):
             response = types.GenerateContentResponse(candidates=[types.Candidate(
                 index=candidate_index, content=types.Content(role="model", parts=[types.Part(
                     function_call=types.FunctionCall(name="lookup", args={}))]))])
-            chunk = json.loads(api_helpers.convert_chunk_to_openai(response, "gemini-test", "id", indexer=indexer)[6:])
+            chunk = json.loads(sse_frame(api_helpers.build_chunk_payload(response, "gemini-test", "id", indexer=indexer))[6:])
             self.assertEqual(chunk["choices"][0]["index"], candidate_index)
             self.assertEqual(chunk["choices"][0]["delta"]["tool_calls"][0]["index"], 0)
 
@@ -795,8 +802,8 @@ class RetryPolicyTests(unittest.TestCase):
 
     def test_model_whitespace_and_full_resource_paths(self):
         for name in ("", "   ", "-search", "[EXPRESS] "):
-            self.assertIsNotNone(express_sdk._normalize_model_name(name)[2])
-        self.assertEqual(express_sdk._normalize_model_name(" [EXPRESS]  gemini-test-search ")[:2], ("gemini-test", True))
+            self.assertIsNotNone(express_sdk.normalize_model_name(name)[2])
+        self.assertEqual(express_sdk.normalize_model_name(" [EXPRESS]  gemini-test-search ")[:2], ("gemini-test", True))
         for path in ("tunedModels/custom", "endpoints/custom"):
             self.assertEqual(express_endpoint.resolve_express_model_path(path, {"express_location": "global"}, "project"), path)
 

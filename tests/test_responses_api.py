@@ -803,7 +803,7 @@ class ResponsesBoundaryTests(unittest.IsolatedAsyncioTestCase):
                         disconnected.set()
                         await asyncio.Event().wait()
 
-                with patch.object(channel_dispatch, "_dispatch_upstream", upstream), patch.object(
+                with patch.object(channel_dispatch, "dispatch_upstream", upstream), patch.object(
                      responses_api, "SETUP_FAST_WINDOW_SECONDS", 0.001):
                     try:
                         await asyncio.wait_for(responses_asgi(request(stream=True), send, disconnected), 1)

@@ -49,7 +49,7 @@ class ReplayDeadlineOwnershipTests(unittest.IsolatedAsyncioTestCase):
         async def post(extra=None):
             return await self.client.post(path, json=body, headers={**headers, **(extra or {})})
 
-        with patch.object(chat_api, "_call_upstream", side_effect=[
+        with patch.object(chat_api, "call_upstream", side_effect=[
                  ManagedStreamingResponse(source(), cleanup=close), StreamingResponse(fresh())]) as upstream, \
              patch.object(resumable, "request_timeout_seconds", return_value=.3 if timer_first else 60):
             initial = asyncio.create_task(post())
@@ -188,7 +188,7 @@ class ReplayDeadlineOwnershipTests(unittest.IsolatedAsyncioTestCase):
 
         body = {"model": "gemini-test", "stream": False, "messages": []}
         with patch.object(resumable, "request_timeout_seconds", return_value=.07), \
-                patch.object(chat_api, "_call_upstream", side_effect=upstream) as call:
+                patch.object(chat_api, "call_upstream", side_effect=upstream) as call:
             initial = asyncio.create_task(self.client.post("/v1/chat/completions", json=body))
             try:
                 await asyncio.wait_for(closing.wait(), 1)
@@ -227,8 +227,8 @@ class ReplayDeadlineOwnershipTests(unittest.IsolatedAsyncioTestCase):
                         patch.object(native_passthrough, "SETUP_FAST_WINDOW_SECONDS", 2), \
                         patch.object(chat_api, "SETUP_FAST_WINDOW_SECONDS", 2), \
                         patch.object(resumable, "request_timeout_seconds", return_value=.08), \
-                        patch.object(chat_api, "_call_upstream", side_effect=slow_setup), \
-                        patch.object(native_passthrough, "_passthrough_request", side_effect=slow_setup):
+                        patch.object(chat_api, "call_upstream", side_effect=slow_setup), \
+                        patch.object(native_passthrough, "passthrough_request", side_effect=slow_setup):
                     call = asyncio.create_task(self.client.post(path, json=body, headers={"X-Resumable": "true"}))
                     try:
                         await asyncio.wait_for(closing.wait(), 1)

@@ -225,7 +225,7 @@ class TestMixedModeRouting(unittest.TestCase):
         request = _request({"type": "json_object"})
         fastapi_request = SimpleNamespace(
             app=SimpleNamespace(state=SimpleNamespace(express_key_manager=object())))
-        return chat_api._call_upstream(request, fastapi_request)
+        return chat_api.call_upstream(request, fastapi_request)
 
     def test_default_routes_structured_to_express_only(self):
         # 临时 STATE_DIR 下的真实默认值：cookie_structured_output=False

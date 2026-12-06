@@ -11,6 +11,7 @@ from models import OpenAIRequest, normalize_content_part, wants_json_output
 from runtime_state import app_state
 from schema_validation import prepare_request_schema
 from tool_policy import is_builtin_search_tool, is_forced_builtin_search
+from logger import log
 
 
 _TEXT_SAFETY_CATEGORIES = (
@@ -184,7 +185,7 @@ def create_generation_config(request: OpenAIRequest, *, settings: dict | None = 
         for key in ("presence_penalty", "frequency_penalty"):
             value = getattr(request, key)
             if value:
-                print(
+                log.info(
                     f"🔎 [出站调试] 已剥离 {key}={value}：新版 Gemini 不接受非零惩罚参数，该值不会发给 Google。"
                 )
 

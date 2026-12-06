@@ -117,7 +117,7 @@ async def iter_json_objects(
     对象边界只扫描一遍，避免对大图片的每个小块重复解析整个未完成对象。
     """
     if isinstance(response, TextSource) and max_object_bytes is None:
-        # 非流式正文已完整驻留：交由拉取式游标解析（limit 语义见其注释）。
+        # 非流式正文已完整驻留：交由拉取式游标解析（不设单对象上限，见类注释）。
         cursor = CompleteTextObjectCursor(response.text)
         while (obj := cursor.next_object()) is not None:
             yield obj
@@ -170,9 +170,8 @@ class CompleteTextObjectCursor:
     也不需要为逐个对象的再次计量而复制整段文本。
     """
 
-    def __init__(self, text: str, limit: int = MAX_JSON_OBJECT_BYTES):
+    def __init__(self, text: str):
         self._text = text
-        # limit remains accepted for compatibility with previously buffered callers.
         self._position = 0
         self._decoder = json.JSONDecoder()
 
@@ -484,6 +483,99 @@ def _native_candidate_part_events(parts: list[dict]) -> Iterator[tuple[str, Any]
         yield "native_part", part
 
 
+def _extract_part_events(part: dict, *, preserve_parts: bool, strip_thoughts: bool,
+                         responses_output: bool, boundary: CookieCandidateBoundary,
+                         user_role: bool) -> Iterator[tuple]:
+    """单个上游 Part 的事件流（文本/思考/工具调用/图像/签名）；生成器返回值是原生投影后的 Part（可为空 dict）。"""
+    part = _wire_object(part, "part", allow_null=False)
+    if responses_output:
+        require_responses_supported_part(part)
+    text = part.get("text", "")
+    if text is not None and not isinstance(text, str):
+        raise IncompleteResponseError("上游 part.text 必须是字符串。")
+    # Check before exposing this Part's visible data or recording
+    # any call. Native delivery keeps the original valid spelling.
+    signature = _provider_signature_base64(part.get("thoughtSignature"), canonical=False)
+    if not preserve_parts and not responses_output and has_native_tool_payload(part):
+        # Chat cannot echo native tool/code output. Its bytes do
+        # not belong to text, a blank, or a client function call.
+        signature = None
+        yield "unprojected_native_part", True
+    native_part = {}
+    ordinary_kind = "signature_only"  # changed only by an ordinary event emitted for this Part
+    thought = is_thought_part(part)
+    hidden = thought and strip_thoughts and not preserve_parts
+    if text:
+        native_part["text"] = text
+    if text and not preserve_parts and not hidden:
+        ordinary_kind = "thought" if thought else "text"
+        yield ordinary_kind, text
+
+    raw_call = part.get("functionCall")
+    partial_call = responses_output and isinstance(raw_call, dict) and responses_partial_call(raw_call)
+    if partial_call:
+        # The finish may arrive in a later GraphQL record. Keep this
+        # as a separate, never-executable event until that boundary.
+        yield "responses_partial_call", raw_call
+    function_call = None if partial_call else _complete_wire_call(raw_call)
+    if function_call is not None:
+        if boundary.tool_ids is not None:
+            boundary.tool_ids.observe(function_call.get("id"))
+        native_part["functionCall"] = function_call
+        if not preserve_parts:
+            yield "function_call", {
+                **function_call, "thought_signature": signature or None,
+            }
+    inline_data = _wire_object(part.get("inlineData"), "inlineData")
+    if inline_data:
+        mime_type, b64 = _inline_wire_fields(inline_data, responses_output=responses_output)
+        if mime_type and b64:
+            native_part["inlineData"] = {"mimeType": mime_type, "data": b64}
+            if not preserve_parts and not hidden:
+                from image_delivery import image_markdown
+                image_md = image_markdown(b64, mime_type, encoded=True, label="Generated Image")
+                ordinary_kind = "image"
+                yield "thought_image" if thought else ordinary_kind, image_md
+
+    file_data = _wire_object(part.get("fileData"), "fileData")
+    if file_data:
+        uri, mime_type = _file_wire_fields(file_data, responses_output=responses_output)
+        if uri and not responses_output:
+            native_part["fileData"] = dict(file_data)
+            if not preserve_parts and not hidden:
+                is_image = file_data_is_image(mime_type)
+                ordinary_kind = "image" if is_image else ("thought" if thought else "text")
+                if not is_image and uri.strip():
+                    # Preserve the link, not the signature of the fileData it replaces.
+                    signature = None
+                    yield "unprojected_native_part", FILE_LINK_PROJECTION
+                yield "thought_image" if thought and is_image else ordinary_kind, file_data_markdown(uri, mime_type)
+
+    if hidden and any(key in native_part for key in ("text", "inlineData", "fileData")):
+        # Count real upstream activity without retaining or rendering
+        # its payload. If signed, the next event owns an opaque slot.
+        yield "hidden_thought", True
+
+    if signature and function_call is None and not partial_call and not preserve_parts:
+        # A genuine empty thought has no public delta, but its signed
+        # Part still has the thought bit and owns its own position.
+        if not native_part and thought and text in (None, ""):
+            yield "thought_signature", {"value": signature, "part_kind": "thought", "empty_part": True}
+        else:
+            # Emit attached signatures immediately after their own
+            # text/media event; stripped thoughts stay opaque.
+            yield "thought_signature", {"value": signature, "part_kind": ordinary_kind}
+
+    if not preserve_parts:
+        return {}
+    extend_native_payload(part, native_part)
+    _finish_native_part(native_part, signature, empty_text=part.get("text") == "", thought=thought)
+    extend_native_metadata(part, native_part)
+    if native_part and native_part.get("functionCall") is not None and user_role:
+        return UserFunctionCallPart(native_part)
+    return native_part
+
+
 def extract_events(obj: dict, *, preserve_parts: bool = False, strip_thoughts: bool = False,
                    boundary: CookieCandidateBoundary | None = None,
                    responses_output: bool = False, stream_prompt_usage: bool = False) -> Iterator[tuple]:
@@ -552,93 +644,13 @@ def extract_events(obj: dict, *, preserve_parts: bool = False, strip_thoughts: b
 
             native_parts: list[dict] = []
             for part in parts:
-                part = _wire_object(part, "part", allow_null=False)
-                if responses_output:
-                    require_responses_supported_part(part)
-                text = part.get("text", "")
-                if text is not None and not isinstance(text, str):
-                    raise IncompleteResponseError("上游 part.text 必须是字符串。")
-                # Check before exposing this Part's visible data or recording
-                # any call. Native delivery keeps the original valid spelling.
-                signature = _provider_signature_base64(part.get("thoughtSignature"), canonical=False)
-                if not preserve_parts and not responses_output and has_native_tool_payload(part):
-                    # Chat cannot echo native tool/code output. Its bytes do
-                    # not belong to text, a blank, or a client function call.
-                    signature = None
-                    yield "unprojected_native_part", True
-                native_part = {}
-                ordinary_kind = "signature_only"  # changed only by an ordinary event emitted for this Part
-                thought = is_thought_part(part)
-                hidden = thought and strip_thoughts and not preserve_parts
-                if text:
-                    native_part["text"] = text
-                if text and not preserve_parts and not hidden:
-                    ordinary_kind = "thought" if thought else "text"
-                    yield ordinary_kind, text
-
-                raw_call = part.get("functionCall")
-                partial_call = responses_output and isinstance(raw_call, dict) and responses_partial_call(raw_call)
-                if partial_call:
-                    # The finish may arrive in a later GraphQL record. Keep this
-                    # as a separate, never-executable event until that boundary.
-                    yield "responses_partial_call", raw_call
-                function_call = None if partial_call else _complete_wire_call(raw_call)
-                if function_call is not None:
-                    if boundary.tool_ids is not None:
-                        boundary.tool_ids.observe(function_call.get("id"))
-                    native_part["functionCall"] = function_call
-                    if not preserve_parts:
-                        yield "function_call", {
-                            **function_call, "thought_signature": signature or None,
-                        }
-                inline_data = _wire_object(part.get("inlineData"), "inlineData")
-                if inline_data:
-                    mime_type, b64 = _inline_wire_fields(inline_data, responses_output=responses_output)
-                    if mime_type and b64:
-                        native_part["inlineData"] = {"mimeType": mime_type, "data": b64}
-                        if not preserve_parts and not hidden:
-                            from image_delivery import image_markdown
-                            image_md = image_markdown(b64, mime_type, encoded=True, label="Generated Image")
-                            ordinary_kind = "image"
-                            yield "thought_image" if thought else ordinary_kind, image_md
-
-                file_data = _wire_object(part.get("fileData"), "fileData")
-                if file_data:
-                    uri, mime_type = _file_wire_fields(file_data, responses_output=responses_output)
-                    if uri and not responses_output:
-                        native_part["fileData"] = dict(file_data)
-                        if not preserve_parts and not hidden:
-                            is_image = file_data_is_image(mime_type)
-                            ordinary_kind = "image" if is_image else ("thought" if thought else "text")
-                            if not is_image and uri.strip():
-                                # Preserve the link, not the signature of the fileData it replaces.
-                                signature = None
-                                yield "unprojected_native_part", FILE_LINK_PROJECTION
-                            yield "thought_image" if thought and is_image else ordinary_kind, file_data_markdown(uri, mime_type)
-
-                if hidden and any(key in native_part for key in ("text", "inlineData", "fileData")):
-                    # Count real upstream activity without retaining or rendering
-                    # its payload. If signed, the next event owns an opaque slot.
-                    yield "hidden_thought", True
-
-                if signature and function_call is None and not partial_call and not preserve_parts:
-                    # A genuine empty thought has no public delta, but its signed
-                    # Part still has the thought bit and owns its own position.
-                    if not native_part and thought and text in (None, ""):
-                        yield "thought_signature", {"value": signature, "part_kind": "thought", "empty_part": True}
-                    else:
-                        # Emit attached signatures immediately after their own
-                        # text/media event; stripped thoughts stay opaque.
-                        yield "thought_signature", {"value": signature, "part_kind": ordinary_kind}
-
-                if preserve_parts:
-                    extend_native_payload(part, native_part)
-                    _finish_native_part(native_part, signature, empty_text=part.get("text") == "", thought=thought)
-                    extend_native_metadata(part, native_part)
-                    if native_part:
-                        if function_call is not None and content_obj.get("role") == "user":
-                            native_part = UserFunctionCallPart(native_part)
-                        native_parts.append(native_part)
+                native_part = yield from _extract_part_events(
+                    part, preserve_parts=preserve_parts, strip_thoughts=strip_thoughts,
+                    responses_output=responses_output, boundary=boundary,
+                    user_role=content_obj.get("role") == "user",
+                )
+                if native_part:
+                    native_parts.append(native_part)
 
             yield from _native_candidate_part_events(native_parts)
 

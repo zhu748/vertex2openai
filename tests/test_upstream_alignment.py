@@ -241,7 +241,7 @@ class SSEFrameKindTests(unittest.TestCase):
         if not tracing:
             tracemalloc.start()
         try:
-            self.assertEqual(chat_api._sse_frame_kind(frame), ("content", None))
+            self.assertEqual(channel_dispatch.sse_frame_kind(frame), ("content", None))
             if not tracing:
                 self.assertLess(tracemalloc.get_traced_memory()[1], len(frame))
         finally:
@@ -249,28 +249,28 @@ class SSEFrameKindTests(unittest.TestCase):
                 tracemalloc.stop()
         # A large uncommitted provider error still owns status and Retry-After.
         err = {"error": {"message": text, "code": 429, "retry_after": "60"}}
-        self.assertEqual(chat_api._sse_frame_kind("data: " + json.dumps(err, ensure_ascii=False) + "\n\n"),
+        self.assertEqual(channel_dispatch.sse_frame_kind("data: " + json.dumps(err, ensure_ascii=False) + "\n\n"),
                          ("advisory_error", 429))
 
         class ProducerText(str):
             def strip(self):
                 return "data: [DONE]"
 
-        self.assertEqual(chat_api._sse_frame_kind(ProducerText(frame)), ("done", None))
+        self.assertEqual(channel_dispatch.sse_frame_kind(ProducerText(frame)), ("done", None))
 
     def test_keepalive_comment_and_data_frames(self):
-        self.assertEqual(chat_api._sse_frame_kind(": keep-alive\n\n")[0], "keepalive")
+        self.assertEqual(channel_dispatch.sse_frame_kind(": keep-alive\n\n")[0], "keepalive")
         # REQ-P3-7：假流式心跳改注释帧后，旧 chatcmpl-keepalive data 形状
         # 不再特判为 keepalive（无生产方，防御性归 other，不会进入兜底判定）。
         ka = json.dumps({"id": "chatcmpl-keepalive", "choices": [
             {"index": 0, "delta": {"content": ""}, "finish_reason": None}]})
-        self.assertEqual(chat_api._sse_frame_kind(f"data: {ka}\n\n")[0], "other")
+        self.assertEqual(channel_dispatch.sse_frame_kind(f"data: {ka}\n\n")[0], "other")
 
     def test_done_frame(self):
-        self.assertEqual(chat_api._sse_frame_kind("data: [DONE]\n\n")[0], "done")
+        self.assertEqual(channel_dispatch.sse_frame_kind("data: [DONE]\n\n")[0], "done")
 
     def test_error_frame_carries_code(self):
-        kind, code = chat_api._sse_frame_kind(_err_frame(429, "busy"))
+        kind, code = channel_dispatch.sse_frame_kind(_err_frame(429, "busy"))
         self.assertEqual(kind, "error")
         self.assertEqual(code, 429)
 
@@ -279,33 +279,33 @@ class SSEFrameKindTests(unittest.TestCase):
                       {"tool_calls": [{"index": 0, "function": {"name": "f"}}]}):
             frame = "data: " + json.dumps({"choices": [
                 {"index": 0, "delta": delta, "finish_reason": None}]}, ensure_ascii=False) + "\n\n"
-            self.assertEqual(chat_api._sse_frame_kind(frame)[0], "content", delta)
+            self.assertEqual(channel_dispatch.sse_frame_kind(frame)[0], "content", delta)
         # 带内容的结束帧仍是 content（内容已真实输出，兜底线应收紧）。
         mixed = "data: " + json.dumps({"choices": [
             {"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}]},
             ensure_ascii=False) + "\n\n"
-        self.assertEqual(chat_api._sse_frame_kind(mixed)[0], "content")
+        self.assertEqual(channel_dispatch.sse_frame_kind(mixed)[0], "content")
 
     def test_finish_only_frame_is_not_content(self):
         # 空内容 + 仅结束标记的帧不是真实输出：旧实现计入 content 会使跨通道
         # 兜底被空收尾帧误锁死（错误帧晚于空收尾帧到达时无法切换）。
         finish = "data: " + json.dumps({"choices": [
             {"index": 0, "delta": {}, "finish_reason": "stop"}]}, ensure_ascii=False) + "\n\n"
-        self.assertEqual(chat_api._sse_frame_kind(finish)[0], "finish")
+        self.assertEqual(channel_dispatch.sse_frame_kind(finish)[0], "finish")
         empty_content = "data: " + json.dumps({"choices": [
             {"index": 0, "delta": {"content": ""}, "finish_reason": "length"}]},
             ensure_ascii=False) + "\n\n"
-        self.assertEqual(chat_api._sse_frame_kind(empty_content)[0], "finish")
+        self.assertEqual(channel_dispatch.sse_frame_kind(empty_content)[0], "finish")
 
     def test_role_only_frame_is_not_content(self):
         frame = "data: " + json.dumps({"choices": [
             {"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]}, ensure_ascii=False) + "\n\n"
-        self.assertEqual(chat_api._sse_frame_kind(frame)[0], "other")
+        self.assertEqual(channel_dispatch.sse_frame_kind(frame)[0], "other")
 
     def test_empty_content_is_not_content(self):
         frame = "data: " + json.dumps({"choices": [
             {"index": 0, "delta": {"content": ""}, "finish_reason": None}]}, ensure_ascii=False) + "\n\n"
-        self.assertEqual(chat_api._sse_frame_kind(frame)[0], "other")
+        self.assertEqual(channel_dispatch.sse_frame_kind(frame)[0], "other")
 
 
 class FallbackEligibilityTests(unittest.TestCase):
@@ -313,15 +313,15 @@ class FallbackEligibilityTests(unittest.TestCase):
 
     def test_eligible_codes(self):
         for code in (401, 403, 429, 500, 502, 503, 504, 599):
-            self.assertTrue(chat_api._fallback_eligible_code(code), code)
+            self.assertTrue(channel_dispatch.fallback_eligible_code(code), code)
 
     def test_ineligible_codes(self):
         for code in (200, 302, 400, 404, 422, 499):
-            self.assertFalse(chat_api._fallback_eligible_code(code), code)
+            self.assertFalse(channel_dispatch.fallback_eligible_code(code), code)
 
     def test_non_int_codes_are_ineligible(self):
         for bad in (None, "429", 429.0, "error"):
-            self.assertFalse(chat_api._fallback_eligible_code(bad), bad)
+            self.assertFalse(channel_dispatch.fallback_eligible_code(bad), bad)
 
 
 class OtherChannelTests(unittest.TestCase):
@@ -338,21 +338,21 @@ class OtherChannelTests(unittest.TestCase):
     def test_express_primary_needs_cookie_record(self):
         app_state.update_settings({"cross_channel_fallback": True})
         with mock.patch.object(chat_api.credential_manager, "has_cookie_record", return_value=False):
-            self.assertIsNone(chat_api._other_channel(self.request_stub, "express", self.plain))
+            self.assertIsNone(channel_dispatch.other_channel(self.request_stub, "express", self.plain))
         with mock.patch.object(chat_api.credential_manager, "has_cookie_record", return_value=True):
-            self.assertEqual(chat_api._other_channel(self.request_stub, "express", self.plain), "cookie")
+            self.assertEqual(channel_dispatch.other_channel(self.request_stub, "express", self.plain), "cookie")
 
     def test_cookie_primary_needs_express_keys(self):
         app_state.update_settings({"cross_channel_fallback": True})
-        self.assertEqual(chat_api._other_channel(self.request_stub, "cookie", self.plain), "express")
+        self.assertEqual(channel_dispatch.other_channel(self.request_stub, "cookie", self.plain), "express")
         empty = SimpleNamespace(state=SimpleNamespace(
             express_key_manager=SimpleNamespace(get_total_keys=lambda: 0)))
-        self.assertIsNone(chat_api._other_channel(empty, "cookie", self.plain))
+        self.assertIsNone(channel_dispatch.other_channel(empty, "cookie", self.plain))
 
     def test_switch_disables_fallback(self):
         app_state.update_settings({"cross_channel_fallback": False})
         with mock.patch.object(chat_api.credential_manager, "has_cookie_record", return_value=True):
-            self.assertIsNone(chat_api._other_channel(self.request_stub, "express", self.plain))
+            self.assertIsNone(channel_dispatch.other_channel(self.request_stub, "express", self.plain))
 
     def test_structured_output_locks_express(self):
         app_state.update_settings({"cross_channel_fallback": True, "cookie_structured_output": False})
@@ -361,16 +361,16 @@ class OtherChannelTests(unittest.TestCase):
             response_format={"type": "json_schema"})
         with mock.patch.object(chat_api.credential_manager, "has_cookie_record", return_value=True):
             # Express 主通道 + 结构化输出 → 不允许切 Cookie
-            self.assertIsNone(chat_api._other_channel(self.request_stub, "express", structured_req))
+            self.assertIsNone(channel_dispatch.other_channel(self.request_stub, "express", structured_req))
             # Cookie 主通道 + 结构化输出 → 仍可切回 Express（Cookie 侧已放开）
-            self.assertEqual(chat_api._other_channel(self.request_stub, "cookie", structured_req), "express")
+            self.assertEqual(channel_dispatch.other_channel(self.request_stub, "cookie", structured_req), "express")
         # 打开 cookie_structured_output 后 Express 也可兜底到 Cookie
         app_state.update_settings({"cookie_structured_output": True})
         with mock.patch.object(chat_api.credential_manager, "has_cookie_record", return_value=True):
-            self.assertEqual(chat_api._other_channel(self.request_stub, "express", structured_req), "cookie")
+            self.assertEqual(channel_dispatch.other_channel(self.request_stub, "express", structured_req), "cookie")
 
     def test_unknown_primary_disables_fallback(self):
-        self.assertIsNone(chat_api._other_channel(self.request_stub, "", self.plain))
+        self.assertIsNone(channel_dispatch.other_channel(self.request_stub, "", self.plain))
 
 
 def _stream_response(frames):
@@ -395,7 +395,7 @@ class StreamFallbackTests(unittest.TestCase):
     def _run(self, response):
         frames = []
         # 场景：主通道 cookie 失败 → 兜底切换 express
-        gen = chat_api._stream_with_fallback_frames(
+        gen = channel_dispatch.stream_with_fallback_frames(
             response, self.request_obj, self.req_stub,
             fallback_channel="express", primary_channel="cookie", deadline=time.monotonic() + 30)
 
@@ -513,7 +513,7 @@ class JsonFallbackTests(unittest.TestCase):
             return success
 
         with mock.patch.object(channel_dispatch, "_invoke_channel", fake_invoke):
-            result = asyncio.run(chat_api._apply_json_fallback(
+            result = asyncio.run(channel_dispatch.apply_json_fallback(
                 primary, self.request_obj, self.req_stub, "cookie", time.monotonic() + 30))
         self.assertIs(result, success)
 
@@ -524,20 +524,20 @@ class JsonFallbackTests(unittest.TestCase):
             raise RuntimeError("备用崩溃")
 
         with mock.patch.object(channel_dispatch, "_invoke_channel", failing_invoke):
-            result = asyncio.run(chat_api._apply_json_fallback(
+            result = asyncio.run(channel_dispatch.apply_json_fallback(
                 primary, self.request_obj, self.req_stub, "cookie", time.monotonic() + 30))
         self.assertIs(result, primary)
 
     def test_ineligible_error_returns_asis(self):
         primary = JSONResponse(status_code=400, content={"error": {"message": "bad request"}})
-        result = asyncio.run(chat_api._apply_json_fallback(
+        result = asyncio.run(channel_dispatch.apply_json_fallback(
             primary, self.request_obj, self.req_stub, "express", time.monotonic() + 30))
         self.assertIs(result, primary)
 
     def test_no_fallback_channel_returns_asis(self):
         app_state.update_settings({"cross_channel_fallback": False})
         primary = JSONResponse(status_code=500, content={"error": {"message": "oops"}})
-        result = asyncio.run(chat_api._apply_json_fallback(
+        result = asyncio.run(channel_dispatch.apply_json_fallback(
             primary, self.request_obj, self.req_stub, "cookie", time.monotonic() + 30))
         self.assertIs(result, primary)
 

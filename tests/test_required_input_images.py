@@ -6,7 +6,7 @@ from unittest import mock
 import message_processing as mp
 from models import OpenAIRequest
 from test_assistant_refusal_history import HistoryWireHarness, MODEL
-from test_req_round15_contracts import chunks
+from sse_payloads import chunks
 from upstreams import cookie_delivery, cookie_proxy
 
 URL = "https://images.example.test/private-image?signature=fixture-secret"

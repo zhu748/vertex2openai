@@ -19,6 +19,7 @@ import resumable
 import streaming
 from runtime_state import app_state
 from routes import chat_api
+import channel_dispatch
 from upstreams import native_passthrough
 from upstreams import cookie_delivery, express_sdk, cookie_proxy
 
@@ -88,7 +89,7 @@ class SocketRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 @asynccontextmanager
                 async def open_client(*args, **kwargs):
                     yield SimpleNamespace(post=post)
-                target = chat_api.cookie_upstream if web else chat_api.express_upstream
+                target = channel_dispatch.cookie_upstream if web else channel_dispatch.express_upstream
                 original = target.chat_completions
                 async def slow_prepare(*args):
                     await preparation.wait()
@@ -158,7 +159,7 @@ class SocketRecoveryTests(unittest.IsolatedAsyncioTestCase):
             return StreamingResponse(frames(), media_type="text/event-stream")
         body = {"model": "gemini-test", "messages": [{"role": "user", "content": "hi"}], "stream": True}
         headers = {"Authorization": "Bearer " + config.API_KEY, "Idempotency-Key": "socket-operation"}
-        with mock.patch.object(chat_api, "_call_upstream", side_effect=call) as upstream:
+        with mock.patch.object(chat_api, "call_upstream", side_effect=call) as upstream:
             async with self.client.stream("POST", "/v1/chat/completions", headers=headers, json=body) as response:
                 self.assertEqual(response.status_code, 200)
                 sid = response.headers["x-resume-id"]

@@ -24,7 +24,7 @@ os.environ.setdefault("STATE_DIR", _STATE.name)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 
 from upstreams.express_response import (  # noqa: E402
-    _chunk_openai_response_dict_for_sse,
+    chunk_openai_response_dict_for_sse,
 )
 from message_processing import GIANT_CONTENT_THRESHOLD  # noqa: E402
 
@@ -195,7 +195,7 @@ def bench_pacing():
 
     async def emit():
         count = 0
-        async for _frame in _chunk_openai_response_dict_for_sse(response_dict):
+        async for _frame in chunk_openai_response_dict_for_sse(response_dict):
             count += 1
         return count
 

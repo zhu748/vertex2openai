@@ -23,8 +23,8 @@ def unexpected_factory():
 def adapter(request, monkeypatch):
     kind = request.param
     closer = client_pool._GracefulCloser()
-    monkeypatch.setattr(client_pool, "_closer", closer)
-    monkeypatch.setattr(impersonate, "_closer", closer)
+    monkeypatch.setattr(client_pool, "closer", closer)
+    monkeypatch.setattr(impersonate, "closer", closer)
     monkeypatch.setattr(client_pool, "_resolve_proxy_for_signature", lambda raw: raw)
     shape = ("off", None)
     read = Mock(return_value=shape)

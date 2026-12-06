@@ -156,14 +156,14 @@ class AccountingScope(unittest.TestCase):
                        *([{"candidates": [{"content": {"parts": [LEADER], "role": role}, "finishReason": "STOP"}]}]
                          for role in ("user", "system", None))):
             with self.subTest(prefix=prefix), self.assertRaises(IncompleteResponseError):
-                state = native._NativeStreamState(allow_usage_tail=True)
+                state = native.NativeStreamState(allow_usage_tail=True)
                 state.inspect_batch([*prefix, REPORT])
         for report in ({"candidates": None}, {**REPORT, "extra": 1}, {**REPORT, "candidates": False},
                        {"candidates": None, "usageMetadata": {}}, {"candidates": None, "usageMetadata": {"unknown": 0}},
                        *({"candidates": None, "usageMetadata": {"totalTokenCount": value}}
                          for value in (False, -1, 2**31, 1.5, "4", None))):
             with self.subTest(report=report), self.assertRaises(IncompleteResponseError):
-                state = native._NativeStreamState(allow_usage_tail=True)
+                state = native.NativeStreamState(allow_usage_tail=True)
                 state.inspect_batch([ANSWER, report])
 
     def test_does_not_release_first_reply_from_a_rejected_batch_or_a_nonmodel_shell(self):
@@ -171,18 +171,18 @@ class AccountingScope(unittest.TestCase):
                        [candidate([LEADER]), WRONG_STOP], [ANSWER, REPORT, SIBLING]):
             with self.subTest(prefix=prefix):
                 guard = FirstReplyGuard("fixture", seconds=10)
-                state = native._NativeStreamState(guard, allow_usage_tail=True)
+                state = native.NativeStreamState(guard, allow_usage_tail=True)
                 with self.assertRaises(IncompleteResponseError):
                     state.inspect_batch([*prefix, REPORT])
                 self.assertFalse(guard.ready)
-        state = native._NativeStreamState()
+        state = native.NativeStreamState()
         with self.assertRaises(IncompleteResponseError):
             state.inspect_batch([ANSWER, REPORT])
 
     def test_non_gemini_marker_cannot_enable_this_exception_or_terminate_it(self):
         for before in (True, False):
             with self.subTest(before=before):
-                state = native._NativeStreamState(allow_usage_tail=True)
+                state = native.NativeStreamState(allow_usage_tail=True)
                 state.inspect(ANSWER)
                 with self.assertRaises(IncompleteResponseError):
                     if before:

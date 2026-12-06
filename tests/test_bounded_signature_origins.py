@@ -207,14 +207,14 @@ def test_origin_never_normalizes_away_part_boundaries_or_unknown_fields(store): 
     edited[1]["extra_content"]["google"]["ordinary_parts"][0]["thought_signature"] = "BBBB"
     assert replay(request(prefix=edited, calls=[call("a")])) == [None]
     assert request(prefix=[{"role": "user", "content": "没" * (origin._MAX_TEXT // 3 + 1)}])._signature_output_prefix is None
-    assert request(prefix=[{"role": "user", "content": text[:1] * (origin._MAX_BLOCKS + 1)}])._signature_output_prefix is None
+    assert request(prefix=[{"role": "user", "content": text[:1] * (origin.MAX_BLOCKS + 1)}])._signature_output_prefix is None
 
 
 def test_tool_signature_size_budget_refuses_whole_over_budget_batch(store):  # noqa: F811
     prefix = request()._signature_output_prefix
     store.register_call_signature("a", b"never-use-bare")
     calls = [call("a"), call("b")]
-    publish(prefix, [call("a", sig=b"small"), call("b", sig=b"x" * (origin._MAX_SIGNATURE_BYTES + 1))])
+    publish(prefix, [call("a", sig=b"small"), call("b", sig=b"x" * (origin.MAX_SIGNATURE_BYTES + 1))])
     assert replay(request(calls=calls)) == [None, None]
     large = b"\x00" * 200000
     calls += [call("c")]

@@ -1,7 +1,7 @@
 """vertex2openai Gemini 原生透传 404 修复的回归测试。
 
 背景（根因）：
-  旧版 gemini_native._passthrough_once 无条件给 model_path 拼上
+  旧版 native_passthrough.passthrough_once 无条件给 model_path 拼上
   publishers/google/models/ 前缀。当 express_location 生效（默认 global）
   且 Key 带 Project ID 时，resolve_express_model_path 返回完整路径
   projects/{p}/locations/{l}/publishers/google/models/{m}，叠加后变成
@@ -26,6 +26,7 @@ import httpx
 import unittest.mock as mock
 
 from routes import gemini_native
+from upstreams import native_catalog
 from settings_fixture import saved_settings
 from upstreams import native_passthrough
 
@@ -136,7 +137,7 @@ def run_passthrough(model, action, query, payload, records, responder, settings)
     async def _run():
         with (mock.patch.object(native_passthrough, "passthrough_client_pool", slot),
               saved_settings(gemini_native.app_state, settings)):
-            resp = await gemini_native._passthrough_request(
+            resp = await native_passthrough.passthrough_request(
                 req, model, action, query, payload)
             if hasattr(resp, "body_iterator"):
                 chunks = []
@@ -167,7 +168,7 @@ def check(name, cond, detail=""):
 # ============================================================
 def test_build_upstream_url():
     print("\n[1] _build_upstream_url 纯函数")
-    f = gemini_native._build_upstream_url
+    f = native_catalog.build_upstream_url
 
     check("裸模型名 → Express 端点格式",
           f(MODEL, "streamGenerateContent") == f"{BARE_URL}:streamGenerateContent",
@@ -248,7 +249,7 @@ def test_url_matches_official_sdk():
     if sdk_url:
         # 逐段对照：scheme://host/version/path:action?query
         from urllib.parse import urlsplit
-        s, o = urlsplit(sdk_url), urlsplit(gemini_native._build_upstream_url(MODEL, "streamGenerateContent"))
+        s, o = urlsplit(sdk_url), urlsplit(native_catalog.build_upstream_url(MODEL, "streamGenerateContent"))
         check("scheme+host 一致", (s.scheme, s.netloc) == (o.scheme, o.netloc),
               f"sdk={s.scheme}://{s.netloc} ours={o.scheme}://{o.netloc}")
         check("api_version 一致（v1beta1 防漂移核心断言）",

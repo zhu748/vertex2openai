@@ -20,7 +20,7 @@ import message_processing
 import model_loader
 from models import OpenAIMessage
 from response_validation import IncompleteResponseError
-from routes import gemini_native
+from upstreams import native_passthrough
 import runtime_state
 from settings_fixture import saved_settings
 from upstreams import cookie_request
@@ -242,7 +242,7 @@ class NativeCompletionTests(unittest.IsolatedAsyncioTestCase):
     async def consume(self, payload, sse):
         encoded = json.dumps(payload).encode()
         response = httpx.Response(200, content=(b"data: " + encoded + b"\n\n") if sse else encoded)
-        source = gemini_native._native_sse_frames(response) if sse else gemini_native._native_json_chunks(response)
+        source = native_passthrough.native_sse_frames(response) if sse else native_passthrough.native_json_chunks(response)
         return b"".join([chunk async for chunk in source])
 
     async def test_metadata_only_native_streams_are_incomplete(self):

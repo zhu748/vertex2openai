@@ -9,7 +9,8 @@ from google.genai import types
 import config
 import main
 import media_tasks
-from test_req_round15_contracts import Round15Harness, chunks, content, response
+from response_harness import DualChannelHarness, response
+from sse_payloads import chunks, content
 from upstreams import express_response, express_sdk
 
 
@@ -41,7 +42,7 @@ def test_only_bounded_plain_sdk_candidates_use_text_preparation():
             assert needs_media(unusual)
 
 
-class CompletedAdmissionTests(Round15Harness):
+class CompletedAdmissionTests(DualChannelHarness):
     async def test_saturated_media_queue_does_not_discard_a_completed_small_reply(self):
         whole = mock.AsyncMock()
         sdk = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=whole)))

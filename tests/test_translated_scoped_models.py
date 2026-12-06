@@ -18,7 +18,7 @@ from model_capabilities import get_profile, supports_transport
 from model_resource import model_id_for_policy
 from routes import claude_api, gemini_native, models_api
 from runtime_state import AppState, app_state
-from test_req_round15_contracts import Round15Harness
+from response_harness import DualChannelHarness
 from upstreams import (cookie_delivery, cookie_native, cookie_proxy, cookie_request, cookie_transport,
                        express_sdk, native_passthrough)
 
@@ -48,7 +48,7 @@ def test_policy_recognizes_typed_models_not_opaque_endpoints():
     assert not supports_transport(resource(model=image))
 
 
-class TranslatedScopedModelRoutes(Round15Harness):
+class TranslatedScopedModelRoutes(DualChannelHarness):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.channel = "api_key"

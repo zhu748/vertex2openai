@@ -11,7 +11,6 @@ from fastapi.responses import JSONResponse, StreamingResponse
 import admission
 import resumable
 from request_tracking import RequestTrace, current_trace
-from routes import gemini_native
 from upstreams import native_passthrough
 from upstreams import cookie_native
 
@@ -44,7 +43,7 @@ class NativeImageAdmissionTests(unittest.IsolatedAsyncioTestCase):
             for action in ("generateContent", "streamGenerateContent"):
                 with self.subTest(channel="express", action=action):
                     with self.assertRaises(admission.GenerationCapacityError):
-                        await gemini_native._passthrough_request(native_request(), IMAGE_MODEL, action, "", b"{}")
+                        await native_passthrough.passthrough_request(native_request(), IMAGE_MODEL, action, "", b"{}")
                 with self.subTest(channel="cookie", action=action):
                     with self.assertRaises(admission.GenerationCapacityError):
                         await cookie_native._handle_native_request(
@@ -55,8 +54,8 @@ class NativeImageAdmissionTests(unittest.IsolatedAsyncioTestCase):
 
     def channels(self):
         return (
-            (native_passthrough, "_passthrough_request_impl",
-             lambda model, action: native_passthrough._passthrough_request(None, model, action, "", b"{}")),
+            (native_passthrough, "passthrough_request_impl",
+             lambda model, action: native_passthrough.passthrough_request(None, model, action, "", b"{}")),
             (cookie_native, "_handle_native_request_impl",
              lambda model, action: cookie_native._handle_native_request(
                  None, model, action, {}, requested_model=model, deadline=0)),

@@ -31,6 +31,7 @@ from runtime_state import app_state, get_effective_proxy_url
 from proxy_resolver import resolve_proxy_uri, current_proxy_usage
 from express_fingerprint import sdk_label_settings
 from http_options import get_http_options
+from logger import log
 
 # SDK 主缓存的默认下限；未显式钉住时容量跟随控制台的 Key 数量。
 _SDK_POOL_MAX = 6
@@ -53,7 +54,7 @@ def _sdk_pool_max() -> int:
         try:
             return max(1, int(pinned))
         except ValueError:
-            print(f"⚠️ [SDK 池] SDK_POOL_MAX={pinned!r} 不是合法整数，忽略并改用动态上限。")
+            log.warn(f"[SDK 池] SDK_POOL_MAX={pinned!r} 不是合法整数，忽略并改用动态上限。")
     try:
         # +2：给「同 Key 换签名」的短暂双份窗口（代理/指纹热改）留余量。
         return max(_SDK_POOL_MAX, len(app_state.get_express_keys()) + 2)
@@ -219,7 +220,7 @@ class _GracefulCloser:
                 pass
 
 
-_closer = _GracefulCloser()
+closer = _GracefulCloser()
 
 
 class SdkClientPool:
@@ -258,19 +259,19 @@ class SdkClientPool:
                 key, (old_sig, old_client) = next(iter(self._clients.items()))
                 # Reserve retirement before dropping ownership. A full queue
                 # can reject the trim; the next lookup retries the remainder.
-                _closer.schedule(_make_sdk_closer(old_client),
+                closer.schedule(_make_sdk_closer(old_client),
                                  key=("sdk", id(self), key, old_sig), resource=old_client)
                 del self._clients[key]
             if entry is not None and entry[0] == sig:
-                return _closer.track(entry[1])
+                return closer.track(entry[1])
 
         retired_key = ("sdk", id(self), api_key, sig)
         # ensure_capacity 必须先于 reclaim（2026-11 C-10）：reclaim 成功后
         # 若 ensure_capacity 抛出（延迟回收队列满载 PoolCapacityError），
         # 已回收的客户端既不在 retired 池也不在活跃池，被直接孤儿化。
         # 先腾容量再回收，失败时客户端仍留在延迟关闭器里等待重试。
-        _closer.ensure_capacity(int(entry is not None or len(self._clients) >= self._maxsize))
-        client = _closer.reclaim(retired_key)
+        closer.ensure_capacity(int(entry is not None or len(self._clients) >= self._maxsize))
+        client = closer.reclaim(retired_key)
         if client is None:
             client = genai.Client(
                 vertexai=True, api_key=api_key,
@@ -295,8 +296,8 @@ class SdkClientPool:
                 stale.append((("sdk", id(self), oldest, old_sig), old_client))
 
         for retired_key, c in stale:
-            _closer.schedule(_make_sdk_closer(c), key=retired_key, resource=c)
-        return _closer.track(client)
+            closer.schedule(_make_sdk_closer(c), key=retired_key, resource=c)
+        return closer.track(client)
 
     def size(self) -> int:
         with self._lock:
@@ -330,7 +331,7 @@ def _make_sdk_closer(client: Any) -> Callable[[], Any]:
     return _close
 
 
-class _LeasedAsyncClientPool:
+class LeasedAsyncClientPool:
     """Signature-keyed LRU for clients with an async close; no transport policy."""
 
     _namespace: str
@@ -391,7 +392,7 @@ def _make_async_closer(client: Any) -> Callable[[], Any]:
     return _aclose
 
 
-class HttpxClientPool(_LeasedAsyncClientPool):
+class HttpxClientPool(LeasedAsyncClientPool):
     """Gemini 透传客户端按解析后代理和证书分桶，不因换 Key 打断飞行中的流。"""
 
     _namespace = "httpx"
@@ -402,12 +403,12 @@ class HttpxClientPool(_LeasedAsyncClientPool):
 
     def get(self, factory: Callable[[], Any], proxy_uri: Optional[str] = None) -> Any:
         """取共享客户端，不要关闭；None 跟随全局代理，空串直连。"""
-        return self._get_or_create(_direct_signature(proxy_uri), _closer, factory)
+        return self._get_or_create(_direct_signature(proxy_uri), closer, factory)
 
 
 def schedule_graceful_close(close: Callable[[], Any], *, key=None, resource=None) -> None:
     """公开的延迟关闭调度（供 impersonate.py 的 Cookie 通道客户端池复用）。"""
-    _closer.schedule(close, key=key, resource=resource)
+    closer.schedule(close, key=key, resource=resource)
 
 
 # ---------- 模块级单例（全进程共享） ----------
@@ -444,4 +445,4 @@ async def close_all_clients() -> None:
     """在事件循环结束前释放当前连接池与延迟回收队列。"""
     await asyncio.gather(express_sdk_pool.aclose(), passthrough_client_pool.aclose(),
                          *(closer() for closer in _extra_pool_closers))
-    await _closer.aclose()
+    await closer.aclose()

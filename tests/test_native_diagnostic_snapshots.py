@@ -14,7 +14,7 @@ import request_tracking
 from request_tracking import RequestRegistry, RequestTrace, current_trace, record_usage, request_registry
 from test_gemini_native_stats_retry import KeyManager
 from test_native_sdk_sse_keepalive import MODEL, PADDING, PATH, PROMPT, NativeSDKHarness, encoded, mime
-from test_req_round15_contracts import chunks
+from sse_payloads import chunks
 from upstreams import native_passthrough
 
 

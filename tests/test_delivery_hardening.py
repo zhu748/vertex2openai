@@ -58,7 +58,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         return await chat_api._resumable_stream(req or request(), obj or self.obj, "test-key")
 
     async def test_old_cursor_cannot_read_new_generation(self):
-        with mock.patch.object(chat_api, "_call_upstream", side_effect=self.upstream):
+        with mock.patch.object(chat_api, "call_upstream", side_effect=self.upstream):
             first = await self.start()
             body = await collect(first)
             cursor = next(line[4:] for line in body.splitlines() if line.startswith("id: "))
@@ -73,7 +73,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.generations, 2)
 
     async def test_returned_resume_id_is_used_directly_without_original_request_header(self):
-        with mock.patch.object(chat_api, "_call_upstream", side_effect=self.upstream):
+        with mock.patch.object(chat_api, "call_upstream", side_effect=self.upstream):
             first = await self.start(request({"idempotency-key": "original-key"}))
             await collect(first)
             resumed = await self.start(request({"x-resume-id": first.headers["x-resume-id"], "last-event-id": "0"}))
@@ -84,7 +84,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.generations, 1)
 
     async def test_idempotency_key_replays_even_after_delivery(self):
-        with mock.patch.object(chat_api, "_call_upstream", side_effect=self.upstream):
+        with mock.patch.object(chat_api, "call_upstream", side_effect=self.upstream):
             first = await self.start(request({"idempotency-key": "one-operation"}))
             original = await collect(first)
             again = await self.start(request({"idempotency-key": "one-operation"}))
@@ -96,7 +96,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.generations, 2)
 
     async def test_mismatched_request_and_conflicting_cursors_are_rejected(self):
-        with mock.patch.object(chat_api, "_call_upstream", side_effect=self.upstream):
+        with mock.patch.object(chat_api, "call_upstream", side_effect=self.upstream):
             first = await self.start()
             await collect(first)
             sid = first.headers["x-resume-id"]
@@ -115,7 +115,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
             started.set()
             await release.wait()
             return await self.upstream()
-        with mock.patch.object(chat_api, "_call_upstream", side_effect=setup) as call:
+        with mock.patch.object(chat_api, "call_upstream", side_effect=setup) as call:
             first = await asyncio.wait_for(self.start(), 0.3)
             self.assertTrue(started.is_set())
             self.assertEqual(await anext(first.body_iterator), streaming.HEARTBEAT_FRAME)
@@ -147,7 +147,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
                  "headers": [(b"content-type", b"application/json"),
                              (b"authorization", ("Bearer " + config.API_KEY).encode())],
                  "client": ("127.0.0.1", 1), "server": ("test", 80)}
-        with mock.patch.object(chat_api, "_call_upstream", side_effect=self.upstream), \
+        with mock.patch.object(chat_api, "call_upstream", side_effect=self.upstream), \
              mock.patch.object(chat_api, "resumable_enabled", return_value=True):
             # B017：断言收窄到实际抛出的 ClientDisconnect（ASGI 断连经中间件归一）
             with self.assertRaises(ClientDisconnect):
@@ -161,7 +161,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
     async def test_browser_can_read_resume_headers(self):
         # SEC-P3-1：CORS 默认同源（不装中间件）——同源浏览器读响应头无需
         # expose；跨源前端要读到 X-Resume-Id 必须显式设 ALLOWED_ORIGINS。
-        with mock.patch.object(chat_api, "_call_upstream", side_effect=self.upstream), \
+        with mock.patch.object(chat_api, "call_upstream", side_effect=self.upstream), \
              mock.patch.object(chat_api, "resumable_enabled", return_value=True):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://adapter.test") as client:
                 response = await client.post("/v1/chat/completions", json=self.obj.model_dump(),
@@ -178,7 +178,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
             app=main.app, allow_origins=["https://frontend.example"], allow_credentials=False,
             allow_methods=["*"], allow_headers=["*"],
             expose_headers=["X-Resume-Id", "X-Resumable-Replay", "X-Trace-Id", "Retry-After"])
-        with mock.patch.object(chat_api, "_call_upstream", side_effect=self.upstream), \
+        with mock.patch.object(chat_api, "call_upstream", side_effect=self.upstream), \
              mock.patch.object(chat_api, "resumable_enabled", return_value=True):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=cors_app), base_url="http://adapter.test") as client:
                 response = await client.post("/v1/chat/completions", json=self.obj.model_dump(),
@@ -202,7 +202,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
                 yield resumable.DONE_FRAME
             return StreamingResponse(frames())
 
-        with mock.patch.object(chat_api, "_call_upstream", side_effect=upstream), \
+        with mock.patch.object(chat_api, "call_upstream", side_effect=upstream), \
              mock.patch.object(chat_api, "resumable_enabled", return_value=True):
             first = await chat_api.chat_completions(request(), self.obj, "test-key")
             buf = await self.store.get_exact(first.headers["x-resume-id"])
@@ -218,7 +218,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_nonstream_opt_out_does_not_create_or_replay_buffer(self):
         obj = self.obj.model_copy(update={"stream": False})
-        with mock.patch.object(chat_api, "_call_upstream", return_value=JSONResponse({"answer": "fresh"})) as upstream, \
+        with mock.patch.object(chat_api, "call_upstream", return_value=JSONResponse({"answer": "fresh"})) as upstream, \
              mock.patch.object(chat_api, "resumable_enabled", return_value=True):
             for value in ("0", "no", " false "):
                 response = await chat_api.chat_completions(request({"x-resumable": value}), obj, "test-key")
@@ -230,7 +230,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         for req in (request({"x-resumable": "false", "x-resume-id": "rid-old"}),
                     request({"x-resumable": "false", "last-event-id": "0"}),
                     request({"x-resumable": "false"}, {"resume_from": "0"})):
-            with self.subTest(req=req), mock.patch.object(chat_api, "_call_upstream") as upstream:
+            with self.subTest(req=req), mock.patch.object(chat_api, "call_upstream") as upstream:
                 response = await chat_api.chat_completions(req, self.obj, "test-key")
                 self.assertEqual(response.status_code, 400)
                 upstream.assert_not_called()
@@ -388,7 +388,7 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         obj = OpenAIRequest(model="m", messages=[], stream=True)
         with mock.patch.object(admission, "generation_limiter", limiter), \
              mock.patch.object(chat_api, "resumable_store", store), \
-             mock.patch.object(chat_api, "_call_upstream", side_effect=call):
+             mock.patch.object(chat_api, "call_upstream", side_effect=call):
             response = await chat_api._resumable_stream(request(), obj, "k")
             await anext(response.body_iterator)
             await response.body_iterator.aclose()
@@ -423,7 +423,7 @@ class NativeRecoveryTests(unittest.IsolatedAsyncioTestCase):
                                   content=b'data: {"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}\n\n')
         stats = ProxyStats()
         with mock.patch.object(gemini_native, "stats", stats), mock.patch.object(native_passthrough, "stats", stats):
-            response = await gemini_native._relay_stream(upstream, keepalive=True)
+            response = await native_passthrough.relay_stream(upstream, keepalive=True)
             body = await collect(response)
         self.assertIn('"partial"', body)
         errors = [json.loads(line[6:])["error"] for line in body.splitlines()
@@ -437,7 +437,7 @@ class NativeRecoveryTests(unittest.IsolatedAsyncioTestCase):
                                   content=b'data: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"quota"}}\n\n')
         stats = ProxyStats()
         with mock.patch.object(gemini_native, "stats", stats), mock.patch.object(native_passthrough, "stats", stats):
-            response = await gemini_native._relay_stream(upstream, keepalive=True)
+            response = await native_passthrough.relay_stream(upstream, keepalive=True)
             body = await collect(response)
         self.assertIn('"code": 429', body)
         self.assertEqual(stats.error_requests, 1)
@@ -454,7 +454,7 @@ class NativeRecoveryTests(unittest.IsolatedAsyncioTestCase):
         upstream = httpx.Response(200, stream=Broken(), headers={"content-type": "text/event-stream"})
         stats = ProxyStats()
         with mock.patch.object(gemini_native, "stats", stats), mock.patch.object(native_passthrough, "stats", stats):
-            response = await gemini_native._relay_stream(upstream, keepalive=True)
+            response = await native_passthrough.relay_stream(upstream, keepalive=True)
             body = await collect(response)
         self.assertTrue(body.startswith("\n\n"))
         self.assertIn('"partial"', body)
@@ -472,10 +472,10 @@ class NativeRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 yield b'data: {"candidates":[{"index":0,"finishReason":"STOP"}]}\n\n'
             return StreamingResponse(frames())
         with mock.patch.object(native_passthrough, "resumable_store", store), \
-             mock.patch.object(native_passthrough, "_passthrough_request", side_effect=upstream) as call:
-            first = await gemini_native._resumable_native(request(), "k", "m", "streamGenerateContent", "alt=sse", b'{}')
+             mock.patch.object(native_passthrough, "passthrough_request", side_effect=upstream) as call:
+            first = await native_passthrough.resumable_native(request(), "k", "m", "streamGenerateContent", "alt=sse", b'{}')
             body = await collect(first)
-            again = await gemini_native._resumable_native(
+            again = await native_passthrough.resumable_native(
                 request({"x-resume-id": first.headers["x-resume-id"], "last-event-id": "0"}),
                 "k", "m", "streamGenerateContent", "alt=sse", b'{}')
             replay = await collect(again)

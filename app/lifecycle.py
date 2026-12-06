@@ -1,6 +1,7 @@
 """应用启动、后台任务登记与资源关闭。"""
 
 import asyncio
+from typing import AsyncIterator, Coroutine, Any
 import os
 from contextlib import asynccontextmanager
 
@@ -25,7 +26,7 @@ _background_tasks: set[asyncio.Task] = set()
 _shutting_down = False
 
 
-def start_background_task(coro) -> asyncio.Task:
+def start_background_task(coro: Coroutine[Any, Any, Any]) -> asyncio.Task:
     """持有后台任务，报告异常，并在应用关闭时统一取消和等待。"""
     task = asyncio.create_task(coro)
     _background_tasks.add(task)
@@ -95,7 +96,7 @@ def enforce_strong_api_key() -> None:
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     global _shutting_down
     _shutting_down = False
     app_state.refresh_failed_body_capture()
@@ -111,13 +112,26 @@ async def lifespan(app: FastAPI):
     app_state.import_env_express_keys_once(config.ENV_EXPRESS_KEYS)
     app_state.import_env_cookie_accounts_once()
     app_state.initialize_channel_mode_once()
+    await _report_startup_state(express_key_manager)
+    from console_history import history
+    from request_tracking import request_registry
+
+    await _start_background_services(history, request_registry)
+    try:
+        yield
+    finally:
+        await _shutdown(history, request_registry)
+
+
+async def _report_startup_state(express_key_manager: Any) -> None:
+    """启动日志：通道与凭证概况、模型列表、网络出口、代理工具链与指纹状态（只读探测，不改变配置）。"""
     print(f"🔀 [通道调度] {app_state.get_channel_mode()}；"
           f"Cookie 账号 {sum(r['enabled'] for r in app_state.get_cookie_accounts())} 个启用。")
     # SEC-P2-4：已存凭证（Cookie / Express Key）时提醒 TLS——登录口令与控制台
     # 里粘贴/回传的完整 Google Cookie 都在明文 HTTP 上裸奔；无法在启动期探测
     # 实际入站协议（取决于反代），改为一条固定提醒 + 登录时动态告警兜底。
-    _has_credentials = bool(app_state.get_cookie_accounts()) or bool(app_state.get_express_keys())
-    if _has_credentials and not config.env_flag("FORCE_SECURE_COOKIE"):
+    has_credentials = bool(app_state.get_cookie_accounts()) or bool(app_state.get_express_keys())
+    if has_credentials and not config.env_flag("FORCE_SECURE_COOKIE"):
         # QUA-P2-7：口径与 console_auth 统一为布尔字面量（此前「非空即真」，
         # 设 =false / =0 也会被误认为已强制 Secure 而吞掉提醒）。
         print("🔒 [安全提醒] 已存有 Google 凭证：公网部署务必经 HTTPS 反代暴露本服务"
@@ -134,10 +148,10 @@ async def lifespan(app: FastAPI):
     schedule_models_refresh()
 
     # 网络出口状态：让“代理到底启没启用”一眼可见（控制台「通道与凭证」页可热改）。
-    _proxy_now = get_effective_proxy_url()
-    if _proxy_now:
+    proxy_now = get_effective_proxy_url()
+    if proxy_now:
         print(
-            f"🌐 [网络] 出站代理已启用：{mask_proxy_url(_proxy_now)}（控制台「通道与凭证」页可热改，保存后无需重启）。"
+            f"🌐 [网络] 出站代理已启用：{mask_proxy_url(proxy_now)}（控制台「通道与凭证」页可热改，保存后无需重启）。"
         )
     else:
         print(
@@ -163,8 +177,8 @@ async def lifespan(app: FastAPI):
                 "等协议不可用（http/socks5 不受影响）。Docker 镜像已内置；本地部署请安装 "
                 "sing-box 或设 SINGBOX_BIN 指向可执行文件。"
             )
-    except Exception as _e:
-        print(f"⚠️ [多协议代理] sing-box 状态探测失败：{_e}")
+    except Exception as e:
+        print(f"⚠️ [多协议代理] sing-box 状态探测失败：{e}")
     print("🛰️ [TURN/SSTP] 转换器就绪，节点首次使用时启动。" if find_bridge_binary()
           else "ℹ️ [TURN/SSTP] 转换器未安装；使用新 Docker 镜像或设置 PROXY_BRIDGE_BIN 可启用。")
 
@@ -172,18 +186,18 @@ async def lifespan(app: FastAPI):
     try:
         from impersonate import get_impersonate_profile
 
-        _fp = get_impersonate_profile()
-        if _fp != "off":
+        fp = get_impersonate_profile()
+        if fp != "off":
             print(
-                f"🎭 [指纹伪装] Cookie 通道已启用 curl_cffi 浏览器伪装：{_fp}"
+                f"🎭 [指纹伪装] Cookie 通道已启用 curl_cffi 浏览器伪装：{fp}"
                 "（TLS 指纹 + 浏览器请求头，控制台「通道与凭证」页可热改/off 关闭）。"
             )
         else:
             print(
                 "🎭 [指纹伪装] Cookie 通道指纹伪装已关闭（httpx 原始行为，可在控制台「通道与凭证」页开启）。"
             )
-    except Exception as _e:
-        print(f"⚠️ [指纹伪装] 状态读取失败：{_e}")
+    except Exception as e:
+        print(f"⚠️ [指纹伪装] 状态读取失败：{e}")
 
     # Express 通道请求头指纹状态（SDK 通道 + 全部裸 httpx 出站点）
     try:
@@ -193,13 +207,17 @@ async def lifespan(app: FastAPI):
             f"🪪 [请求头指纹] Express API Key 通道：{describe_current_profile()}"
             "（控制台「通道与凭证」页可热改；同时作用于 Gemini 原生透传 / Key 探测 / 模型配置 / 代理测试）。"
         )
-    except Exception as _e:
-        print(f"⚠️ [请求头指纹] 状态读取失败：{_e}")
+    except Exception as e:
+        print(f"⚠️ [请求头指纹] 状态读取失败：{e}")
     print(
         "🔁 [Gemini 透传] 原生格式端点已开启：POST /v1beta/models/{model}:generateContent"
         " / :streamGenerateContent / :countTokens（鉴权与 OpenAI 端点一致，三种原生 Key 写法均支持）。"
     )
 
+
+
+async def _start_background_services(history: Any, request_registry: Any) -> None:
+    """保活、Key 归属探测、缓冲清理、Cookie 续期与请求历史的后台任务。"""
     # 出站保活（环境变量 KEEPALIVE_URL 仅初始值，控制台可热改；
     # 未配置时不启动，零开销，见 keepalive.py）。
     try:
@@ -229,38 +247,38 @@ async def lifespan(app: FastAPI):
         start_background_task(cookie_refresh.refresh_loop())
     except Exception as e:
         print(f"⚠️ [Cookie 续期] 后台任务启动失败（不影响服务）：{type(e).__name__} - {e}")
-    from console_history import history
-    from request_tracking import request_registry
     await history.start()
     request_registry.on_completed = history.submit
-    try:
-        yield
-    finally:
-        _shutting_down = True
-        app_state.failed_request_bodies.set_enabled(False)
-        # 排空循环：单次快照会漏掉收尾期间新注册的任务（如正在断开的控制台
-        # 请求触发的 Key 探测），逐轮取消直至集合清空（上限 5 轮防病态自续）。
-        for _round in range(5):
-            tasks = [t for t in list(_background_tasks) if not t.done()]
-            for _t in tasks:
-                if not _t.done():
-                    _t.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            if not any(not t.done() for t in _background_tasks):
-                break
-        await resumable_store.aclose()
-        request_registry.on_completed = None
-        await history.stop()
-        await keepalive_service.stop()
-        await close_models_refresh()
-        await close_all_clients()
-        await asyncio.to_thread(reset_image_clients)
-        # 终止全部 sing-box 子进程（vless/vmess 等协议转换进程；
-        # atexit 里还有一道兑底，这里保证 FastAPI 优雅停机时先收掉）。
-        await asyncio.gather(asyncio.to_thread(singbox_manager.shutdown_all),
-                             asyncio.to_thread(bridge_manager.shutdown_all), return_exceptions=True)
-        # 排空 stdout 后台写线程（atexit 另有一道兜底；这里保证优雅停机
-        # 时已入队的日志全部落盘后再退出）。
-        from logger import shutdown_stdout_writer
-        await asyncio.to_thread(shutdown_stdout_writer)
+
+
+async def _shutdown(history: Any, request_registry: Any) -> None:
+    """优雅停机：排空后台任务，再按依赖顺序关闭存储、保活、客户端与子进程。"""
+    global _shutting_down
+    _shutting_down = True
+    app_state.failed_request_bodies.set_enabled(False)
+    # 排空循环：单次快照会漏掉收尾期间新注册的任务（如正在断开的控制台
+    # 请求触发的 Key 探测），逐轮取消直至集合清空（上限 5 轮防病态自续）。
+    for _round in range(5):
+        tasks = [t for t in list(_background_tasks) if not t.done()]
+        for _t in tasks:
+            if not _t.done():
+                _t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if not any(not t.done() for t in _background_tasks):
+            break
+    await resumable_store.aclose()
+    request_registry.on_completed = None
+    await history.stop()
+    await keepalive_service.stop()
+    await close_models_refresh()
+    await close_all_clients()
+    await asyncio.to_thread(reset_image_clients)
+    # 终止全部 sing-box 子进程（vless/vmess 等协议转换进程；
+    # atexit 里还有一道兜底，这里保证 FastAPI 优雅停机时先收掉）。
+    await asyncio.gather(asyncio.to_thread(singbox_manager.shutdown_all),
+                         asyncio.to_thread(bridge_manager.shutdown_all), return_exceptions=True)
+    # 排空 stdout 后台写线程（atexit 另有一道兜底；这里保证优雅停机
+    # 时已入队的日志全部落盘后再退出）。
+    from logger import shutdown_stdout_writer
+    await asyncio.to_thread(shutdown_stdout_writer)

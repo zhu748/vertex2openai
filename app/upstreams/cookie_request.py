@@ -577,106 +577,83 @@ async def build_request_body_async(
     )
 
 
-def build_request_body(
-    project_id: str,
-    model_name: str,
-    request: OpenAIRequest,
-    prefill_active: bool = False,
-    force_search: bool = False,
-    native_tools: bool = True,
-    *, resolved_thinking: dict | None = None, settings: dict | None = None,
-) -> dict:
-    error = cookie_feature_error(request, structured_output=app_state.get_setting("cookie_structured_output", False))
-    if error:
-        raise SchemaValidationError(error)
-    # 生图分辨率别名（-1k/-2k/-4k/-512）从上游模型路径剥离（目录无此 ID，
-    # 原样发送会 404）；幂等——调用方（cookie_proxy 解析处）已剥过也不受
-    # 影响。档位由 resolve_image_size 从请求原始模型名解析（2026-11）。
-    model_name = mc.strip_image_resolution_suffix(model_name)
-    model_path = studio_model_resource(project_id, model_name)
-    contents, system_text = _convert_messages_to_contents(
-        request.messages, model_name=model_name, native_tools=native_tools,
-        destination=publisher_destination(model_path), literal_text=request._completion_target == "responses",
-    )
+def _image_generation_config(model_name: str, request: OpenAIRequest, settings: dict) -> dict:
+    """生图档案：responseModalities + imageConfig（尺寸、比例）+ Nano Banana 的 mediaResolution；不发采样参数。"""
+    gen_config: dict = {}
+    # 生图：设 responseModalities + imageConfig + thinkingConfig；不发采样参数
+    gen_config["responseModalities"] = ["TEXT", "IMAGE"]
+    img_cfg = {}
+    size = mc.resolve_image_size(model_name, request, settings)
+    if size:
+        img_cfg["imageSize"] = size
+    ar = mc.resolve_aspect_ratio(model_name, request, settings)
+    if ar:
+        img_cfg["aspectRatio"] = ar
+    if img_cfg:
+        gen_config["imageConfig"] = img_cfg
+    # 生图思考档位：三模型默认 HIGH（用户决策 2026-10-13）
+    # Nano Banana 家族专属：media_resolution=HIGH（用户决策 2026-10-13）。
+    # 枚举值必须是 GraphQL 枚举成员全名 MEDIA_RESOLUTION_HIGH：私有接口
+    # 的类型 google_cloud_aiplatform_ui_GenerationConfig_MediaResolution
+    # 只接受 UNSPECIFIED/LOW/MEDIUM/HIGH 四个全名成员，发 "HIGH" 会触发
+    # "Invalid value for variable $generationConfig"（与官方 REST/SDK 的
+    # types.MediaResolution.MEDIA_RESOLUTION_HIGH 取值一致）。
+    if "nano-banana" in (model_name or "").lower():
+        gen_config["mediaResolution"] = "MEDIA_RESOLUTION_HIGH"
+    return gen_config
 
-    if settings is None:  # Standalone and image builders use their existing model policy.
-        settings = app_state.get_model_settings(cookie_settings_model(request.model, project_id, model_name))
-    profile = mc.apply_sampling_policy(mc.get_profile(model_name), settings)
+
+def _text_generation_config(model_name: str, request: OpenAIRequest, profile: dict, settings: dict) -> dict:
+    """文本/多模态档案：仅注入该模型支持且被显式设置（请求或控制台）的采样参数、结构化输出与 topK/seed/candidateCount。"""
+    gen_config: dict = {}
     allowed = profile["allowed_sampling"]
+    # 文本/多模态：仅注入该模型支持、且被显式设置（请求或控制台）的采样参数。
+    # 与标准（Express）通道对齐：都未设置时**不发**该参数，交给模型默认——
+    # 旧版会编造 temperature=1 / topP=0.95 / maxOutputTokens=65535 兜底值发出。
+    if "temperature" in allowed:
+        tv = (
+            request.temperature
+            if request.temperature is not None
+            else settings.get("default_temperature")
+        )
+        if tv is not None:
+            gen_config["temperature"] = tv
+    if "top_p" in allowed:
+        pv = request.top_p if request.top_p is not None else settings.get("default_top_p")
+        if pv is not None:
+            gen_config["topP"] = pv
+    if "max_output_tokens" in allowed:
+        mv = (
+            request.max_tokens
+            if request.max_tokens is not None
+            else getattr(request, "max_completion_tokens", None)
+        )
+        if mv is None:
+            mv = settings.get("default_max_tokens")
+        if mv is not None:
+            fake_streaming = app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED)
+            real_stream = bool(getattr(request, "stream", False) and not fake_streaming)
+            clamped = mc.clamp_max_output_tokens(model_name or "", mv, real_stream)
+            if clamped is not None:
+                gen_config["maxOutputTokens"] = clamped
+    # These are accepted by the shared OpenAI contract. Unsupported private
+    # protocol fields must fail explicitly rather than silently change it.
+    _structured = _structured_output(request, profile)
+    if _structured is not None:
+        gen_config["responseMimeType"] = "application/json"
+        if _structured:
+            gen_config["responseSchema"] = _structured
+    for source, target in (("top_k", "topK"), ("seed", "seed"), ("n", "candidateCount")):
+        capability = "candidate_count" if source == "n" else source
+        value = getattr(request, source, None)
+        if value is not None and capability in allowed:
+            gen_config[target] = value
+    return gen_config
 
-    gen_config = {}
 
-    if profile["is_image"]:
-        # 生图：设 responseModalities + imageConfig + thinkingConfig；不发采样参数
-        gen_config["responseModalities"] = ["TEXT", "IMAGE"]
-        img_cfg = {}
-        size = mc.resolve_image_size(model_name, request, settings)
-        if size:
-            img_cfg["imageSize"] = size
-        ar = mc.resolve_aspect_ratio(model_name, request, settings)
-        if ar:
-            img_cfg["aspectRatio"] = ar
-        if img_cfg:
-            gen_config["imageConfig"] = img_cfg
-        # 生图思考档位：三模型默认 HIGH（用户决策 2026-10-13）
-        # Nano Banana 家族专属：media_resolution=HIGH（用户决策 2026-10-13）。
-        # 枚举值必须是 GraphQL 枚举成员全名 MEDIA_RESOLUTION_HIGH：私有接口
-        # 的类型 google_cloud_aiplatform_ui_GenerationConfig_MediaResolution
-        # 只接受 UNSPECIFIED/LOW/MEDIUM/HIGH 四个全名成员，发 "HIGH" 会触发
-        # "Invalid value for variable $generationConfig"（与官方 REST/SDK 的
-        # types.MediaResolution.MEDIA_RESOLUTION_HIGH 取值一致）。
-        if "nano-banana" in (model_name or "").lower():
-            gen_config["mediaResolution"] = "MEDIA_RESOLUTION_HIGH"
-    else:
-        # 文本/多模态：仅注入该模型支持、且被显式设置（请求或控制台）的采样参数。
-        # 与标准（Express）通道对齐：都未设置时**不发**该参数，交给模型默认——
-        # 旧版会编造 temperature=1 / topP=0.95 / maxOutputTokens=65535 兜底值发出。
-        if "temperature" in allowed:
-            tv = (
-                request.temperature
-                if request.temperature is not None
-                else settings.get("default_temperature")
-            )
-            if tv is not None:
-                gen_config["temperature"] = tv
-        if "top_p" in allowed:
-            pv = request.top_p if request.top_p is not None else settings.get("default_top_p")
-            if pv is not None:
-                gen_config["topP"] = pv
-        if "max_output_tokens" in allowed:
-            mv = (
-                request.max_tokens
-                if request.max_tokens is not None
-                else getattr(request, "max_completion_tokens", None)
-            )
-            if mv is None:
-                mv = settings.get("default_max_tokens")
-            if mv is not None:
-                fake_streaming = app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED)
-                real_stream = bool(getattr(request, "stream", False) and not fake_streaming)
-                clamped = mc.clamp_max_output_tokens(model_name or "", mv, real_stream)
-                if clamped is not None:
-                    gen_config["maxOutputTokens"] = clamped
 
-        # These are accepted by the shared OpenAI contract. Unsupported private
-        # protocol fields must fail explicitly rather than silently change it.
-        _structured = _structured_output(request, profile)
-        if _structured is not None:
-            gen_config["responseMimeType"] = "application/json"
-            if _structured:
-                gen_config["responseSchema"] = _structured
-        for source, target in (("top_k", "topK"), ("seed", "seed"), ("n", "candidateCount")):
-            capability = "candidate_count" if source == "n" else source
-            value = getattr(request, source, None)
-            if value is not None and capability in allowed:
-                gen_config[target] = value
-
-    thinking_config = _build_thinking_config(
-        model_name, request, prefill_active=prefill_active, settings=settings, resolved=resolved_thinking
-    )
-    if thinking_config:
-        gen_config["thinkingConfig"] = thinking_config
-
+def _generation_safety_settings(profile: dict, model_name: str) -> list:
+    """默认安全阈值；Nano Banana 家族生图追加 4 个图像分类（阈值全 OFF）。"""
     safety_settings = _native_default_safety_settings()
     # Nano Banana 家族生图：追加 4 个图像安全分类，阈值全 OFF（官方示例基准）；
     # 旧生图模型维持 5 个文本分类不变（用户决策 2026-10-13）。
@@ -689,27 +666,12 @@ def build_request_body(
                 {"category": "HARM_CATEGORY_IMAGE_SEXUALLY_EXPLICIT", "threshold": "OFF"},
             ]
         )
+    return safety_settings
 
-    variables = {
-        "contents": contents,
-        "model": model_path,
-        "generationConfig": gen_config,
-        "safetySettings": safety_settings,
-    }
 
-    if system_text and (not profile["is_image"] or settings.get("image_system_instruction", False)):
-        variables["systemInstruction"] = {"parts": [{"text": system_text}]}
-
-    if request.stop and "stop_sequences" in allowed:
-        # 与 Express 通道（generation_config）同口径：stop=[""]/["a",""] 里的空串
-        # 对 Gemini 是非法入参，成员级过滤后非空才下发，避免两通道行为分叉。
-        if isinstance(request.stop, str):
-            gen_config["stopSequences"] = [request.stop]
-        else:
-            seqs = [s for s in request.stop if s]
-            if seqs:
-                gen_config["stopSequences"] = seqs
-
+def _attach_tools(variables: dict, request: OpenAIRequest, model_name: str, profile: dict,
+                 native_tools: bool, force_search: bool) -> None:
+    """按请求选择 functionDeclarations / googleSearch / 都不发；内建搜索与自定义函数不混用。"""
     # Live batchGraphql verification shows that custom functionDeclarations and
     # googleSearch are each supported, but mixing them in one request is rejected:
     # "Multiple tools are supported only when they are all search tools." Choose a
@@ -765,6 +727,74 @@ def build_request_body(
         else:
             reason = "当前模型不支持内建搜索"
         print(f"⚠️ [Studio 搜索] {model_name} | 忽略搜索：{reason}。")
+
+
+
+def build_request_body(
+    project_id: str,
+    model_name: str,
+    request: OpenAIRequest,
+    prefill_active: bool = False,
+    force_search: bool = False,
+    native_tools: bool = True,
+    *, resolved_thinking: dict | None = None, settings: dict | None = None,
+) -> dict:
+    error = cookie_feature_error(request, structured_output=app_state.get_setting("cookie_structured_output", False))
+    if error:
+        raise SchemaValidationError(error)
+    # 生图分辨率别名（-1k/-2k/-4k/-512）从上游模型路径剥离（目录无此 ID，
+    # 原样发送会 404）；幂等——调用方（cookie_proxy 解析处）已剥过也不受
+    # 影响。档位由 resolve_image_size 从请求原始模型名解析（2026-11）。
+    model_name = mc.strip_image_resolution_suffix(model_name)
+    model_path = studio_model_resource(project_id, model_name)
+    contents, system_text = _convert_messages_to_contents(
+        request.messages, model_name=model_name, native_tools=native_tools,
+        destination=publisher_destination(model_path), literal_text=request._completion_target == "responses",
+    )
+
+    if settings is None:  # Standalone and image builders use their existing model policy.
+        settings = app_state.get_model_settings(cookie_settings_model(request.model, project_id, model_name))
+    profile = mc.apply_sampling_policy(mc.get_profile(model_name), settings)
+    allowed = profile["allowed_sampling"]
+
+    if profile["is_image"]:
+        gen_config = _image_generation_config(model_name, request, settings)
+    else:
+        gen_config = _text_generation_config(model_name, request, profile, settings)
+
+    thinking_config = _build_thinking_config(
+        model_name, request, prefill_active=prefill_active, settings=settings, resolved=resolved_thinking
+    )
+    if thinking_config:
+        gen_config["thinkingConfig"] = thinking_config
+
+    safety_settings = _generation_safety_settings(profile, model_name)
+
+    variables = {
+        "contents": contents,
+        "model": model_path,
+        "generationConfig": gen_config,
+        "safetySettings": safety_settings,
+    }
+
+    if system_text and (not profile["is_image"] or settings.get("image_system_instruction", False)):
+        variables["systemInstruction"] = {"parts": [{"text": system_text}]}
+
+    if request.stop and "stop_sequences" in allowed:
+        # 与 Express 通道（generation_config）同口径：stop=[""]/["a",""] 里的空串
+        # 对 Gemini 是非法入参，成员级过滤后非空才下发，避免两通道行为分叉。
+        if isinstance(request.stop, str):
+            gen_config["stopSequences"] = [request.stop]
+        else:
+            seqs = [s for s in request.stop if s]
+            if seqs:
+                gen_config["stopSequences"] = seqs
+
+    # Live batchGraphql verification shows that custom functionDeclarations and
+    # googleSearch are each supported, but mixing them in one request is rejected:
+    # "Multiple tools are supported only when they are all search tools." Choose a
+    # single upstream mode deterministically instead of sending a doomed payload.
+    _attach_tools(variables, request, model_name, profile, native_tools, force_search)
 
     return build_graphql_body(project_id, variables)
 

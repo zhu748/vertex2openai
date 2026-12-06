@@ -1,15 +1,16 @@
 """SDK response-to-OpenAI conversion and SSE payload rendering.
 
 Owns tool indices, part/signature topology and prefill adjustment. Upstream
-client selection, network calls and retries remain in api_helpers.
+client selection, network calls and retries remain in upstreams/express_pipeline.py.
 """
 
 import asyncio
 import json
+from dataclasses import dataclass, field
 import math
 import time
 import uuid
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, AsyncIterator, Dict, Iterator, Optional
 
 from google.genai.types import Candidate, Content, GenerateContentResponse, Part, SafetyRating
 
@@ -41,6 +42,7 @@ from thought_signatures import (
     mark_partial_projection,
     thought_signature_extra,
 )
+from logger import log
 
 
 def _nonblank(value: Any) -> bool:
@@ -204,7 +206,114 @@ class ToolCallIndexer:
         return candidate_index in self._seen_tool_calls
 
 
-def _build_chunk_payload(
+@dataclass
+class _PartProjection:
+    """一个候选块里各 Part 投影后的中间结果（工具调用增量、普通 Part 元数据与顺序）。"""
+
+    tool_call_deltas: list = field(default_factory=list)
+    ordinary_metadata: list = field(default_factory=list)
+    part_order: list = field(default_factory=list)
+    partial_projection: bool = False
+    ordinary_signature: Any = None
+    ordinary_signature_kind: Any = None
+    pending_signatures: PendingCallSignatures = field(default_factory=list)
+
+
+def _project_candidate_parts(candidate: Any, indexer: Optional[ToolCallIndexer], output_index: int) -> _PartProjection:
+    """把候选块的 Parts 投影为工具调用增量与普通 Part 元数据，并记录顺序与签名。"""
+    projection = _PartProjection()
+    tool_call_deltas, ordinary_metadata, part_order = projection.tool_call_deltas, projection.ordinary_metadata, projection.part_order
+    for part in candidate.content.parts:
+        fc, sig, fields, omitted = sdk_chat_part(part)
+        projection.partial_projection |= omitted
+        if fc is None:
+            if fields is None:
+                continue
+            kind, text_value = fields
+            metadata = ordinary_part_metadata(kind, text_value, sig, thought=getattr(part, "thought", None) is True)
+            # Restored private text has no upstream Part signature to
+            # replay. Repeating its entire accumulated text in metadata
+            # on every token would make a native stream quadratic.
+            if indexer and not indexer.keep_unsigned_parts and not sig:
+                continue
+            if indexer:
+                ordinary_index = indexer.record_ordinary_part(output_index, metadata)
+            else:
+                ordinary_index = len(ordinary_metadata)
+            part_order.append({"type": "ordinary", "index": ordinary_index})
+            ordinary_metadata.append(metadata)
+            if sig:
+                projection.ordinary_signature = sig
+                projection.ordinary_signature_kind = kind
+            continue
+        arguments = complete_function_arguments(fc)
+        tc_index = (
+            indexer.next_index(output_index, fc.id)
+            if indexer
+            else len(tool_call_deltas)
+        )
+        tc = {
+            "index": tc_index,
+            "id": stage_tool_call_id(projection.pending_signatures, fc, sig, unsigned_follower=tc_index > 0),
+            "type": "function",
+            "function": {
+                "name": fc.name,
+                "arguments": json.dumps(arguments, ensure_ascii=False, allow_nan=False),
+            },
+        }
+        attach_signature_extra(tc, sig)
+        part_order.append({"type": "tool_call", "index": tc_index})
+        if indexer:
+            indexer.record_tool_call(output_index, tc_index)
+        tool_call_deltas.append(tc)
+    return projection
+
+
+def _google_extra(indexer: Optional[ToolCallIndexer], output_index: int, openai_finish_reason: Optional[str],
+                  projection: _PartProjection) -> Optional[dict]:
+    """候选块的 extra_content.google 载荷：Part 拓扑、思考签名与不完整投影标记。"""
+    google_extra: dict = {}
+    if indexer and openai_finish_reason:
+        metadata_to_emit, order_to_emit = indexer.topology(output_index)
+    elif indexer:
+        # A final snapshot preserves ordinary Parts/signatures for clients
+        # which replace extension objects. Per-token cumulative snapshots
+        # turn an otherwise linear stream (and its replay buffer) quadratic.
+        metadata_to_emit, order_to_emit = [], []
+    else:
+        metadata_to_emit, order_to_emit = projection.ordinary_metadata, projection.part_order
+
+    # Emit the complete topology only on the final candidate chunk.
+    cumulative_signature = None
+    cumulative_signature_kind = None
+    for item in reversed(metadata_to_emit):
+        if item.get("thought_signature"):
+            cumulative_signature = item["thought_signature"]
+            cumulative_signature_kind = item.get("kind")
+            break
+    if cumulative_signature:
+        google_extra["thought_signature"] = cumulative_signature
+        google_extra["thought_signature_part"] = cumulative_signature_kind
+    elif projection.ordinary_signature:
+        google_extra.update(
+            (thought_signature_extra(projection.ordinary_signature, projection.ordinary_signature_kind) or {}).get("google", {})
+        )
+    if metadata_to_emit:
+        google_extra["ordinary_parts"] = metadata_to_emit
+    if order_to_emit:
+        google_extra["part_order"] = order_to_emit
+    extra_content: Optional[dict] = {"google": google_extra} if google_extra else None
+    # An empty finish frame can arrive later than the omitted Part. Keep a
+    # byte-free, candidate-local fence in the authoritative final snapshot.
+    if indexer and projection.partial_projection:
+        indexer.partial_projection.add(output_index)
+    if ((not indexer and projection.partial_projection)
+            or (indexer and openai_finish_reason and output_index in indexer.partial_projection)):
+        extra_content = mark_partial_projection(extra_content)
+    return extra_content
+
+
+def build_chunk_payload(
     chunk: Any,
     model_name: str,
     response_id: str,
@@ -217,7 +326,7 @@ def _build_chunk_payload(
     热路径优化：真流式循环里每个 chunk 要做判空、预填充去重再输出，
     旧实现“dict→json.dumps→str→json.loads→dict→改→json.dumps→str”
     往返两次序列化；拆出本函数后判空/去重直接操作 dict，只在最终
-    yield 时序列化一次（convert_chunk_to_openai 保留字符串返回，
+    yield 时经 sse_frame 序列化一次，
     外部调用方与测试脚本行为不变）。
     """
     delta_payload = {}
@@ -240,63 +349,13 @@ def _build_chunk_payload(
 
         # Collect every parallel call and keep signatures on their exact tool-call
         # deltas. Message-level signatures cover ordinary/signature-only Parts.
-        tool_call_deltas = []
-        ordinary_metadata = []
-        part_order = []
-        partial_projection = False
-        ordinary_signature = None
-        ordinary_signature_kind = None
-        if (
-            hasattr(candidate, "content")
-            and hasattr(candidate.content, "parts")
-            and candidate.content.parts
-        ):
-            for part in candidate.content.parts:
-                fc, sig, fields, omitted = sdk_chat_part(part)
-                partial_projection |= omitted
-                if fc is None:
-                    if fields is None:
-                        continue
-                    kind, text_value = fields
-                    metadata = ordinary_part_metadata(kind, text_value, sig, thought=getattr(part, "thought", None) is True)
-                    # Restored private text has no upstream Part signature to
-                    # replay. Repeating its entire accumulated text in metadata
-                    # on every token would make a native stream quadratic.
-                    if indexer and not indexer.keep_unsigned_parts and not sig:
-                        continue
-                    if indexer:
-                        ordinary_index = indexer.record_ordinary_part(
-                            output_index, metadata
-                        )
-                    else:
-                        ordinary_index = len(ordinary_metadata)
-                    part_order.append({"type": "ordinary", "index": ordinary_index})
-                    ordinary_metadata.append(metadata)
-                    if sig:
-                        ordinary_signature = sig
-                        ordinary_signature_kind = kind
-                    continue
-                arguments = complete_function_arguments(fc)
-                tc_index = (
-                    indexer.next_index(output_index, fc.id)
-                    if indexer
-                    else len(tool_call_deltas)
-                )
-                tc = {
-                    "index": tc_index,
-                    "id": stage_tool_call_id(pending_signatures, fc, sig, unsigned_follower=tc_index > 0),
-                    "type": "function",
-                    "function": {
-                        "name": fc.name,
-                        "arguments": json.dumps(arguments, ensure_ascii=False, allow_nan=False),
-                    },
-                }
-                attach_signature_extra(tc, sig)
-                part_order.append({"type": "tool_call", "index": tc_index})
-                if indexer:
-                    indexer.record_tool_call(output_index, tc_index)
-                tool_call_deltas.append(tc)
-
+        projection = (
+            _project_candidate_parts(candidate, indexer, output_index)
+            if (hasattr(candidate, "content") and hasattr(candidate.content, "parts") and candidate.content.parts)
+            else _PartProjection()
+        )
+        tool_call_deltas = projection.tool_call_deltas
+        pending_signatures = projection.pending_signatures
         # Google often emits the functionCall in one chunk and a final STOP in a
         # later empty chunk. Normal completion after any call must remain
         # tool_calls; truncation and filtering
@@ -327,49 +386,9 @@ def _build_chunk_payload(
         elif not reasoning_text and openai_finish_reason is None:
             delta_payload["content"] = ""
 
-        google_extra = {}
-        if indexer and openai_finish_reason:
-            metadata_to_emit, order_to_emit = indexer.topology(output_index)
-        elif indexer:
-            # A final snapshot preserves ordinary Parts/signatures for clients
-            # which replace extension objects. Per-token cumulative snapshots
-            # turn an otherwise linear stream (and its replay buffer) quadratic.
-            metadata_to_emit, order_to_emit = [], []
-        else:
-            metadata_to_emit, order_to_emit = ordinary_metadata, part_order
-
-        # Emit the complete topology only on the final candidate chunk.
-        cumulative_signature = None
-        cumulative_signature_kind = None
-        for item in reversed(metadata_to_emit):
-            if item.get("thought_signature"):
-                cumulative_signature = item["thought_signature"]
-                cumulative_signature_kind = item.get("kind")
-                break
-        if cumulative_signature:
-            google_extra["thought_signature"] = cumulative_signature
-            google_extra["thought_signature_part"] = cumulative_signature_kind
-        elif ordinary_signature:
-            google_extra.update(
-                (
-                    thought_signature_extra(ordinary_signature, ordinary_signature_kind)
-                    or {}
-                ).get("google", {})
-            )
-        if metadata_to_emit:
-            google_extra["ordinary_parts"] = metadata_to_emit
-        if order_to_emit:
-            google_extra["part_order"] = order_to_emit
-        if google_extra:
-            delta_payload["extra_content"] = {"google": google_extra}
-        # An empty finish frame can arrive later than the omitted Part. Keep a
-        # byte-free, candidate-local fence in the authoritative final snapshot.
-        if indexer and partial_projection:
-            indexer.partial_projection.add(output_index)
-        if ((not indexer and partial_projection)
-                or (indexer and openai_finish_reason and output_index in indexer.partial_projection)):
-            delta_payload["extra_content"] = mark_partial_projection(delta_payload.get("extra_content"))
-
+        google_extra = _google_extra(indexer, output_index, openai_finish_reason, projection)
+        if google_extra is not None:
+            delta_payload["extra_content"] = google_extra
     if not delta_payload and openai_finish_reason is None:
         delta_payload["content"] = ""
 
@@ -404,16 +423,9 @@ def _build_chunk_payload(
     return chunk_data
 
 
-def convert_chunk_to_openai(
-    chunk: Any,
-    model_name: str,
-    response_id: str,
-    candidate_index: int = 0,
-    indexer: Optional[ToolCallIndexer] = None,
-    *, created: Optional[int] = None,
-) -> str:
-    """单条 Gemini chunk → OpenAI SSE 帧（对外保持字符串返回，兼容既有调用方）。"""
-    return f"data: {json.dumps(_build_chunk_payload(chunk, model_name, response_id, candidate_index, indexer, created=created), ensure_ascii=False)}\n\n"
+def sse_frame(payload: dict) -> str:
+    """OpenAI chunk 字典 → 一条 SSE 帧（本模块唯一的帧渲染点）。"""
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
 def _large_delta_fields(choice: dict) -> tuple[str, ...]:
@@ -468,20 +480,15 @@ def iter_giant_chunk_payload(chunk_payload: dict) -> Iterator[dict]:
                 yield {**chunk_payload, "choices": [sub_choice]}
 
 
-def split_giant_chunk_payload(chunk_payload: dict) -> list[dict]:
-    """Compatibility list API; the streaming pipeline uses the lazy iterator."""
-    return list(iter_giant_chunk_payload(chunk_payload))
-
-
 def _paced_slices(text: str, starts: range, size: int) -> Iterator[str]:
     return (text[i:i + size] for i in starts)
 
 
-async def _chunk_openai_response_dict_for_sse(
+async def chunk_openai_response_dict_for_sse(
     openai_response_dict: Dict[str, Any],
     response_id_override: Optional[str] = None,
     model_name_override: Optional[str] = None,
-):
+) -> AsyncIterator[str]:
     created_time = openai_response_dict.get("created")
     if created_time is None:
         created_time = int(time.time())
@@ -522,7 +529,7 @@ async def _chunk_openai_response_dict_for_sse(
                 "model": model_name,
                 "choices": [item],
             }
-            return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            return sse_frame(payload)
 
         # A response may legitimately mix thoughts, visible text, tool calls and
         # message-level signature metadata in the same assistant turn. Emit each
@@ -623,7 +630,7 @@ async def _chunk_openai_response_dict_for_sse(
     yield "data: [DONE]\n\n"
 
 
-def _prepend_prefill(openai_dict: Dict[str, Any], prefill_text: str) -> Dict[str, Any]:
+def prepend_prefill(openai_dict: Dict[str, Any], prefill_text: str) -> Dict[str, Any]:
     """把预填充文本拼回到最终输出开头（预填充智能兼容用，带重叠去重）。"""
     if not prefill_text:
         return openai_dict
@@ -639,7 +646,7 @@ def _prepend_prefill(openai_dict: Dict[str, Any], prefill_text: str) -> Dict[str
             )
     except Exception as e:
         # 预填充拼回失败静默丢弃会让「兼容模式突然失效」无从排查。
-        print(f"⚠️ [预填充] 拼回响应失败（{e}），本条按原始输出返回。")
+        log.warn(f"[预填充] 拼回响应失败（{e}），本条按原始输出返回。")
     return openai_dict
 
 
@@ -678,7 +685,7 @@ def _dedup_chunk_payload(
         # 去重器状态一旦异常绝不能停留在未完成态继续吃缓冲：置为 done
         # 强制后续 chunk 原样透传（宁可重复，不可卡死或无界暂存），并
         # 留下可排查的日志。
-        print(f"⚠️ [预填充去重] 处理异常（{e}），后续内容原样透传。")
+        log.warn(f"[预填充去重] 处理异常（{e}），后续内容原样透传。")
         deduper.done = True
         return payload
 
@@ -709,7 +716,7 @@ class ChoicePrefills:
     def _frame(self, index: int, delta: dict) -> str:
         choice = {"index": index, "delta": delta, "finish_reason": None}
         payload = dict(self.envelope, choices=[choice])
-        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        return sse_frame(payload)
 
     def first(self, index: int) -> Optional[str]:
         if index in self._sent:

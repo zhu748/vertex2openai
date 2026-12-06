@@ -1,7 +1,7 @@
 """Keep each genuine empty Cookie thought in its own slot through replay."""
 import base64
 
-from test_req_round15_contracts import chunks
+from sse_payloads import chunks
 from test_schema_contract_fidelity import SchemaRouteHarness
 
 

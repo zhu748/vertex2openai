@@ -117,11 +117,11 @@ class DirectWireParsingTests(unittest.TestCase):
         self.assertEqual(chain.index, 0)
 
     def test_signature_only_native_parts_never_count_as_first_reply(self):
-        self.assertFalse(cookie_transport._event_has_reply(("native_part", {"thoughtSignature": "c2ln"})))
-        self.assertFalse(cookie_transport._event_has_reply(("native_parts", [
+        self.assertFalse(cookie_transport.event_has_reply(("native_part", {"thoughtSignature": "c2ln"})))
+        self.assertFalse(cookie_transport.event_has_reply(("native_parts", [
             {"thoughtSignature": "c2ln"}, {"text": "", "thoughtSignature": "AQI="},
         ])))
-        self.assertFalse(cookie_transport._event_has_reply(("usage", {"totalTokenCount": 10})))
+        self.assertFalse(cookie_transport.event_has_reply(("usage", {"totalTokenCount": 10})))
 
 
 class CookieStreamTests(unittest.IsolatedAsyncioTestCase):
@@ -157,7 +157,7 @@ class CookieStreamTests(unittest.IsolatedAsyncioTestCase):
         @asynccontextmanager
         async def opened(*args, **kwargs):
             yield client
-        for module in (cookie_delivery, cookie_proxy, cookie_native):
+        for module in (cookie_delivery, cookie_native):
             patch = mock.patch.object(module, "open_upstream_client", opened)
             patch.start()
             self.addCleanup(patch.stop)

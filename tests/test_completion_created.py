@@ -5,12 +5,13 @@ from unittest import mock
 
 from google.genai import types
 
-from test_req_round15_contracts import Round15Harness, chunks, request, response
+from response_harness import DualChannelHarness, request, response
+from sse_payloads import chunks
 from upstreams import cookie_delivery
 from upstreams.cookie_response import iter_openai_content_chunks
 
 
-class CompletionCreatedTests(Round15Harness):
+class CompletionCreatedTests(DualChannelHarness):
     def assert_envelope(self, body, *, tools=True):
         frames = chunks(body)
         self.assertTrue(body.endswith("data: [DONE]\n\n"))
@@ -78,7 +79,7 @@ class CompletionCreatedTests(Round15Harness):
         req.model = "gemini-3.1-flash-image"
         unused_events = mock.AsyncMock(side_effect=AssertionError("unexpected text transport"))
         with mock.patch("time.time", side_effect=itertools.count(1_700_000_000)), \
-             mock.patch.object(cookie_delivery, "_collect_full_response", mock.AsyncMock(return_value=collected)):
+             mock.patch.object(cookie_delivery, "collect_full_response", mock.AsyncMock(return_value=collected)):
             _, body = await self.cookie(req, unused_events, settings={"fake_streaming": False})
         self.assert_envelope(body, tools=False)
         pieces = [c["delta"]["content"] for f in chunks(body) for c in f["choices"] if "content" in c["delta"]]

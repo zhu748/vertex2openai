@@ -78,7 +78,7 @@ class ExpressRetryAdvisories(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(channel_dispatch, "request_timeout_seconds", return_value=10))
         self.enterContext(patch.object(translated_catalog, "available_models", return_value=["gemini-3.6-flash"]))
         self.enterContext(patch.object(channel_dispatch.app_state, "is_web_proxy_enabled", return_value=False))
-        self.enterContext(patch.object(channel_dispatch, "_other_channel", return_value=None))
+        self.enterContext(patch.object(channel_dispatch, "other_channel", return_value=None))
         exc = RuntimeError("original quota window")
         exc.code, exc.response = 429, httpx.Response(429, headers={"retry-after": "45"})
         answer = types.GenerateContentResponse(candidates=[types.Candidate(
@@ -124,10 +124,10 @@ class ExpressRetryAdvisories(unittest.IsolatedAsyncioTestCase):
                 with (patch.object(sdk.app_state, "get_setting", side_effect=lambda k, d=None:
                               fake if k == "fake_streaming" else base(k, d)),
                       patch.object(sdk, "get_retry_settings", return_value=(1, 0, 0)),
-                      patch.object(channel_dispatch, "_other_channel", return_value="cookie"),
+                      patch.object(channel_dispatch, "other_channel", return_value="cookie"),
                       patch.object(channel_dispatch, "_invoke_channel", new=AsyncMock()) as alt,
                       patch.object(channel_dispatch.express_upstream, "chat_completions", produce)):
-                    result = await channel_dispatch._dispatch_upstream(model, req)
+                    result = await channel_dispatch.dispatch_upstream(model, req)
                     try:
                         async with asyncio.timeout(1):
                             frames = "".join([f async for f in result.body_iterator])

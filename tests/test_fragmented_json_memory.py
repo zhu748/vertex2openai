@@ -34,7 +34,7 @@ class FragmentedJSONTests(unittest.IsolatedAsyncioTestCase):
                 try:
                     if native:
                         offset = 0
-                        async for part in native_passthrough._native_json_chunks(source):
+                        async for part in native_passthrough.native_json_chunks(source):
                             self.assertTrue(wire.startswith(part, offset))
                             offset += len(part)
                         self.assertEqual(offset, len(wire))
@@ -57,6 +57,6 @@ class FragmentedJSONTests(unittest.IsolatedAsyncioTestCase):
         for tail in (b',{"x":nope}]', b',{"x":', b',]', b'] extra'):
             wire = b'[' + completed + tail
             with self.subTest(tail=tail), self.assertRaises(IncompleteResponseError) as caught:
-                async for _ in native_passthrough._native_json_chunks(Fragments(wire, 7)):
+                async for _ in native_passthrough.native_json_chunks(Fragments(wire, 7)):
                     pass
             self.assertEqual(caught.exception.code, 502)

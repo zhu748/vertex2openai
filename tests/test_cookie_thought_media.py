@@ -10,7 +10,8 @@ import httpx
 from main import app
 from runtime_state import app_state
 from test_cookie_tool_stream import RECORD, wire
-from test_req_round15_contracts import Round15Harness, chunks
+from response_harness import DualChannelHarness
+from sse_payloads import chunks
 from upstreams import cookie_delivery, cookie_native
 
 
@@ -26,7 +27,7 @@ PARTS = [{"text": "before"}, THOUGHT_IMAGE, THOUGHT_FILE, {"text": "hidden text"
          {"text": "after"}, VISIBLE]
 
 
-class CookieThoughtMediaTests(Round15Harness):
+class CookieThoughtMediaTests(DualChannelHarness):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.raw = wire(*PARTS, finish="STOP")

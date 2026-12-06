@@ -5,7 +5,7 @@ from message_processing import process_gemini_response_to_openai_dict
 from models import OpenAIMessage
 from test_assistant_refusal_history import HistoryWireHarness, MODEL
 from tool_history import gemini_history_order
-from test_req_round15_contracts import response
+from response_harness import response
 from test_tool_roundtrip_audit import wire_response
 from upstreams.cookie_response import extract_events, openai_tool_call
 

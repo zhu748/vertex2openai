@@ -9,13 +9,13 @@ from google.genai import types
 from models import OpenAIRequest
 from request_validation import validate_openai_request
 from schema_validation import SchemaValidationError
-from test_req_round15_contracts import Round15Harness, response
+from response_harness import DualChannelHarness, response
 from upstreams import cookie_delivery, cookie_proxy
 
 MODEL = "gemini-2.5-flash"
 
 
-class HistoryWireHarness(Round15Harness):
+class HistoryWireHarness(DualChannelHarness):
     async def capture_history(self, messages, adapter, **fields):
         req = OpenAIRequest(model=MODEL, messages=messages, **fields)
         if adapter == "express":

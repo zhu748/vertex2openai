@@ -27,6 +27,7 @@ from proxy_resolver import validate_proxy_uri
 from proxy_config import ProxyFormatError, parse_proxy_list
 from credential_repository import CookieAccountConflictError, CredentialRevisionConflictError
 from runtime_state import app_state
+from logger import log
 
 
 router = APIRouter()
@@ -240,7 +241,7 @@ async def reveal_cookie_account(body: RevealBody, request: Request, _auth: bool 
     admin_password = resolve_admin_password()
     if not admin_password or not constant_time_equal(body.password, admin_password):
         record_login_failure(ip)
-        print(f"🔔 [审计] Cookie reveal 二次口令验证失败：账号 {account_id or '未指定'}，来自 {ip}。")
+        log.info(f"[审计] Cookie reveal 二次口令验证失败：账号 {account_id or '未指定'}，来自 {ip}。")
         return JSONResponse(status_code=403, content={"error": "控制台口令验证失败，无法读取 Cookie。"},
                             headers=headers)
     clear_login_failure(ip)
@@ -249,7 +250,7 @@ async def reveal_cookie_account(body: RevealBody, request: Request, _auth: bool 
     record = next((rec for rec in app_state.get_cookie_accounts() if rec["id"] == account_id), None)
     if record is None:
         return JSONResponse(status_code=404, content={"error": "Cookie 账号不存在或已删除。"}, headers=headers)
-    print(f"🔔 [审计] Cookie reveal：账号 {record['id']} 的 Cookie 明文由 {ip} 读取。")
+    log.info(f"[审计] Cookie reveal：账号 {record['id']} 的 Cookie 明文由 {ip} 读取。")
     return JSONResponse(content={"id": record["id"], "cookie": record["cookie"]}, headers=headers)
 
 

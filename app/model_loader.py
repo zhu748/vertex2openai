@@ -11,7 +11,9 @@ from proxy_failover import ProxyChain
 from express_fingerprint import build_direct_headers
 from http_io import read_limited_bytes
 from proxy_tls import build_httpx_proxy
+from capability_overrides import set_override_source
 from retry_policy import retry_after_seconds
+from logger import log
 
 class ModelCategory(TypedDict):
     label: str
@@ -191,16 +193,6 @@ def _merge_models_config(remote: ModelCatalog, local: ModelCatalog) -> ModelCata
     return merged
 
 
-def get_cached_model_capability_override(model_name: str) -> Optional[dict[str, Any]]:
-    key = (model_name or "").strip().lower()
-    if not key:
-        return None
-    catalog = _model_cache if _model_cache is not None else _load_local_models_config()
-    overrides = catalog.get("capability_overrides", {})
-    capabilities = overrides.get(key)
-    return dict(capabilities) if isinstance(capabilities, dict) else None
-
-
 def _load_local_models_config() -> ModelCatalog:
     for local_file in dict.fromkeys(_LOCAL_MODEL_FILE_CANDIDATES):
         try:
@@ -209,13 +201,13 @@ def _load_local_models_config() -> ModelCatalog:
             data = json.loads(local_file.read_text(encoding="utf-8"))
             normalized = _normalize_models_config(data)
             if normalized and normalized["models"]:
-                print(f"📦 [模型配置] 已使用本地模型配置文件：{local_file}。")
+                log.info(f"[模型配置] 已使用本地模型配置文件：{local_file}。")
                 return normalized
-            print(f"⚠️ [模型配置] 本地模型配置为空或结构无效，尝试下一份：{local_file}。")
+            log.warn(f"[模型配置] 本地模型配置为空或结构无效，尝试下一份：{local_file}。")
         except Exception as exc:
-            print(f"⚠️ [模型配置] 读取本地模型配置失败，尝试下一份 {local_file}：{exc}")
+            log.warn(f"[模型配置] 读取本地模型配置失败，尝试下一份 {local_file}：{exc}")
     searched = ", ".join(str(path) for path in _LOCAL_MODEL_FILE_CANDIDATES)
-    print(f"❌ [模型配置] 没有可用的本地 vertexModels.json，已检查：{searched}")
+    log.error(f"[模型配置] 没有可用的本地 vertexModels.json，已检查：{searched}")
     return {"models": []}
 
 
@@ -304,7 +296,7 @@ async def fetch_and_parse_models_config() -> ModelCatalog | None:
     for index, url in enumerate(_model_sources(), start=1):
         if not _source_ready(url, time.monotonic()):
             continue
-        print(f"🌐 [模型配置] 正在获取远程模型配置（第 {index} 个地址）：{url}")
+        log.info(f"[模型配置] 正在获取远程模型配置（第 {index} 个地址）：{url}")
         try:
             async def fetch(raw, resolved, url=url):  # B023：默认参数绑定循环变量（同迭代调用，防延迟绑定回归）
                 options = dict(client_args)
@@ -316,21 +308,33 @@ async def fetch_and_parse_models_config() -> ModelCatalog | None:
             if normalized and normalized["models"]:
                 merged = _merge_models_config(normalized, _load_local_models_config())
                 category_count = len(merged.get("categories", []))
-                print(f"✅ [模型配置] 远程模型配置加载成功，合并后共 {len(merged['models'])} 个模型和 "
+                log.info(f"[模型配置] 远程模型配置加载成功，合并后共 {len(merged['models'])} 个模型和 "
                       f"{category_count} 个分类。")
                 return merged
-            print(f"⚠️ [模型配置] 远程模型配置为空或结构无效，准备尝试下一个地址：{url}")
+            log.warn(f"[模型配置] 远程模型配置为空或结构无效，准备尝试下一个地址：{url}")
         except (httpx.HTTPStatusError, _SourceDeferred) as exc:
             detail = str(exc) if isinstance(exc, _SourceDeferred) else f"HTTP {exc.response.status_code}"
-            print(f"⚠️ [模型配置] 远程模型配置地址返回 {detail}，准备尝试下一个地址：{url}")
+            log.warn(f"[模型配置] 远程模型配置地址返回 {detail}，准备尝试下一个地址：{url}")
         except httpx.RequestError as exc:
-            print(f"⚠️ [模型配置] 获取远程模型配置失败，准备尝试下一个地址。网络错误：{exc}")
+            log.warn(f"[模型配置] 获取远程模型配置失败，准备尝试下一个地址。网络错误：{exc}")
         except json.JSONDecodeError as exc:
-            print(f"⚠️ [模型配置] 远程模型配置不是有效 JSON，准备尝试下一个地址。解析错误：{exc}")
+            log.warn(f"[模型配置] 远程模型配置不是有效 JSON，准备尝试下一个地址。解析错误：{exc}")
         except Exception as exc:
-            print(f"⚠️ [模型配置] 加载远程模型配置时出现异常，准备尝试下一个地址：{exc}")
-    print("⚠️ [模型配置] 所有远程地址都不可用，保留当前模型缓存。")
+            log.warn(f"[模型配置] 加载远程模型配置时出现异常，准备尝试下一个地址：{exc}")
+    log.warn("[模型配置] 所有远程地址都不可用，保留当前模型缓存。")
     return None
+
+
+
+def _current_capability_overrides() -> dict[str, dict[str, Any]]:
+    """供 model_capabilities 取按模型能力覆盖：清单已装载读缓存，否则读本地清单。"""
+    catalog = _model_cache if _model_cache is not None else _load_local_models_config()
+    overrides = catalog.get("capability_overrides", {})
+    return overrides if isinstance(overrides, dict) else {}
+
+
+# 两个模块互不导入，经 capability_overrides 的来源登记衔接（避免循环依赖）。
+set_override_source(_current_capability_overrides)
 
 
 async def get_models_config() -> ModelCatalog:
@@ -339,7 +343,7 @@ async def get_models_config() -> ModelCatalog:
         return _model_cache
     async with _cache_lock:
         if _model_cache is None:
-            print("📦 [模型配置] 缓存为空，正在初始化模型列表。")
+            log.info("[模型配置] 缓存为空，正在初始化模型列表。")
             _model_cache = _load_local_models_config()
     return _model_cache
 
@@ -355,11 +359,11 @@ async def refresh_models_config_cache() -> bool:
     async with _cache_lock:
         if not _refresh_due():
             return bool(_model_cache)
-        print("🔄 [模型配置] 正在刷新模型配置缓存。")
+        log.info("[模型配置] 正在刷新模型配置缓存。")
         try:
             new_config = await fetch_and_parse_models_config()
         except Exception as exc:
-            print(f"⚠️ [模型配置] 刷新失败，保留当前缓存：{type(exc).__name__}: {exc}")
+            log.warn(f"[模型配置] 刷新失败，保留当前缓存：{type(exc).__name__}: {exc}")
             new_config = None
         ok = bool(new_config and new_config.get("models"))
         _next_refresh_allowed = time.monotonic() + (3600 if ok else 300)
@@ -368,9 +372,9 @@ async def refresh_models_config_cache() -> bool:
                 _model_cache = new_config
                 from model_capabilities import clear_profile_cache
                 clear_profile_cache()
-            print("✅ [模型配置] 模型配置缓存刷新成功。")
+            log.info("[模型配置] 模型配置缓存刷新成功。")
             return True
-        print("❌ [模型配置] 模型配置缓存刷新失败。")
+        log.error("[模型配置] 模型配置缓存刷新失败。")
         return False
 
 

@@ -18,7 +18,7 @@ from resumable import ResumableStore
 from routes import chat_api, claude_api
 from test_parallel_tool_controls import _request
 from asgi_peer import Peer, joined_body
-from test_req_round15_contracts import chunks
+from sse_payloads import chunks
 from test_schema_contract_fidelity import SchemaRouteHarness
 from upstreams import cookie_delivery, express_pipeline, express_sdk
 

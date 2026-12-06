@@ -56,7 +56,7 @@ class SdkLabelSnapshotTests(SchemaRouteHarness):
 
         pool, closer = pools.SdkClientPool(), pools._GracefulCloser()
         with patch.object(labels, "app_state", state), patch.object(pools, "express_sdk_pool", pool), \
-             patch.object(pools, "_closer", closer), patch.object(pools.genai, "Client", side_effect=client) as made, \
+             patch.object(pools, "closer", closer), patch.object(pools.genai, "Client", side_effect=client) as made, \
              patch.object(pools, "get_http_options", side_effect=edit_before_build), \
              patch.object(express_sdk, "get_pooled_express_client", pools.get_pooled_express_client):
             try:

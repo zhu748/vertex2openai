@@ -29,7 +29,8 @@ from response_validation import IncompleteResponseError
 from runtime_state import app_state
 from schema_validation import SchemaValidationError
 from upstream_errors import extract_upstream_error
-from upstreams import cookie_native, cookie_proxy, cookie_request, cookie_transport
+from upstreams import cookie_native, cookie_request, cookie_transport
+from upstreams import cookie_delivery
 from upstreams import native_passthrough
 
 
@@ -228,7 +229,7 @@ class CookieMediaFallbackTests(unittest.IsolatedAsyncioTestCase):
                 yield httpx.Response(200, json={"results": [{"data": {"candidates": [
                     {"content": {"parts": [{"text": "done"}]}, "finishReason": "STOP"}]}}]})
 
-        cache = cookie_proxy._RequestBodyCache("project", MODEL, request, prefill_active=False, force_search=False)
+        cache = cookie_delivery.RequestBodyCache("project", MODEL, request, prefill_active=False, force_search=False)
         body = await cache.get(True)
         events = [event async for event in cookie_transport.stream_events(
             SimpleNamespace(stream=stream), {}, body, fallback_body=cache.degraded, model=MODEL)]
@@ -333,7 +334,7 @@ class ResponseBudgetTests(unittest.IsolatedAsyncioTestCase):
                 lambda request: httpx.Response(200, stream=body))) as client:
             with mock.patch.object(http_io, "MAX_UPSTREAM_RESPONSE_BYTES", 15):
                 with self.assertRaises(IncompleteResponseError):
-                    await native_passthrough._passthrough_once(client, "key", MODEL, "generateContent", "", b"{}", stream=False)
+                    await native_passthrough.passthrough_once(client, "key", MODEL, "generateContent", "", b"{}", stream=False)
         self.assertTrue(body.closed)
         self.assertEqual(body.reads, 2)
 

@@ -1,6 +1,7 @@
 import io, tracemalloc
+from pathlib import Path
 from sys import path
-path.insert(0, "/home/z/my-project/vertex2openai/app")
+path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 from json_encoding import iter_json_bytes
 
 part = {"image": "A" * (8 * 1024 * 1024)}

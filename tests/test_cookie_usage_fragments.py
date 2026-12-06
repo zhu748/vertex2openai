@@ -12,7 +12,8 @@ from request_tracking import request_registry
 from response_validation import IncompleteResponseError
 from resumable import ResumableStore
 from routes import chat_api
-from test_req_round15_contracts import MODEL, Round15Harness, chunks, request
+from response_harness import MODEL, DualChannelHarness, request
+from sse_payloads import chunks
 from test_schema_contract_fidelity import SchemaRouteHarness
 from upstreams import cookie_delivery as delivery
 from upstreams import cookie_proxy
@@ -20,7 +21,7 @@ from upstreams.cookie_response import extract_events
 from usage import estimate_token_count, estimate_usage
 
 
-class CookieUsageFragmentsTests(Round15Harness):
+class CookieUsageFragmentsTests(DualChannelHarness):
     @staticmethod
     def provider_wire(parts, usage_meta):
         data = {"candidates": [{"content": {"parts": parts}, "finishReason": "STOP"}]}

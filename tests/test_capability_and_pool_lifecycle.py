@@ -29,12 +29,13 @@ from proxy_resolver import ProxyUsage, current_proxy_usage
 from request_validation import validate_openai_request
 from response_validation import IncompleteResponseError
 from routes import chat_api, settings_api
+import channel_dispatch
 from runtime_state import AppState, SettingsConflictError
 from schema_validation import SchemaValidationError
 from upstreams.cookie_native import native_request_to_variables
 from upstreams.cookie_request import _convert_messages_to_contents, build_request_body
 from upstreams.cookie_response import extract_events
-from upstreams.express_response import ToolCallIndexer, _build_chunk_payload
+from upstreams.express_response import ToolCallIndexer, build_chunk_payload
 
 
 def request(**kwargs):
@@ -84,7 +85,7 @@ class ImageReplayTests(unittest.TestCase):
         indexer = ToolCallIndexer()
         message = {"role": "assistant", "content": ""}
         for i, part in enumerate(self.parts):
-            delta = _build_chunk_payload(self.response([part], "STOP" if i == 4 else None),
+            delta = build_chunk_payload(self.response([part], "STOP" if i == 4 else None),
                                          "gemini-2.5-flash", "response", indexer=indexer)["choices"][0]["delta"]
             message["content"] += delta.get("content", "")
             if "extra_content" in delta:
@@ -156,8 +157,8 @@ class CapabilityTests(unittest.TestCase):
                 obj = request(**kwargs)
                 self.assertTrue(cookie_feature_error(obj, structured_output=True))
                 with mock.patch.object(chat_api.app_state, "get_setting", return_value=True):
-                    self.assertTrue(chat_api._structured_locks_express(obj))
-                    self.assertIsNone(chat_api._other_channel(SimpleNamespace(), "express", obj))
+                    self.assertTrue(channel_dispatch.structured_locks_express(obj))
+                    self.assertIsNone(channel_dispatch.other_channel(SimpleNamespace(), "express", obj))
                 with self.assertRaises(SchemaValidationError):
                     build_request_body("p", obj.model, obj)
 
@@ -275,7 +276,7 @@ class PoolRetirementTests(unittest.IsolatedAsyncioTestCase):
             client = SimpleNamespace(aclose=mock.AsyncMock())
             made.append(client)
             return client
-        with mock.patch.object(client_pool, "_closer", closer), mock.patch.object(client_pool, "_direct_signature", side_effect=lambda uri: (uri,)):
+        with mock.patch.object(client_pool, "closer", closer), mock.patch.object(client_pool, "_direct_signature", side_effect=lambda uri: (uri,)):
             for i in range(400):
                 pool.get(factory, str(i))
                 await asyncio.sleep(0)
@@ -292,7 +293,7 @@ class PoolRetirementTests(unittest.IsolatedAsyncioTestCase):
         usage = ProxyUsage()
         token = current_proxy_usage.set(usage)
         try:
-            with mock.patch.object(client_pool, "_closer", closer), mock.patch.object(client_pool, "_GRACE_CLOSE_SECONDS", 0.005), mock.patch.object(client_pool, "_direct_signature", side_effect=lambda uri: (uri,)):
+            with mock.patch.object(client_pool, "closer", closer), mock.patch.object(client_pool, "_GRACE_CLOSE_SECONDS", 0.005), mock.patch.object(client_pool, "_direct_signature", side_effect=lambda uri: (uri,)):
                 first = pool.get(lambda: SimpleNamespace(aclose=mock.AsyncMock()), "one")
                 pool.get(lambda: SimpleNamespace(aclose=mock.AsyncMock()), "two")
                 await asyncio.sleep(0.025)
@@ -311,7 +312,7 @@ class PoolRetirementTests(unittest.IsolatedAsyncioTestCase):
         closer = client_pool._GracefulCloser()
         pool = impersonate._UpstreamClientPool()
         client = SimpleNamespace(aclose=mock.AsyncMock())
-        with mock.patch.object(client_pool, "_closer", closer), mock.patch.object(impersonate, "_closer", closer), \
+        with mock.patch.object(client_pool, "closer", closer), mock.patch.object(impersonate, "closer", closer), \
                 mock.patch.object(impersonate, "_upstream_client_pool", pool), \
                 mock.patch.object(impersonate, "_create_upstream_client", return_value=client):
             context = impersonate.open_upstream_client({})

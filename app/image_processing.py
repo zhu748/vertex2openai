@@ -11,6 +11,7 @@ from image_client_pool import ImageClientPool
 from media_tasks import check_media_budget
 from proxy_tls import build_httpx_proxy
 from runtime_state import app_state, get_effective_proxy_urls
+from logger import log
 
 try:
     from PIL import Image, ImageOps
@@ -147,7 +148,7 @@ def optimize_image_bytes(
         # PIL 自身的像素炸弹拦截：同样拒绝而非回传（belt and suspenders）。
         raise ValueError(f"输入图片像素数超过 PIL 安全上限：{e}") from e  # B904
     except Exception as e:
-        print(f"⚠️ [图片处理] 输入图片压缩失败，已回退为原图传输：{e}")
+        log.warn(f"[图片处理] 输入图片压缩失败，已回退为原图传输：{e}")
         return image_data, original_mime
 
 
@@ -262,7 +263,7 @@ def fetch_remote_image(url: str, timeout: float = 10.0) -> Optional[Tuple[bytes,
     try:
         return chain.run_sync(lambda raw, resolved: _fetch_remote_image_once(url, timeout, resolved, deadline=deadline))
     except Exception as exc:
-        print(f"⚠️ [图片处理] 获取远程图片失败：{type(exc).__name__}")
+        log.warn(f"[图片处理] 获取远程图片失败：{type(exc).__name__}")
         return None
 
 

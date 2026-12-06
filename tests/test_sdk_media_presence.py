@@ -9,9 +9,10 @@ from google.genai import types
 from first_reply import FirstReplyGuard, FirstReplyTimeout, sdk_has_reply
 from message_processing import process_gemini_response_to_openai_dict
 from test_empty_signed_cookie_parts import INPUT, MODEL, assistant, signed_shape
-from test_req_round15_contracts import Round15Harness, chunks, content, request, response
+from response_harness import DualChannelHarness, request, response
+from sse_payloads import chunks, content
 from test_schema_contract_fidelity import SchemaRouteHarness
-from upstreams.express_response import _build_chunk_payload, is_gemini_response_valid
+from upstreams.express_response import build_chunk_payload, is_gemini_response_valid
 
 
 EMPTY = (types.Part(inline_data=types.Blob(mime_type="image/png")),
@@ -20,7 +21,7 @@ EMPTY = (types.Part(inline_data=types.Blob(mime_type="image/png")),
          types.Part(file_data=types.FileData(mime_type="image/png", file_uri=" \t")))
 
 
-class SDKMediaPresence(Round15Harness):
+class SDKMediaPresence(DualChannelHarness):
     async def test_empty_containers_never_win_first_reply_or_invent_content(self):
         for part in EMPTY:
             self.assertFalse(sdk_has_reply(response(part)))
@@ -65,7 +66,7 @@ class SDKMediaPresence(Round15Harness):
             self.assertTrue(sdk_has_reply(src))
             self.assertTrue(is_gemini_response_valid(src))
             msg = process_gemini_response_to_openai_dict(src, "model")["choices"][0]["message"]
-            delta = _build_chunk_payload(src, "model", "id")["choices"][0]["delta"]
+            delta = build_chunk_payload(src, "model", "id")["choices"][0]["delta"]
             for rendered in (msg, delta):
                 self.assertEqual(rendered["content"], expected)
                 parts = rendered["extra_content"]["google"]["ordinary_parts"]

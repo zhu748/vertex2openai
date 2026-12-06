@@ -54,7 +54,7 @@ class NativeCandidateDeadlineTests(unittest.IsolatedAsyncioTestCase):
              patch.object(native, "_wait_for_retry", new=AsyncMock(return_value=True)), \
              patch.object(native, "ProxyChain", side_effect=lambda _: ProxyChain(candidates=["", ""])), \
              patch.object(native.passthrough_client_pool, "get", return_value=client):
-            response = await native._passthrough_request_impl(
+            response = await native.passthrough_request_impl(
                 request, "gemini-test", "streamGenerateContent", "alt=" + framing, b"{}")
             if hasattr(response, "body_iterator"):
                 try:

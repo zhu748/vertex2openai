@@ -117,7 +117,7 @@ class BufferAbsoluteDeadlineTests(unittest.IsolatedAsyncioTestCase):
             if req.stream:
                 return ManagedStreamingResponse(events(), cleanup=close)
             return JSONResponse({"answer": "too late"})
-        with patch.object(chat_api, "_call_upstream", side_effect=upstream):
+        with patch.object(chat_api, "call_upstream", side_effect=upstream):
             for stream in (False, True):
                 response = await client.post("/v1/chat/completions", json={
                     "model": "gemini-test", "stream": stream, "messages": []})
@@ -144,9 +144,9 @@ class BufferAbsoluteDeadlineTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(gemini_native, "resumable_enabled", return_value=True))
         self.enterContext(patch.object(chat_api, "resumable_enabled", return_value=True))
         for route, dispatch, path, body in (
-                (chat_api, "_call_upstream", "/v1/chat/completions",
+                (chat_api, "call_upstream", "/v1/chat/completions",
                  {"model": "gemini-test", "stream": True, "messages": []}),
-                (native_passthrough, "_passthrough_request", "/v1beta/models/gemini-test:streamGenerateContent?alt=sse",
+                (native_passthrough, "passthrough_request", "/v1beta/models/gemini-test:streamGenerateContent?alt=sse",
                  {"contents": []})):
             started = asyncio.Event()
             async def prepare(*args):
@@ -178,9 +178,9 @@ class BufferAbsoluteDeadlineTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(gemini_native, "resumable_enabled", return_value=True))
         self.enterContext(patch.object(chat_api, "resumable_enabled", return_value=True))
         for route, dispatch, path, body in (
-                (chat_api, "_call_upstream", "/v1/chat/completions",
+                (chat_api, "call_upstream", "/v1/chat/completions",
                  {"model": "gemini-test", "stream": True, "messages": []}),
-                (native_passthrough, "_passthrough_request", "/v1beta/models/gemini-test:streamGenerateContent?alt=sse",
+                (native_passthrough, "passthrough_request", "/v1beta/models/gemini-test:streamGenerateContent?alt=sse",
                  {"contents": []})):
             for late, returned in ((False, False), (False, True), (True, False), (True, True)):
                 async def prepare(*args):
