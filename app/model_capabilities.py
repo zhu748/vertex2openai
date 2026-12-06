@@ -674,9 +674,9 @@ def resolve_image_size(model_name: str, request: Any, settings: Dict[str, Any]) 
     OpenAI size 参数（仅 ≥2048/≤640 的明确档位意图）> 控制台设置 > 1K。
     """
     prof = get_profile(model_name)
-    if not prof["is_image"]:
+    # A catalog can identify a new image model before its size whitelist is known.
+    if not prof["is_image"] or not (sizes := prof.get("image_sizes")):
         return None
-    sizes = prof["image_sizes"]
     settings = settings or {}
     raw = _extra(request, "image_size")
     if not raw:
@@ -770,7 +770,7 @@ def validate_aspect_ratio(model_name: str, ar: Optional[str]) -> Optional[str]:
     if not prof["is_image"]:
         return None
     norm = str(ar).replace("：", ":").strip()
-    return norm if norm in prof["image_aspect_ratios"] else None
+    return norm if norm in prof.get("image_aspect_ratios", ()) else None
 
 
 def clamp_max_output_tokens(model_name: str, max_tokens: Any, is_real_stream: bool) -> Optional[int]:

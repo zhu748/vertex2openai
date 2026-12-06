@@ -26,7 +26,9 @@ def preview_proxy_import(text, *, default_scheme="socks5", existing=()):
     size = len(text) if type(text) is str and text.isascii() else len(text.encode("utf-8"))
     if size > MAX_IMPORT_BYTES:
         raise ProxyFormatError("导入内容不能超过 256 KiB。")
-    if not text.strip():
+    if type(text) is str:
+        stripped = text.strip()
+    if not (stripped if type(text) is str else text.strip()):
         raise ProxyFormatError("请先粘贴代理地址。")
 
     def load_json(value):
@@ -53,8 +55,10 @@ def preview_proxy_import(text, *, default_scheme="socks5", existing=()):
         else:
             yield source, value
 
-    stripped = text.strip()
+    if type(text) is not str:  # Keep both original calls and their lifetimes for non-builtin sources.
+        stripped = text.strip()
     entries = []
+    mixed_lines = None
     if stripped.startswith("[") and not re.match(r"^\[[0-9a-fA-F:]+\]:", stripped):
         values = load_json(stripped)
         entries = ((f"JSON 第 {index + 1} 项", value) for index, value in enumerate(values))
@@ -63,15 +67,23 @@ def preview_proxy_import(text, *, default_scheme="socks5", existing=()):
         try:
             value = load_json(stripped)
         except ProxyFormatError:
-            if len(stripped.splitlines()) == 1 or not stripped.splitlines()[0].rstrip().endswith("}"):
+            if type(text) is str:
+                mixed_lines = stripped.splitlines()
+                if len(mixed_lines) == 1 or not mixed_lines[0].rstrip().endswith("}"):
+                    del mixed_lines
+                    raise
+                if stripped is not text:
+                    mixed_lines = None  # Source row numbers must use the untrimmed input.
+            elif len(stripped.splitlines()) == 1 or not stripped.splitlines()[0].rstrip().endswith("}"):
                 raise
         else:
             entries = [("JSON", value)]
     if not entries:
         entries = ((f"第 {line_number} 行" + (f" · 第 {i + 1} 项" if len(parts) > 1 else ""), item)
-                   for line_number, line in enumerate(text.splitlines(), 1) if line.strip()
+                   for line_number, line in enumerate(text.splitlines() if mixed_lines is None else mixed_lines, 1) if line.strip()
                    for parts in [re.split(r",\s*(?=[a-zA-Z][a-zA-Z0-9+.-]*://|turns?:)", line.strip(), flags=re.I)]
                    for i, item in enumerate(parts))
+        del mixed_lines
 
     saved = set()
     for value in existing:

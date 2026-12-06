@@ -2542,8 +2542,11 @@
     });
     if (tab === 'params' && sub) window.setParamsSub(sub, true);
     else if (tab === 'logs' && sub) window.setLogsSub(sub, true);
-    else if (tab === 'channel' && sub) window.setChannelSub(sub, true);
-    updateView();
+    else {
+      // Params and Logs already update the view in their subtab setters.
+      if (tab === 'channel' && sub) window.setChannelSub(sub, true);
+      updateView();
+    }
     if (!skipUrl) syncUrlHash();
     if (tab === 'overview' && overviewDirty && lastStatsPayload) {
       renderOverview(lastStatsPayload);

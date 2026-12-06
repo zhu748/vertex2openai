@@ -140,11 +140,15 @@ def _configure_images(config: dict, request: OpenAIRequest, settings: dict, prof
         )
         config["media_resolution"] = types.MediaResolution.MEDIA_RESOLUTION_HIGH
 
-    image_options = {"image_size": mc.resolve_image_size(request.model, request, settings)}
+    image_options = {}
+    image_size = mc.resolve_image_size(request.model, request, settings)
+    if image_size:
+        image_options["image_size"] = image_size
     aspect_ratio = mc.resolve_aspect_ratio(request.model, request, settings)
     if aspect_ratio:
         image_options["aspect_ratio"] = aspect_ratio
-    config["image_config"] = types.ImageConfig(**image_options)
+    if image_options:
+        config["image_config"] = types.ImageConfig(**image_options)
     for key in ("response_mime_type", "response_schema", "response_logprobs", "logprobs"):
         config.pop(key, None)
 
