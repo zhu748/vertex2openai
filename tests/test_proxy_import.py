@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 import threading
 import tracemalloc
 from types import SimpleNamespace
@@ -43,6 +44,43 @@ class ImportPreviewTests(unittest.TestCase):
             if not tracing:
                 tracemalloc.stop()
 
+    def test_mixed_import_splits_untrimmed_input_only_once_and_preserves_positions(self):
+        node = '{"urls":"turn:first.example:3478"}'
+        body = node + "\u2028\r\nsocks5://second.example:1080"
+        for pad, expected, maximum in (("", [1, 3], 1), ("\n", [2, 4], 2)):
+            text = pad + body + pad
+            splits = []
+
+            def observe(frame, event, method):
+                if (frame.f_code is preview_proxy_import.__code__ and event == "c_call"
+                        and method.__name__ == "splitlines" and len(method.__self__) >= len(body)):
+                    splits.append(True)
+
+            original = sys.getprofile()
+            try:
+                sys.setprofile(observe)
+                rows = preview_proxy_import(text)["items"]
+            finally:
+                sys.setprofile(original)
+            self.assertEqual([r["source"] for r in rows], [f"第 {n} 行" for n in expected])
+            self.assertEqual([r["status"] for r in rows], ["ready", "ready"])
+            self.assertLessEqual(len(splits), maximum)
+
+    def test_non_builtin_mixed_lines_still_use_the_second_grammar_read(self):
+        reads = []
+
+        class Draft(str):
+            def strip(self):
+                return self
+
+            def splitlines(self):
+                reads.append(True)
+                return ["not a complete node" if len(reads) == 2 else "{node}", "http://other:80"]
+
+        with self.assertRaisesRegex(ProxyFormatError, "JSON 无效"):
+            preview_proxy_import(Draft("{node}\nhttp://other:80"))
+        self.assertEqual(len(reads), 2)
+
     def test_candidates_can_exceed_saved_limit_but_are_bounded(self):
         text = "\n".join(f"http://node-{i}.example:8080" for i in range(200))
         self.assertEqual(len(preview_proxy_import(text)["items"]), 200)
@@ -50,6 +88,48 @@ class ImportPreviewTests(unittest.TestCase):
             preview_proxy_import(text + "\nhttp://extra.example:8080")
         with self.assertRaisesRegex(ProxyFormatError, "256"):
             preview_proxy_import("汉" * 100000)
+
+    def test_one_trim_for_a_padded_full_import_without_changing_callback_inputs(self):
+        from proxy_import import MAX_IMPORT_BYTES
+
+        first, last = "http://first.example:80", "http://last.example:81"
+        body = f" {first}\n{' ' * (MAX_IMPORT_BYTES - len(first) - len(last) - 4)}\n{last} "
+        self.assertEqual(len(body), MAX_IMPORT_BYTES)
+        trimmed = []
+
+        def observe(frame, event, method):
+            if (frame.f_code is preview_proxy_import.__code__ and event == "c_call"
+                    and method.__name__ == "strip" and method.__self__ is body):
+                trimmed.append(True)
+
+        original = sys.getprofile()
+        try:
+            sys.setprofile(observe)
+            rows = preview_proxy_import(body)["items"]
+        finally:
+            sys.setprofile(original)
+        self.assertEqual([(r["status"], r["source"]) for r in rows], [("ready", "第 1 行"), ("ready", "第 3 行")])
+        self.assertLessEqual(len(trimmed), 1)
+
+        events = []
+
+        class Checked:
+            def __bool__(self):
+                return True
+
+            def __del__(self):
+                events.append("released")
+
+        class Draft(str):
+            def strip(self):
+                events.append("strip")
+                # Do not bind a placeholder before either original callback.
+                if "stripped" in sys._getframe(1).f_locals:
+                    return ""
+                return Checked() if len(events) == 1 else first
+
+        self.assertEqual(preview_proxy_import(Draft(last))["items"][0]["url"], last)
+        self.assertEqual(events, ["strip", "released", "strip"])
 
     def test_duplicate_names_are_ignored_but_credentials_are_not(self):
         existing = ["socks5://u:p@host:1080#old"]

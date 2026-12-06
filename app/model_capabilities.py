@@ -283,6 +283,11 @@ def _apply_config_capability_override(profile: Dict[str, Any], name: str) -> Dic
         updated["image_sizes"] = set(override["image_sizes"])
     if "image_aspect_ratios" in override:
         updated["image_aspect_ratios"] = set(override["image_aspect_ratios"])
+    if updated["is_image"] and not profile["is_image"]:
+        # Catalog-only image models must not inherit sampling fields from the
+        # text-name heuristic. Image requests ignore the text policy on both routes.
+        updated["allowed_sampling"] = set()
+        updated.pop("sampling_advice", None)
     if "sampling_deprecated" in override and not updated.get("is_image"):
         allowed = set(updated.get("allowed_sampling", set()))
         if override["sampling_deprecated"]:
@@ -673,9 +678,9 @@ def resolve_image_size(model_name: str, request: Any, settings: Dict[str, Any]) 
     OpenAI size 参数（仅 ≥2048/≤640 的明确档位意图）> 控制台设置 > 1K。
     """
     prof = get_profile(model_name)
-    if not prof["is_image"]:
+    # A catalog can identify a new image model before its size whitelist is known.
+    if not prof["is_image"] or not (sizes := prof.get("image_sizes")):
         return None
-    sizes = prof["image_sizes"]
     settings = settings or {}
     raw = _extra(request, "image_size")
     if not raw:
@@ -706,7 +711,8 @@ def resolve_image_size(model_name: str, request: Any, settings: Dict[str, Any]) 
     for i in range(idx + 1, len(ladder)):
         if ladder[i] in sizes:
             return ladder[i]
-    return "1K"
+    # Unknown future tiers cannot justify emitting an unadvertised default.
+    return None
 
 
 def _prompt_aspect_ratio(request: Any) -> Optional[str]:
@@ -769,7 +775,7 @@ def validate_aspect_ratio(model_name: str, ar: Optional[str]) -> Optional[str]:
     if not prof["is_image"]:
         return None
     norm = str(ar).replace("：", ":").strip()
-    return norm if norm in prof["image_aspect_ratios"] else None
+    return norm if norm in prof.get("image_aspect_ratios", ()) else None
 
 
 def clamp_max_output_tokens(model_name: str, max_tokens: Any, is_real_stream: bool) -> Optional[int]:

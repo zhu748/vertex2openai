@@ -23,11 +23,12 @@ from request_tracking import configure as track_configure
 from request_tracking import current_trace, redact
 from runtime_state import app_state
 from stream_cleanup import await_owned_close
-from streaming import SSE_NO_BUFFER_HEADERS, close_stream_response, sse_frames
+from streaming import HEARTBEAT_FRAME, SSE_NO_BUFFER_HEADERS, close_stream_response, is_event_stream, sse_frames
 from upstream_errors import extract_upstream_error
 
 router = APIRouter()
 NO_STORE = {"Cache-Control": "no-store"}
+_HEARTBEAT_BYTES = HEARTBEAT_FRAME.encode("ascii")
 
 
 class LabBody(BaseModel):
@@ -140,7 +141,7 @@ def _error_event(code, message, meta):
                   diagnosis={"code": code, "title": title, "hint": hint})
 
 
-async def _payloads(response):
+async def _payloads(response, *, forward_heartbeats):
     if not isinstance(response, StreamingResponse):
         payload = getattr(response, "content", None)
         yield payload if isinstance(payload, dict) else json.loads(response.body)
@@ -150,9 +151,13 @@ async def _payloads(response):
             yield part.encode("utf-8") if isinstance(part, str) else part
 
     async for frame in sse_frames(bytes_chunks()):
+        # Replace the prior joined data even on comments, before a heartbeat write or next upstream read can block.
         data = b"\n".join(line[5:].lstrip(b" ") for line in frame.splitlines() if line.startswith(b"data:"))
         if data and data != b"[DONE]":
             yield json.loads(data)
+        elif (forward_heartbeats and frame == _HEARTBEAT_BYTES
+              and is_event_stream(response.headers.get("content-type", ""))):
+            yield _HEARTBEAT_BYTES
 
 
 def _usage(usage):
@@ -178,12 +183,15 @@ async def lab_run(body: LabBody, request: Request, _auth: bool = Depends(require
         try:
             with generation_settings_scope(single_attempt=credential is not None) as policy:
                 response = await call_upstream(completion, request, credential=credential)
-            payloads = _payloads(response)
+            payloads = _payloads(response, forward_heartbeats=body.stream)
             while True:
                 with generation_settings_scope(snapshot=policy):
                     payload = await anext(payloads, None)
                 if payload is None:
                     break
+                if payload is _HEARTBEAT_BYTES:
+                    yield payload
+                    continue
                 if trace := current_trace.get():
                     meta["channel"] = trace.data["channel"] or meta["channel"]
                     meta["upstream_model"] = trace.data.get("upstream_model")

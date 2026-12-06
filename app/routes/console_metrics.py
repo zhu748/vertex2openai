@@ -29,13 +29,20 @@ def overview(range: Literal["today", "7d", "all"] = "today"):
 @router.get("/api/records")
 def records():
     store = history.store
-    rows = store.load_recent_records() if store else []
+    version, rows = store.recent_records_snapshot() if store else (0, [])
+    ok_count = err_count = 0
+    for row in rows:
+        # Legacy entries without a group were counted as successful by record_call.
+        group = row.setdefault("group", "ok")
+        ok_count += group == "ok"
+        err_count += group == "err"
+
     def mean(field):
         values = [row[field] for row in rows if isinstance(row.get(field), (int, float))]
         return sum(values) / len(values) if values else None
-    return JSONResponse({"records": rows, "version": rows[0]["id"] if rows else 0,
-                         "total": len(rows), "ok_count": sum(row["group"] == "ok" for row in rows),
-                         "err_count": sum(row["group"] == "err" for row in rows),
+    return JSONResponse({"records": rows, "version": version,
+                         "total": len(rows), "ok_count": ok_count,
+                         "err_count": err_count,
                          "avg_ttft": mean("ttft"), "avg_tps": mean("tps"), "avg_cache_pct": mean("cache_pct")},
                         headers=NO_STORE)
 

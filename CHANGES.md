@@ -3,6 +3,7 @@
 基于原版 `vertex2openai-main`（2026-09-01），持续完善兼容性、可靠性和代码组织。
 
 ## 未发布：合并远端 main（输出上限按最终调用方式裁剪、帧与状态释放）
+- 再同步远端 3 个提交（b538d44、e3fc75a、012e7b7）：仅目录可识别的生图模型不再继承文本采样策略、未公布尺寸档位不再默认 1K、实验台心跳与历史快照版本一致读取、代理导入与目录输出上限的类型处理；冲突只在 `tests/test_dispatch_response_budget.py`（保留远端的预算参数化，并把 `_other_channel` 改为重构后的 `other_channel`）。
 
 - 同步远端 3 个提交（c94774f、f92515f、b89816e）：生成参数的输出上限延迟到最终调用方式确定后再裁剪（`defer_stream_ceiling`、Cookie `real_stream`）、已交付的回退帧与读取到的分块及时释放、历史浏览与代理导入改进。
 - 与本地重构重叠的 4 个文件（`channel_dispatch`、`routes/claude_api`、`upstreams/cookie_request`、`upstreams/express_sdk`）按重构后的结构保留双方改动，并把远端新增代码里的 3 处旧私有名改为现有名称。

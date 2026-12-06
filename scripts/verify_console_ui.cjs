@@ -1479,7 +1479,21 @@ async function main() {
           },target);
         }
       }
-      await openTab('requests');
+      if (width === 390) {
+        const polls = await page.locator('#mobile-nav').evaluate(select => {
+          const original = window.fetch, started = [];
+          window.fetch = (url, options) => {
+            if (String(url).startsWith('/api/requests?')) started.push(options.signal);
+            return original.call(window, url, options);
+          };
+          try {
+            select.value = 'requests';
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+            return started.map(signal => signal.aborted);
+          } finally { window.fetch = original; }
+        });
+        assert.deepEqual(polls, [false], 'one mobile navigation starts one live request-list read');
+      } else await openTab('requests');
       await page.locator('#request-rows tr[data-request]').first().click();
       await page.waitForSelector('#request-advanced');
       assert.ok(await page.locator('#request-dialog').evaluate(el => el.scrollWidth <= el.clientWidth), `${width}px dialog overflow`);
