@@ -567,12 +567,12 @@ async def build_request_body_async(
     prefill_active: bool = False,
     force_search: bool = False,
     native_tools: bool = True,
-    *, resolved_thinking: dict | None = None, settings: dict | None = None,
+    *, resolved_thinking: dict | None = None, settings: dict | None = None, real_stream: bool | None = None,
 ) -> dict:
     """在线程里构建请求体：内部有远程图片下载与 PIL 压缩，不能阻塞事件循环（P1-2）。"""
     return await run_media_task(
         build_request_body, project_id, model_name, request, prefill_active, force_search, native_tools,
-        resolved_thinking=resolved_thinking, settings=settings,
+        resolved_thinking=resolved_thinking, settings=settings, real_stream=real_stream,
         heavy=bool(request.tools or request.response_format) or prompt_needs_media_pool(request.messages, plain_only=True),
     )
 
@@ -584,7 +584,7 @@ def build_request_body(
     prefill_active: bool = False,
     force_search: bool = False,
     native_tools: bool = True,
-    *, resolved_thinking: dict | None = None, settings: dict | None = None,
+    *, resolved_thinking: dict | None = None, settings: dict | None = None, real_stream: bool | None = None,
 ) -> dict:
     error = cookie_feature_error(request, structured_output=app_state.get_setting("cookie_structured_output", False))
     if error:
@@ -652,8 +652,9 @@ def build_request_body(
             if mv is None:
                 mv = settings.get("default_max_tokens")
             if mv is not None:
-                fake_streaming = app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED)
-                real_stream = bool(getattr(request, "stream", False) and not fake_streaming)
+                if real_stream is None:  # Standalone builders have no selected delivery yet.
+                    real_stream = bool(getattr(request, "stream", False) and not app_state.get_setting(
+                        "fake_streaming", app_config.FAKE_STREAMING_ENABLED))
                 clamped = mc.clamp_max_output_tokens(model_name or "", mv, real_stream)
                 if clamped is not None:
                     gen_config["maxOutputTokens"] = clamped

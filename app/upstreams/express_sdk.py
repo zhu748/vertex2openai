@@ -260,9 +260,11 @@ class ExpressSDKUpstream(BaseUpstream):
             preserve_exact_empty_thought=getattr(matched_route, "path", None) == "/v1/chat/completions",
         )
         # Only identical lookup keys share the prepared sampling defaults. Aliases
-        # may own a distinct raw row; global wire controls still resolve at build time.
+        # may own a distinct raw row; the final method still owns any unary output ceiling.
         sampling = _inj_settings if not profile["is_image"] and request_obj.model.strip() == base_model_name else None
-        gen_config_dict = create_generation_config(request_obj, settings=search_settings, sampling=sampling)
+        gen_config_dict = create_generation_config(
+            request_obj, settings=search_settings, sampling=sampling, defer_stream_ceiling=True
+        )
         # The translated endpoint owns this terminal and output budget. Do not
         # let the SDK consume CONTINUATION by issuing a second generation.
         gen_config_dict["automatic_continuation"] = False
@@ -317,7 +319,7 @@ class ExpressSDKUpstream(BaseUpstream):
                     "image_config",
                 )
             }
-            print(f"🔎 [出站调试] Express 通道 生成参数={_dbg}")
+            print(f"🔎 [出站调试] Express 通道 候选生成参数（输出上限按最终调用方式裁剪）={_dbg}")
 
         # 本轮请求内已被隔离的坏凭证（鉴权失败/欠费）
         dead_keys: set = set()

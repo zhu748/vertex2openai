@@ -102,6 +102,30 @@ class CookieToolFallbackRoutes(SchemaRouteHarness):
                     self.assertIn(SECOND, response.text)
 
 
+    async def test_lazy_tool_fallback_keeps_the_selected_generation_ceiling(self):
+        for fake in (False, True):
+            with self.subTest(fake=fake):
+                self.settings["fake_streaming"] = fake
+                self.sent.clear()
+                path, body = _request("openai", "auto", stream=True)
+                body.update(model="gemini-4-hydrogen", max_tokens=80000)
+
+                def rejected():
+                    self.settings["fake_streaming"] = not fake
+                    return httpx.Response(400, json={"error": {"message": REJECTION}})
+
+                self.first = rejected
+                current = await self.client.post(path, json=body)
+                fresh = await self.client.post(path, json=body)
+                for response in (current, fresh):
+                    self.assertEqual(response.status_code, 200)
+                    self.assertIn(SECOND, response.text)
+                native, degraded, next_native = self.sent
+                self.assertTrue("tools" in native and "tools" not in degraded and "tools" in next_native)
+                expected = 65536 if fake else 80000
+                self.assertEqual([v["generationConfig"]["maxOutputTokens"] for v in self.sent],
+                                 [expected, expected, 80000 if fake else 65536])
+
     async def test_generation_sampling_survives_a_save_before_body_or_before_tool_fallback(self):
         directory = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.object(runtime_state, "STATE_FILE", str(Path(directory) / "state.json")))

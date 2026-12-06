@@ -172,12 +172,14 @@ class _RequestBodyCache:
         force_search: bool,
         resolved_thinking: dict | None = None,
         sampling_settings: dict | None = None,
+        real_stream: bool | None = None,
     ):
         self._args = (project_id, base_model_name, request_obj)
         self._prefill_active = prefill_active
         self._force_search = force_search
         self._resolved_thinking = resolved_thinking
         self._sampling_settings = sampling_settings
+        self._real_stream = real_stream
         self._cache: Dict[str, dict] = {}
         self.native_latched = False
 
@@ -190,6 +192,7 @@ class _RequestBodyCache:
                 force_search=self._force_search,
                 native_tools=native,
                 resolved_thinking=self._resolved_thinking, settings=self._sampling_settings,
+                real_stream=self._real_stream,
             )
         return self._cache[key]
 
@@ -209,7 +212,7 @@ def _body_cache_for(gen: "CookieGeneration") -> _RequestBodyCache:
         gen.request_obj,
         prefill_active=gen.prefill_active,
         force_search=gen.force_builtin_search,
-        resolved_thinking=gen.resolved_thinking, sampling_settings=gen.sampling_settings,
+        resolved_thinking=gen.resolved_thinking, sampling_settings=gen.sampling_settings, real_stream=gen.is_stream,
     )
 
 
