@@ -42,7 +42,9 @@ class PhysicalBody(httpx.AsyncByteStream):
 
 
 async def observed(event):
-    await asyncio.wait_for(event.wait(), 2)
+    # 事件通常在毫秒内到达；这里只是上限。共享 runner 上关闭可能排队数秒，
+    # 固定 2s 会在负载下把「慢」误判成「没关」，断言本身是所有权而非时延。
+    await asyncio.wait_for(event.wait(), 6)
 
 
 def body(peer):
@@ -174,7 +176,9 @@ class NativeSSESetupPeerOwnershipTests(NativeSDKHarness):
                     await observed(first.closing)
                     if cause == "server":
                         task.cancel("independent server stop")
-                    async with asyncio.timeout(.17):
+                    # 只等「总预算把任务标成取消」，不是等某个固定时延；
+                    # 共享 runner 上计时器回调可能被排到几百毫秒之后。
+                    async with asyncio.timeout(1):
                         while not setup.cancelling():
                             await asyncio.sleep(.001)
                     self.assertFalse(peer.messages)

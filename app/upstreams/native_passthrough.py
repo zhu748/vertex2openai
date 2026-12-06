@@ -184,6 +184,15 @@ def _asgi_retry_after(headers: Mapping[str, str]) -> dict[str, str]:
     return {"retry-after": value} if value is not None and retry_after_seconds(value) is not None else {}
 
 
+def _budget_spent(deadline: Optional[float]) -> bool:
+    """总预算是否已过期：诊断读取与关闭同样消耗它，过期后不得再发上游请求。
+
+    路由的 response_before_deadline 会把迟到的结果改判 504；在这里提前结束
+    只是不再多烧一次上游调用与并发名额，客户端看到的仍是 504。
+    """
+    return deadline is not None and time.monotonic() >= deadline
+
+
 async def _buffered_upstream_result(upstream: httpx.Response) -> tuple:
     """缓冲整取响应（错误或非流式）并关闭上游（拆分自 _passthrough_request_impl）。
 
@@ -532,6 +541,8 @@ async def passthrough_request_impl(fastapi_request: Request, model: str, action:
             if proxy_chain.advance(e, retry_after=prefetch_hint):
                 continue
             last_error_status, last_error_body, last_error_headers = _classify_attempt_error(e, upstream)
+            if _budget_spent(deadline):
+                raise StreamDeadlineExceeded() from e
             if (budget.exhausted or not is_retryable_exception(e)
                     or not advisory_fits(last_error_headers.get("retry-after"), fastapi_request, deadline=deadline)):
                 break
@@ -570,6 +581,8 @@ async def passthrough_request_impl(fastapi_request: Request, model: str, action:
             last_error_status, ctype, last_error_headers, last_error_body = await _buffered_upstream_result(upstream)
             _retained_setup_checkpoint(retained_setup_owner)
             hint = last_error_headers.get("retry-after")
+            if _budget_spent(deadline):
+                raise StreamDeadlineExceeded()
             if not advisory_fits(hint, fastapi_request, deadline=deadline):
                 # Recheck after the diagnostic read and close: all of it spends
                 # the same budget. Preserve the actual status/body/advisory.
