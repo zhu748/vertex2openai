@@ -6,7 +6,10 @@ import model_capabilities as mc
 import model_loader
 from generation_config import create_generation_config
 from models import OpenAIMessage, OpenAIRequest
+from request_validation import validate_openai_request
 from routes.console_lab import LabBody, _prepare
+from schema_validation import SchemaValidationError
+from upstreams.cookie_native import native_request_to_variables
 from upstreams.cookie_request import build_request_body
 
 
@@ -52,3 +55,31 @@ def test_empty_catalog_lists_do_not_clear_a_known_image_family(monkeypatch):
     request = OpenAIRequest(model=model, messages=[OpenAIMessage(role="user", content="postcard --ar 4:3")])
     assert mc.resolve_image_size(model, request, {}) == "1K"
     assert mc.resolve_aspect_ratio(model, request, {}) == "4:3"
+
+
+@pytest.mark.parametrize("model", ["gemini-2.5-illustrator", "gemini-3.1-illustrator", "gemini-4-illustrator"])
+@pytest.mark.parametrize("policy", ["auto", "allowed", "deprecated"])
+def test_catalog_image_ignores_text_sampling_on_both_routes(monkeypatch, model, policy):
+    catalog = model_loader._normalize_models_config({"categories": [{
+        "id": "visual", "models": [model], "capabilities": {"is_image": True, "sampling_deprecated": False},
+    }]})
+    monkeypatch.setattr(model_loader, "_model_cache", catalog)
+    monkeypatch.setattr(mc, "_profile_cache", {})
+    request = OpenAIRequest(model=model, messages=[OpenAIMessage(role="user", content="postcard")],
+                            temperature=0.3, top_p=0.7, top_k=7, seed=21, n=1, max_tokens=8192, stop=["END"])
+    settings = {"sampling_policy": policy, "default_max_tokens": 456}
+    summary = mc.capabilities_summary(model, settings)
+    assert summary["sampling"] == [] and summary["sampling_advice"] is None
+    express = create_generation_config(request, settings=settings, sampling=settings)
+    cookie = build_request_body("fixture-project", model, request, settings=settings)["variables"]["generationConfig"]
+    assert express["response_modalities"] == cookie["responseModalities"] == ["TEXT", "IMAGE"]
+    assert mc.SAMPLING_KEYS.isdisjoint(express)
+    native_fields = {"temperature": 0.3, "topP": 0.7, "topK": 7, "seed": 21,
+                     "candidateCount": 1, "maxOutputTokens": 8192, "stopSequences": ["END"]}
+    assert native_fields.keys().isdisjoint(cookie)
+    native = native_request_to_variables({"contents": [{"role": "user", "parts": [{"text": "postcard"}]}],
+                                          "generationConfig": native_fields}, model, "fixture-project")
+    assert native_fields.keys().isdisjoint(native["generationConfig"])
+    request.n = 2
+    with pytest.raises(SchemaValidationError, match="does not support n > 1"):
+        validate_openai_request(request)

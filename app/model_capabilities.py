@@ -284,6 +284,11 @@ def _apply_config_capability_override(profile: Dict[str, Any], name: str) -> Dic
         updated["image_sizes"] = set(override["image_sizes"])
     if "image_aspect_ratios" in override:
         updated["image_aspect_ratios"] = set(override["image_aspect_ratios"])
+    if updated["is_image"] and not profile["is_image"]:
+        # Catalog-only image models must not inherit sampling fields from the
+        # text-name heuristic. Image requests ignore the text policy on both routes.
+        updated["allowed_sampling"] = set()
+        updated.pop("sampling_advice", None)
     if "sampling_deprecated" in override and not updated.get("is_image"):
         allowed = set(updated.get("allowed_sampling", set()))
         if override["sampling_deprecated"]:
@@ -707,7 +712,8 @@ def resolve_image_size(model_name: str, request: Any, settings: Dict[str, Any]) 
     for i in range(idx + 1, len(ladder)):
         if ladder[i] in sizes:
             return ladder[i]
-    return "1K"
+    # Unknown future tiers cannot justify emitting an unadvertised default.
+    return None
 
 
 def _prompt_aspect_ratio(request: Any) -> Optional[str]:
