@@ -207,14 +207,19 @@ class MetricsStore:
             return counts
 
     def load_recent_records(self, limit: int = MAX_CALL_RECORDS) -> List[Dict[str, Any]]:
+        return self.recent_records_snapshot(limit)[1]
+
+    def recent_records_snapshot(self, limit: int = MAX_CALL_RECORDS) -> tuple[int, List[Dict[str, Any]]]:
+        """Return the physical head and decoded records from the same completed SELECT."""
         with self._lock:
             if self._conn is None:
-                return []
+                return 0, []
             try:
                 rows = self._conn.execute(
                     "SELECT id, payload_json FROM call_records ORDER BY id DESC LIMIT ?",
                     (max(1, int(limit)),),
                 ).fetchall()
+                version = int(rows[0]["id"]) if rows else 0
                 out: List[Dict[str, Any]] = []
                 # Finish the SQLite snapshot before decoding, but drop each
                 # encoded payload as its public summary takes its place.
@@ -228,9 +233,9 @@ class MetricsStore:
                             out.append(item)
                     except Exception:
                         continue
-                return out
+                return version, out
             except Exception:
-                return []
+                return 0, []
 
     def clear_call_records(self) -> None:
         with self._lock:

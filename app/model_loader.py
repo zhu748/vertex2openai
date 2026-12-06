@@ -61,7 +61,7 @@ def _clean_capabilities_dict(raw: object) -> dict[str, Any]:
         value = raw["max_nonstream_output_tokens"]
         if value is None:
             capabilities["max_nonstream_output_tokens"] = None
-        else:
+        elif not isinstance(value, bool):  # A JSON switch is not a one-token ceiling.
             try:
                 token_limit = int(value)
                 if token_limit > 0:
