@@ -18,6 +18,24 @@
   const modes = { stream: '真流式', fake_stream: '假流式', json: '非流式' };
   const protocols = { openai: 'OpenAI', claude: 'Claude', gemini: 'Gemini 原生' };
   const channels = { express: 'Express', cookie: 'Cookie', mixed: '混合' };
+  const fragmentKinds = {
+    tool_start: '工具调用开始',
+    tool_arguments: '工具参数分片',
+    tool_call: '工具调用对象',
+    tool_marker: '工具控制分片',
+    undeclared_tool: '未声明工具',
+    text_transport: '网关正文传输函数',
+    native_tool: '上游原生工具',
+    text: '正文',
+    thought: '思考',
+    media: '媒体',
+    signature: '签名',
+    usage: '用量',
+    metadata: '元数据',
+    finish: '结束标记',
+    empty: '空分片'
+  };
+  const fragmentLabels = (kinds) => kinds.map((kind) => fragmentKinds[kind] || kind).join(' / ');
   const rawBodyTraceID = /^trace-[0-9a-f]{16}$/;
   // 协议·通道·模式三段标签：mode 恒有值，旧写法 modes[r.mode]||r.protocol 会把协议吞掉，
   // 三协议共存的部署里无法分辨请求来自哪套端点。
@@ -288,6 +306,7 @@
       const promptBlock = r.protocol === 'gemini' ? r.prompt_block_reason : null;
       const finishPending = r.active === true && r.outcome === null && !r.parent_id && !promptBlock;
       const date = dateForRender();
+      const fragments = r.upstream_fragments;
       const metrics = [
         metric('开始时间', date(r.created_at), true),
         metric('结束时间', date(r.finished_at)),
@@ -332,7 +351,41 @@
           : []),
         metric('HTTP / 流内错误码', `${r.http_status ?? '—'} / ${r.error_code ?? '—'}`),
         metric('最后上游活动', date(r.timings.last_upstream?.at)),
-        metric('无上游新数据', duration(r.idle_ms), true),
+        metric('距最近上游分片', duration(r.timings.last_upstream ? r.idle_ms : null), true),
+        ...(fragments
+          ? [
+              metric(
+                '上游分片进度',
+                `${fmt(fragments.total)} 片 · ${fragmentLabels(fragments.last)}`,
+                true
+              ),
+              metric('上游首分片类型', fragmentLabels(fragments.first)),
+              metric(
+                '上游分片类型累计',
+                Object.entries(fragmentKinds)
+                  .filter(([kind]) => fragments.counts[kind])
+                  .map(([kind, label]) => `${label} ${fmt(fragments.counts[kind])}`)
+                  .join(' · ')
+              ),
+              ...(fragments.tool_names.length
+                ? [metric('上游调用的已声明工具', fragments.tool_names.join('、'))]
+                : []),
+              ...(fragments.pending_tools == null
+                ? []
+                : [metric('待合并工具调用', fmt(fragments.pending_tools))]),
+              ...(fragments.last_tool_arguments_ms == null
+                ? []
+                : [
+                    metric(
+                      '距最近工具参数分片',
+                      duration(Math.max(0, r.duration_ms - fragments.last_tool_arguments_ms))
+                    )
+                  ]),
+              ...(fragments.finish_reasons.length
+                ? [metric('上游结束原因', fragments.finish_reasons.join('、'))]
+                : [])
+            ]
+          : []),
         metric('上游模型', r.upstream_model),
         metric('项目 ID', r.project_id)
       ];

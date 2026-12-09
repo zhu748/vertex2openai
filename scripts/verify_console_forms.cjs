@@ -799,6 +799,28 @@ async function main(beforeBootstrap){
    }
    el('request-dialog').close();transport=null;
    check('Only a boolean true marker labels request detail usage as estimated');
+
+   const detailMetric=label=>[...el('request-detail-content').querySelectorAll('dt')]
+    .find(dt=>dt.textContent===label)?.nextElementSibling.textContent;
+   let fragments={total:11,first:['tool_start'],last:['usage'],counts:{tool_start:1,tool_arguments:8,usage:2},
+    tool_names:['soliumbra_reply'],pending_tools:1,last_tool_arguments_ms:45000,finish_reasons:[]};
+   transport=target=>target.pathname===detailPath?reply({...record,duration_ms:60000,idle_ms:250,
+    timings:{last_upstream:{elapsed_ms:59750}},upstream_fragments:fragments}):undefined;
+   w.requestMonitor.open(record.id);await tick();
+   assert.equal(detailMetric('上游分片进度'),'11 片 · 用量');
+   assert.equal(detailMetric('上游首分片类型'),'工具调用开始');
+   assert.equal(detailMetric('上游分片类型累计'),'工具调用开始 1 · 工具参数分片 8 · 用量 2');
+   assert.equal(detailMetric('上游调用的已声明工具'),'soliumbra_reply');
+   assert.equal(detailMetric('待合并工具调用'),'1');
+   assert.equal(detailMetric('距最近上游分片'),'250 ms');
+   assert.equal(detailMetric('距最近工具参数分片'),'15.0 秒');
+   fragments={...fragments,last:['finish'],finish_reasons:['MALFORMED_FUNCTION_CALL']};
+   el('request-refresh').click();await tick();
+   assert.equal(detailMetric('上游结束原因'),'MALFORMED_FUNCTION_CALL');
+   fragments=undefined;el('request-refresh').click();await tick();
+   assert.equal(detailMetric('上游分片进度'),undefined);
+   el('request-dialog').close();transport=null;
+   check('Express fragment diagnostics distinguish upstream tool progress from later metadata');
   }
   const ids=[...d.querySelectorAll('[id]')].map(e=>e.id);assert.equal(new Set(ids).size,ids.length);
   assert.deepEqual(errors,[]);

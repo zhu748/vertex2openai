@@ -155,6 +155,7 @@ class RequestTrace:
         self._retry_expedited = False
         self._selected_credential = ""
         self.timings = {}
+        self._upstream_fragments = None
         self.events = deque(maxlen=160)
         self.logs = deque(maxlen=200)
         self.retained_bytes = 0
@@ -253,10 +254,54 @@ class RequestTrace:
         with self._lock:
             self.data["retries"] += 1
 
-    def upstream_chunk(self):
+    def upstream_chunk(self, *, kinds=(), tool_names=(), finish_reasons=()):
         with self._lock:
-            self.timings["last_upstream"] = {"at": time.time(), "elapsed_ms": round((time.monotonic() - self.started) * 1000)}
+            elapsed_ms = round((time.monotonic() - self.started) * 1000)
+            self.timings["last_upstream"] = {"at": time.time(), "elapsed_ms": elapsed_ms}
+            if kinds:
+                if self._upstream_fragments is None:
+                    self._upstream_fragments = {
+                        "total": 0, "first": kinds, "last": kinds, "counts": {},
+                        "tool_names": [], "finish_reasons": [],
+                    }
+                fragments = self._upstream_fragments
+                fragments["total"] += 1
+                fragments["last"] = kinds
+                for kind in kinds:
+                    fragments["counts"][kind] = fragments["counts"].get(kind, 0) + 1
+                    if kind == "tool_arguments":
+                        fragments["last_tool_arguments_ms"] = elapsed_ms
+                for name in tool_names:
+                    if len(fragments["tool_names"]) >= 8:
+                        break
+                    name = redact(name[:128])
+                    if name not in fragments["tool_names"]:
+                        fragments["tool_names"].append(name)
+                for reason in finish_reasons:
+                    if reason not in fragments["finish_reasons"]:
+                        fragments["finish_reasons"].append(reason)
         self.milestone("first_upstream", "收到首个上游分片；它可能仅包含思考、签名或用量。", phase="receiving")
+
+    def pending_upstream_tools(self, count):
+        with self._lock:
+            if self._upstream_fragments is not None:
+                self._upstream_fragments["pending_tools"] = count
+
+    def upstream_wait_summary(self):
+        with self._lock:
+            if self._upstream_fragments is None:
+                return ""
+            fragments = self._upstream_fragments
+            elapsed_ms = (time.monotonic() - self.started) * 1000
+            idle = max(0, elapsed_ms - self.timings["last_upstream"]["elapsed_ms"]) / 1000
+            pending = fragments.get("pending_tools", 0)
+            summary = (f"上游累计 {fragments['total']} 个分片，最近类型 {' / '.join(fragments['last'])}，"
+                       f"距最近分片 {idle:.1f} 秒")
+            if pending:
+                summary += f"，待合并工具调用 {pending} 个"
+            if (args_ms := fragments.get("last_tool_arguments_ms")) is not None:
+                summary += f"，距最近工具参数分片 {max(0, elapsed_ms - args_ms) / 1000:.1f} 秒"
+            return summary + "。"
 
     def note_error(self, message, code=None):
         """Record a known failure without adding a payload observation event."""
@@ -447,6 +492,12 @@ class RequestTrace:
             result["idle_ms"] = max(0, result["duration_ms"] - self.timings.get("last_upstream", {}).get("elapsed_ms", 0))
             if detail:
                 result["events"], result["logs"] = list(self.events), list(self.logs)
+                if self._upstream_fragments is not None:
+                    fragments = self._upstream_fragments
+                    result["upstream_fragments"] = {
+                        **fragments, "counts": dict(fragments["counts"]),
+                        "tool_names": list(fragments["tool_names"]), "finish_reasons": list(fragments["finish_reasons"]),
+                    }
             return result
 
 

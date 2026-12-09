@@ -25,7 +25,9 @@ from message_processing import (
 )
 from prefill import PrefillDeduper, strip_prefill_overlap
 from response_validation import (
+    FINISH_GENERATION_ERRORS, FINISH_KNOWN,
     IncompleteResponseError, ResponsesMediaError, ResponsesProjectionError, ResponsesTextCallOwner, StreamToolCallIds,
+    has_finish_reason, has_native_tool_payload,
     map_finish_reason_to_openai,
     complete_function_arguments,
     require_responses_supported_part,
@@ -43,6 +45,62 @@ from thought_signatures import (
     thought_signature_extra,
 )
 from logger import log
+
+
+_OBSERVED_FINISH_REASONS = frozenset(FINISH_KNOWN + FINISH_GENERATION_ERRORS)
+
+
+def sdk_fragment_summary(
+    response: GenerateContentResponse,
+    declared_names: frozenset[str],
+    *,
+    transport_name: str | None = None,
+    transport_streaming: bool = False,
+    active_calls: dict | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Describe a decoded upstream chunk without reading or retaining its payload values."""
+    kinds, names, finishes = set(), set(), set()
+    if getattr(response, "usage_metadata", None) is not None:
+        kinds.add("usage")
+    if getattr(response, "prompt_feedback", None) is not None:
+        kinds.add("metadata")
+    for position, candidate in enumerate(response.candidates or ()):
+        index = candidate.index if candidate.index is not None else position
+        if has_finish_reason(reason := candidate.finish_reason):
+            kinds.add("finish")
+            value = str(getattr(reason, "value", reason)).upper()
+            finishes.add(value if value in _OBSERVED_FINISH_REASONS else "UNKNOWN")
+        if any(getattr(candidate, field, None) for field in (
+            "grounding_metadata", "citation_metadata", "safety_ratings", "logprobs_result",
+        )):
+            kinds.add("metadata")
+        for part in getattr(candidate.content, "parts", None) or ():
+            if getattr(part, "text", None):
+                kinds.add("thought" if getattr(part, "thought", None) else "text")
+            if getattr(part, "thought_signature", None):
+                kinds.add("signature")
+            if (call := sdk_function_call(part, active=bool(active_calls and active_calls.get(index)))) is not None:
+                name = call.name
+                if transport_name is not None and (name == transport_name or (not name and transport_streaming)):
+                    kinds.add("text_transport")
+                else:
+                    if name in declared_names and len(names) < 8:
+                        names.add(name)
+                    elif name and name not in declared_names:
+                        kinds.add("undeclared_tool")
+                    if call.partial_args:
+                        kinds.add("tool_arguments")
+                    elif call.will_continue is True and name:
+                        kinds.add("tool_start")
+                    elif name and call.will_continue is not True:
+                        kinds.add("tool_call")
+                    else:
+                        kinds.add("tool_marker")
+            elif sdk_media_payload(part) is not None:
+                kinds.add("media")
+            elif has_native_tool_payload(part):
+                kinds.add("native_tool")
+    return tuple(sorted(kinds)) or ("empty",), tuple(sorted(names)), tuple(sorted(finishes))
 
 
 def _nonblank(value: Any) -> bool:

@@ -45,6 +45,7 @@ from signature_destination import UNQUALIFIED, note_accepted_destination, sdk_de
 from signature_origin import observe_stream_origin, publish_completed_origins, publish_stream_origins
 from signature_replay import SDKSignatureReplay
 from request_tracking import (
+    current_trace,
     retry_expedited,
     attempt_started_at,
     record_usage,
@@ -97,6 +98,7 @@ from upstreams.express_response import (  # noqa: F401
     prepend_prefill,
     completed_response_needs_media_pool,
     is_gemini_response_valid,
+    sdk_fragment_summary,
     responses_sdk_source,
     iter_giant_chunk_payload,
 )
@@ -1103,6 +1105,18 @@ class SDKGeneration:
         )
         meters, text_decoder, tool_assembler = st.meters, st.text_decoder, st.tool_assembler
         prefills, pending_metadata = st.prefills, st.pending_metadata
+        trace = current_trace.get()
+        capture_fragments = trace is not None and app_state.get_setting("request_diagnostics", True)
+        pending_calls = 0
+        if capture_fragments:
+            declared_names = frozenset(
+                declaration["name"] for tool in self.gen_config_dict.get("tools") or ()
+                for declaration in tool.get("function_declarations") or ()
+                if declaration.get("name")
+            )
+            transport_name = self.text_transport.tool_name if self.text_transport else None
+            transport_streaming = bool(self.text_transport and self.text_transport.native_stream)
+            trace.pending_upstream_tools(0)
 
         def can_discard_on_cap(index: int) -> bool:
             # A converted call disqualifies this choice even if it was held
@@ -1116,7 +1130,16 @@ class SDKGeneration:
         async for chunk_item_call in first_reply.iterate(
             stream_gen_obj, sdk_has_reply
         ):
-            upstream_chunk()
+            kinds = ()
+            if capture_fragments:
+                kinds, names, finishes = sdk_fragment_summary(
+                    chunk_item_call, declared_names, transport_name=transport_name,
+                    transport_streaming=transport_streaming,
+                    active_calls=tool_assembler.active if tool_assembler else None,
+                )
+                trace.upstream_chunk(kinds=kinds, tool_names=names, finish_reasons=finishes)
+            elif trace:
+                trace.upstream_chunk()
             meters.received_chunks += 1
             if meters.received_chunks == 1:
                 # 归因到当前出口的尝试起点：多出口切换后
@@ -1126,9 +1149,9 @@ class SDKGeneration:
                 elapsed = time.monotonic() - (
                     attempt_started_at() or attempt_started
                 )
-                print(
-                    f"📥 [首个上游分片] {self.request_obj.model}：第 {attempt + 1} 次尝试等待 {elapsed:.1f} 秒收到分片；分片可能仅含思考或用量。"
-                )
+                kind_summary = f"，类型 {' / '.join(kinds)}" if kinds else ""
+                log.info(f"📥 [首个上游分片] {self.request_obj.model}：第 {attempt + 1} 次尝试等待 "
+                         f"{elapsed:.1f} 秒收到分片{kind_summary}。")
             if getattr(chunk_item_call, "usage_metadata", None):
                 meters.note_usage(chunk_item_call.usage_metadata)
 
@@ -1140,6 +1163,9 @@ class SDKGeneration:
             if tool_assembler:
                 chunk_item_call = tool_assembler.restore_sdk(
                     chunk_item_call, can_discard_on_cap=can_discard_on_cap, _lend_unchanged=True)
+                if capture_fragments and (remaining := sum(map(len, tool_assembler.active.values()))) != pending_calls:
+                    pending_calls = remaining
+                    trace.pending_upstream_tools(pending_calls)
             num_candidates = len(
                 getattr(chunk_item_call, "candidates", None) or []
             )
@@ -1169,7 +1195,8 @@ class SDKGeneration:
             )
         reasons = ",".join(sorted(meters.finish_reasons)) or "无"
         log.info(
-            f"📊 [流式完成] {self.request_obj.model}：正文 {meters.content_chars} 字符，思考 {meters.reasoning_chars} 字符，"
+            f"📊 [流式完成] {self.request_obj.model}：上游 {meters.received_chunks} 个分片，"
+            f"正文 {meters.content_chars} 字符，思考 {meters.reasoning_chars} 字符，"
             f"工具增量 {meters.tool_deltas}，结束原因={reasons}。"
         )
         # 结束标记或签名单独到达也会设置 has_yielded，但它们不是回复内容。

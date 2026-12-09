@@ -1336,8 +1336,8 @@ async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any], *
     terminal = None
     accepted_outcome = None
     stream_error_code = 200
-    last_data_at = time.monotonic()
-    next_wait_log = last_data_at + 60
+    last_sse_data_at = time.monotonic()
+    next_wait_log = last_sse_data_at + 60
     try:
         if buf.done:
             return
@@ -1353,14 +1353,15 @@ async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any], *
                 # 注释帧（旧心跳等）不是事件：不进缓冲、不占序号，保持 id == 下标
                 now = time.monotonic()
                 if now >= next_wait_log:
-                    log.info(f"[上游等待] {buf.id}：已运行 {now - buf.started_monotonic:.0f} 秒，"
-                          f"距上次数据 {now - last_data_at:.0f} 秒，累计 {buf.next_seq} 个事件；"
-                          "心跳仅表示连接保活，仍在等待上游数据或错误响应。")
+                    progress = buf.owner_trace.upstream_wait_summary() if buf.owner_trace else ""
+                    log.info(f"[续传等待] {buf.id}：已运行 {now - buf.started_monotonic:.0f} 秒，"
+                             f"距上次 SSE 入缓冲 {now - last_sse_data_at:.0f} 秒，累计 {buf.next_seq} 个 SSE 事件。"
+                             f"{progress}心跳仅用于连接保活。")
                     next_wait_log = now + 60
                 del chunk, text, event
                 continue
-            last_data_at = time.monotonic()
-            next_wait_log = last_data_at + 60
+            last_sse_data_at = time.monotonic()
+            next_wait_log = last_sse_data_at + 60
             # Generators use normal JSON error frames followed by DONE. Data fields of
             # a multiline event form one payload; comments and field order do not matter.
             if '"error"' in text:
