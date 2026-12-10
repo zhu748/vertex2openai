@@ -13,7 +13,7 @@
   "app/thought_signatures.py": 1,
   "app/upstreams/cookie_delivery.py": 5,
   "app/upstreams/cookie_request.py": 2,
-  "app/upstreams/express_pipeline.py": 23,
+  "app/upstreams/express_pipeline.py": 22,
   "app/upstreams/express_sdk.py": 3,
   "app/upstreams/request_preparation.py": 3
 }
