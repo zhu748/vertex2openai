@@ -14,7 +14,7 @@ from test_schema_contract_fidelity import SchemaRouteHarness
 from upstreams import express_sdk
 
 
-PRIVATE = "v2o_emit_fixture"
+PRIVATE = "router_emit"
 HEAD = {"name": PRIVATE, "willContinue": True, "partialArgs": [
     {"jsonPath": "$.content", "stringValue": "First ", "willContinue": True}]}
 TAIL = {"partialArgs": [{"jsonPath": "$.content", "stringValue": "second."}]}

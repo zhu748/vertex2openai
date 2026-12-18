@@ -144,7 +144,7 @@ class IncompleteResponsesCalls(SchemaRouteHarness):
         # Only generation transport name is fixed, so provider fixtures can return it.
         alias = MODEL + "-antitruncation-nonstream"
         self.settings["anti_truncation_mode"] = "nonstream"
-        private = "v2o_emit_fixture"
+        private = "router_emit"
         def fragment(name, ident, text):
             return {"functionCall": {"name": name, "id": ident, "willContinue": True,
                     "partialArgs": [{"jsonPath": "$.content", "stringValue": text, "willContinue": True}]}}

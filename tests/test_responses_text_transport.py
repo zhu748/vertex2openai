@@ -55,7 +55,7 @@ class ResponsesTextTransport(SchemaRouteHarness):
     async def test_buffered_alias_does_not_reorder_or_reassign_genuine_provider_signatures(self):
         self.settings.update(anti_truncation_mode="both", cross_channel_fallback=False)
         alias = MODEL + "-antitruncation-nonstream"
-        private_name = "v2o_emit_fixture"
+        private_name = "router_emit"
 
         def signed(part, value):
             return {**part, "thoughtSignature": base64.b64encode(value).decode()}
@@ -104,7 +104,7 @@ class ResponsesTextTransport(SchemaRouteHarness):
     async def test_cookie_private_fragments_in_later_records_keep_earlier_real_siblings(self):
         self.channel = "web_proxy"
         self.settings["anti_truncation_mode"] = "stream"
-        private = "v2o_emit_fixture"
+        private = "router_emit"
         alias = MODEL + "-antitruncation-stream"
 
         def row(parts=(), finish=None):
@@ -156,7 +156,7 @@ class ResponsesTextTransport(SchemaRouteHarness):
     async def test_normal_stop_fragments_need_valid_typed_fields_and_matching_private_call_ids(self):
         self.settings.update(anti_truncation_mode="nonstream", cross_channel_fallback=False, retry_max=2)
         alias = MODEL + "-antitruncation-nonstream"
-        private = "v2o_emit_fixture"
+        private = "router_emit"
         visible = "Unrelated provider thought."
         sibling = assistant("real-call", b"real call signature")
 
@@ -215,7 +215,7 @@ class ResponsesTextTransport(SchemaRouteHarness):
         self.usage_metadata = {"promptTokenCount": 7, "candidatesTokenCount": 3, "totalTokenCount": 10}
         visible = {"text": "A genuine reasoning-only answer.", "thought": True, "thoughtSignature": "YQ=="}
         whitespace = {"text": " \t", "thought": True}
-        private_name = "v2o_emit_fixture"
+        private_name = "router_emit"
         complete = {"functionCall": {"name": private_name, "id": "owned", "args": {"content": ""}},
                     "thoughtSignature": "Y2xvc2VkLXByaXZhdGU="}
         unfinished = {"functionCall": {"name": private_name, "id": "owned", "willContinue": True},

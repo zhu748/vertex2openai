@@ -654,6 +654,7 @@ class _StreamAttemptState:
         self.pending_safety_html = ""
         self.retry_error = None  # 非 None = 本次尝试应重试（携错误对象）
         self.terminated = False  # 已发出错误帧 + [DONE]，交付就此结束
+        self.tag_stopped = False  # 命中自定义截停标签且无确认最终用量时不伪造估算用量
 
     def note_block(self, block: str | StreamPromptBlock) -> None:
         if isinstance(block, StreamPromptBlock):
@@ -790,6 +791,28 @@ def _safety_before_error_frames(gen: "CookieGeneration", st: "_StreamAttemptStat
     return frames
 
 
+def _apply_stream_meta_event(gen: "CookieGeneration", st: _StreamAttemptState, status: str, data: Any) -> bool:
+    if status == "finish":
+        st.finish_raw = data
+        return True
+    if status == "safety":
+        # 安全分与 finish 同块到达（最后一块）：先暂存，等去重器
+        # flush 完尾段再输出。旧实现在循环内即时 yield，预填充 +
+        # 短回复场景下会插在去重器攒住的正文尾段**之前**，把安全块
+        # 嵌进正文中间（2026-10 修复）。
+        st.pending_safety_html = safety_ratings_presentation(
+            data, structured_output=wants_json_output(gen.request_obj)
+        )
+        return True
+    if status == "usage":
+        st.usage_meta = merge_usage_metadata(st.usage_meta, data)
+        return True
+    if status == "tag_stop_cutoff":
+        st.tag_stopped = True
+        return True
+    return False
+
+
 async def _stream_attempt_frames(gen: "CookieGeneration", events: AsyncIterator, st: _StreamAttemptState, attempt: int):
     """单次尝试的事件消费循环：原始事件 → OpenAI 帧（QUA-P1-1 拆分）。
 
@@ -899,16 +922,8 @@ async def _stream_attempt_frames(gen: "CookieGeneration", events: AsyncIterator,
                 if out:
                     yield _choice_frame(gen, content=out)
 
-        elif status == "finish":
-            st.finish_raw = data
-        elif status == "safety":
-            # 安全分与 finish 同块到达（最后一块）：先暂存，等去重器
-            # flush 完尾段再输出。旧实现在循环内即时 yield，预填充 +
-            # 短回复场景下会插在去重器攒住的正文尾段**之前**，把安全块
-            # 嵌进正文中间（2026-10 修复）。
-            st.pending_safety_html = safety_ratings_presentation(data, structured_output=wants_json_output(gen.request_obj))
-        elif status == "usage":
-            st.usage_meta = merge_usage_metadata(st.usage_meta, data)
+        elif _apply_stream_meta_event(gen, st, status, data):
+            continue
         elif status == "blocked":
             st.note_block(data)
             if gen.text_transport and type(data) is StreamPromptBlock and data.before_generation:
@@ -1032,10 +1047,12 @@ async def _finalize_cookie_stream(gen: "CookieGeneration", st: _StreamAttemptSta
         yield _choice_frame(gen, finish_reason=no_body_finish)
         finish_reason = no_body_finish
 
-    if gen.want_usage:
+    if gen.want_usage and not (st.tag_stopped and not st.usage_meta):
         usage = _final_usage(usage_meta, gen.request_obj,
                              _stream_usage_fragments(usage_prefix, st.ordinary_metadata))
         yield make_usage_chunk(gen.response_id, gen.model_display, usage, created=gen.response_created)
+    else:
+        usage = None
 
     destination = getattr(gen, "signature_destination", UNQUALIFIED)
     note_accepted_destination(gen.request_obj, destination)
@@ -1047,7 +1064,7 @@ async def _finalize_cookie_stream(gen: "CookieGeneration", st: _StreamAttemptSta
     if _has_traced_chat_usage(st.usage_meta):
         # This attempt reached its normal terminal. The SSE usage chunk is
         # optional, but measured usage is upstream trace evidence either way.
-        record_usage(usage if gen.want_usage else map_usage(st.usage_meta))
+        record_usage(usage if usage is not None else map_usage(st.usage_meta))
     yield "data: [DONE]\n\n"
 
     elapsed = time.time() - gen.start_time
@@ -1252,7 +1269,7 @@ def _whole_object_events(obj: dict, strip_thoughts: bool, text_decoder: Any,
     events = extract_events(obj, strip_thoughts=strip_thoughts, boundary=boundary,
                             responses_output=responses_output)
     if text_decoder:
-        events = text_decoder.cookie_events(events)
+        events = text_decoder.cookie_events(events, buffered=True)
     if not responses_output:
         return list(events)  # Preserve the ordinary Chat event materializer.
     # Drop the fragment body after its owner, if any, inspected it. Never pin

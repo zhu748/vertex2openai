@@ -482,7 +482,7 @@ class TranslatedScopedModelRoutes(DualChannelHarness):
                     else:
                         self.assertNotIn("systemInstruction", wire)
                     if target == scope_alias:
-                        self.assertTrue(wire["tools"][0]["functionDeclarations"][0]["name"].startswith("v2o_emit_"))
+                        self.assertEqual(wire["tools"][0]["functionDeclarations"][0]["name"], "router_emit")
                     if target.endswith("-search"):
                         self.assertEqual(wire["tools"], [{"googleSearch": {}}])
 

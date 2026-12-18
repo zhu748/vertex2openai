@@ -213,8 +213,20 @@ function modelFieldValue(key) {
   return el.type === 'checkbox' ? el.checked : el.value;
 }
 function modelWireValue(key, raw) {
-  if ($(key).type !== 'number') return raw;
-  return raw === '' ? (key === 'first_reply_timeout_seconds' ? 0 : null) : Number(raw);
+  if ($(key).type === 'number') {
+    if (raw !== '') return Number(raw);
+    if (key === 'first_reply_timeout_seconds') return 0;
+    if (key === 'anti_truncation_stop_count') return SETTINGS_SCHEMA.numeric_defaults[key] ?? 2;
+    return null;
+  }
+  if (
+    key === 'anti_truncation_transport_tool_name' ||
+    key === 'anti_truncation_stop_tag' ||
+    key === 'anti_truncation_stop_exempt_tag'
+  ) {
+    return typeof raw === 'string' ? raw.trim() : raw;
+  }
+  return raw;
 }
 function sameExpectation(left, right) {
   // Editable model settings are scalar; null and absence are deliberately distinct.
@@ -851,8 +863,20 @@ function renderCaps(capture = true) {
   if (m === '__global__') {
     applyModelParamFields(m);
     $('anti_truncation_mode').disabled = true;
+    [
+      'anti_truncation_transport_tool_name',
+      'anti_truncation_meow_compat',
+      'anti_truncation_tag_stop',
+      'anti_truncation_stop_tag',
+      'anti_truncation_stop_count',
+      'anti_truncation_stop_exempt_tag',
+      'anti_truncation_stop_usage_wait'
+    ].forEach((id) => {
+      const el = $(id);
+      if (el) el.disabled = false;
+    });
     $('anti-truncation-note').textContent =
-      '请先选择具体模型再设置其后缀；普通无后缀名称始终不启用抗截断。';
+      '请先选择具体模型再设置其后缀；普通无后缀名称始终不启用抗截断。下方预设工具与标签截停可在此配置全局默认。';
     $('caps-summary').innerHTML =
       '<span class="text-xs text-neutral-500">全局默认作用域：下面的值对所有未设 ★ 专属的模型生效。切到具体模型可查看该模型的能力与专属值。</span>';
     ['thinking_g3_level', 'image_size', 'image_aspect_ratio'].forEach((id) => {
@@ -905,6 +929,18 @@ function renderCaps(capture = true) {
   }
   applyModelParamFields(m); // 按模型填入专属/全局参数值（含 curAR）
   $('anti_truncation_mode').disabled = !cap.supports_anti_truncation;
+  [
+    'anti_truncation_transport_tool_name',
+    'anti_truncation_meow_compat',
+    'anti_truncation_tag_stop',
+    'anti_truncation_stop_tag',
+    'anti_truncation_stop_count',
+    'anti_truncation_stop_exempt_tag',
+    'anti_truncation_stop_usage_wait'
+  ].forEach((id) => {
+    const el = $(id);
+    if (el) el.disabled = !cap.supports_anti_truncation;
+  });
   $('anti-truncation-note').textContent = cap.supports_anti_truncation
     ? '保存为该模型专属后刷新客户端列表；仅选择已开启的抗截断后缀才使用抗截断，普通名称不启用。'
     : '该模型不支持文本函数传输，不提供抗截断版本。';

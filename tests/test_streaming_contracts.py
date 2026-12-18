@@ -273,9 +273,11 @@ class SettingsTests(unittest.TestCase):
         self.assertIsNone(transport.decoder().call("declared", {}))
 
     def test_random_tool_name_collision_has_a_bound(self):
-        name = "v2o_emit_" + "a" * 24
-        obj = req(tools=[{"type": "function", "function": {"name": name}}]).model_copy(
-            update={"model": MODEL + "-antitruncation-stream"})
+        name = "router_" + "a" * 24
+        obj = req(tools=[
+            {"type": "function", "function": {"name": "router_emit"}},
+            {"type": "function", "function": {"name": name}},
+        ]).model_copy(update={"model": MODEL + "-antitruncation-stream"})
         with mock.patch.object(at.secrets, "token_hex", return_value="a" * 24) as random:
             with self.assertRaises(at.AntiTruncationError):
                 at.prepare_transport(obj, MODEL, {"anti_truncation_mode": "stream"})

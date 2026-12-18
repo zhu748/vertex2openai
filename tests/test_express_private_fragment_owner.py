@@ -14,7 +14,7 @@ from test_schema_contract_fidelity import SchemaRouteHarness
 
 class ExpressPrivateFragmentOwners(SchemaRouteHarness):
     async def test_conflicting_ids_and_oneof_values_never_complete_ordinary_translated_reply(self):
-        private = "v2o_emit_fixture"
+        private = "router_emit"
         self.settings.update(anti_truncation_mode="both", retry_max=0, cross_channel_fallback=False)
         with patch.object(anti_truncation.secrets, "token_hex", return_value="fixture"):
             for protocol in ("openai", "claude"):

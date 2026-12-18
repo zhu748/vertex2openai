@@ -61,7 +61,7 @@ class CookiePromptBlockUsageRoutes(SchemaRouteHarness):
             self.assertEqual(req.method, "POST")
             variables = json.loads(req.content)["variables"]
             private_tools = [fn["name"] for tool in variables.get("tools", [])
-                             for fn in tool.get("functionDeclarations", []) if fn["name"].startswith("v2o_emit_")]
+                             for fn in tool.get("functionDeclarations", []) if fn["name"] == "router_emit"]
             self.assertEqual(len(private_tools), int(wrapped))
             records = attempts[len(sources)]
             source = PhysicalBody(b"\n".join(json.dumps(record).encode() for record in records))

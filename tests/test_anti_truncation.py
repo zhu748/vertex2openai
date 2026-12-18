@@ -73,9 +73,11 @@ class AutoTransportChoiceRoutes(SchemaRouteHarness):
             wire = body.get("variables", body)
             names = [fn["name"] for tool in wire.get("tools", []) for fn in tool.get("functionDeclarations", [])]
             selector = wire.get("toolConfig", {}).get("functionCallingConfig", {})
-            private = [item for item in names if item.startswith("v2o_emit_")]
+            private = [item for item in names if item == "router_emit"]
             self.sent.append((names, selector, private))
-            parts = [real] if names else [{"text": text}]
+            allowed = selector.get("allowedFunctionNames", selector.get("allowed_function_names"))
+            callable_real = bool(names) and (allowed is None or name in allowed)
+            parts = [real] if callable_real else ([] if private else [{"text": text}])
             if private:
                 parts.insert(0, {"functionCall": {"name": private[0], "args": {"content": text}}})
             result = {"candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": "STOP"}]}
@@ -100,36 +102,44 @@ class AutoTransportChoiceRoutes(SchemaRouteHarness):
                   mock.patch.object(cookie_delivery, "open_upstream_client", open_studio)):
                 for self.channel in ("api_key", "web_proxy"):
                     for alias in ("stream", "nonstream"):
-                        for selection, wrapped, mode in (("auto", True, "ANY"), ("Auto", True, "ANY"),
-                                ("AUTO", True, "ANY"), ("NONE", False, None), ("REQUIRED", False, "ANY"),
-                                (named, False, "ANY")):
+                        for selection, wrapped, mode, expect_real in (
+                                ("auto", True, "ANY", True), ("Auto", True, "ANY", True),
+                                ("AUTO", True, "ANY", True), ("NONE", True, "ANY", False),
+                                ("REQUIRED", False, "ANY", True), (named, False, "ANY", True)):
                             with self.subTest(channel=self.channel, alias=alias, selection=selection):
                                 self.sent.clear()
                                 reply = await self.client.post("/v1/chat/completions", json={
                                     "model": MODEL + "-antitruncation-" + alias, "stream": True,
                                     "messages": [{"role": "user", "content": "Look up the city parks."}],
                                     "tools": [other, TOOL], "tool_choice": selection})
-                                self.assert_delivery(reply, real, text, wrapped=wrapped, mode=mode, named=selection is named)
+                                self.assert_delivery(
+                                    reply, real, text, wrapped=wrapped, mode=mode,
+                                    named=selection is named, expect_real=expect_real,
+                                )
 
-    def assert_delivery(self, reply, real, text, *, wrapped, mode, named):
+    def assert_delivery(self, reply, real, text, *, wrapped, mode, named, expect_real):
         self.assertEqual(reply.status_code, 200, reply.text)
         (names, selector, private), = self.sent
         self.assertEqual((len(private), selector.get("mode")), (int(wrapped), mode))
         call = real["functionCall"]
         self.assertEqual([item for item in names if item not in private],
                          ["estimate_cost", call["name"]] if mode else [])
+        allowed = selector.get("allowedFunctionNames", selector.get("allowed_function_names"))
         if named:
-            self.assertEqual(selector.get("allowedFunctionNames", selector.get("allowed_function_names")), [call["name"]])
+            self.assertEqual(allowed, [call["name"]])
+        elif wrapped and not expect_real:
+            self.assertEqual(allowed, private)
         self.assertTrue(reply.text.endswith("data: [DONE]\n\n"))
-        self.assertNotIn("v2o_emit_", reply.text)
+        self.assertNotIn("router_emit", reply.text)
         self.assertEqual(content(reply.text), text if wrapped or not mode else "")
         events = chunks(reply.text)
         self.assertFalse(any("error" in event for event in events), reply.text)
         choices = [c for event in events for c in event["choices"]]
-        self.assertEqual([c["finish_reason"] for c in choices if c["finish_reason"]], ["tool_calls" if mode else "stop"])
+        self.assertEqual([c["finish_reason"] for c in choices if c["finish_reason"]],
+                         ["tool_calls" if expect_real else "stop"])
         calls = [tc for c in choices for tc in c["delta"].get("tool_calls", [])]
-        self.assertEqual([tc["id"] for tc in calls if tc.get("id")], [call["id"]] if mode else [])
-        if mode:
+        self.assertEqual([tc["id"] for tc in calls if tc.get("id")], [call["id"]] if expect_real else [])
+        if expect_real:
             self.assertEqual([tc["function"]["name"] for tc in calls if tc["function"].get("name")], [call["name"]])
             self.assertEqual(json.loads("".join(tc["function"].get("arguments", "") for tc in calls)), call["args"])
             self.assertEqual([tc["extra_content"]["google"]["thought_signature"] for tc in calls if tc.get("extra_content")],
@@ -172,11 +182,10 @@ class PrivateDefaultFinishRoutes(SchemaRouteHarness):
         def provider(req):
             wire = json.loads(req.content)
             names = [fn["name"] for group in wire["tools"] for fn in group["functionDeclarations"]]
-            private, = (item for item in names if item.startswith("v2o_emit_"))
+            private, = (item for item in names if item == "router_emit")
             self.assertEqual([item for item in names if item != private], [name] if has_tool else [])
             config = wire["toolConfig"]["functionCallingConfig"]
-            self.assertEqual(bool(config.get("streamFunctionCallArguments", config.get("stream_function_call_arguments"))),
-                             not has_tool)
+            self.assertTrue(bool(config.get("streamFunctionCallArguments", config.get("stream_function_call_arguments"))))
             self.assertTrue(req.url.path.endswith(":streamGenerateContent"))
             first = {"name": private, "args": {"content": answer}} if has_tool else {
                 "name": private, "willContinue": True,
@@ -212,7 +221,7 @@ class PrivateDefaultFinishRoutes(SchemaRouteHarness):
                             **({"tools": [TOOL]} if has_tool else {})})
                         self.assertEqual(reply.status_code, 200)
                         self.assertEqual(reply.text.count("data: [DONE]\n\n"), 1)
-                        self.assertNotIn("v2o_emit_", reply.text)
+                        self.assertNotIn("router_emit", reply.text)
                         self.assertNotIn("cHJpdmF0ZQ==", reply.text)
                         (source,) = physical
                         events = chunks(reply.text)
@@ -386,18 +395,28 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(req.model_dump_json(), before)
         self.assertEqual(wrapped.tools[0], TOOL)
         self.assertEqual(wrapped.tool_choice, "required")
-        self.assertFalse(transport.native_stream)
+        self.assertTrue(transport.native_stream)
         self.assertEqual(wrapped.messages[-1].role, "user")
-        # Use the public message model directly; historical calls must not enable
-        # partial streaming on genuine tool traffic.
+        # Native argument streaming handles both private text transport and tool history.
         from models import OpenAIMessage
         history = req.model_copy(update={"tools": None, "messages": [*req.messages,
             OpenAIMessage(role="tool", content="result", tool_call_id="abc")]})
         _, transport = at.prepare_transport(history, MODEL, {"anti_truncation_mode": "both"}, native_stream=True)
-        self.assertFalse(transport.native_stream)
+        self.assertTrue(transport.native_stream)
 
     def test_incompatible_contracts_bypass(self):
-        cases = [{"tool_choice": "none"}, {"tool_choice": "required"},
+        # Built-in router_emit still wraps tool_choice="none" (forcing only router_emit),
+        # while preset transport tools bypass on tool_choice="none".
+        none_req = transport_request(tools=[TOOL], tool_choice="none")
+        wrapped_none, none_transport = at.prepare_transport(none_req, MODEL, {"anti_truncation_mode": "both"})
+        self.assertIsNotNone(none_transport)
+        self.assertEqual(wrapped_none.tool_choice, {"type": "function", "function": {"name": "router_emit"}})
+        self.assertEqual(none_transport.client_tool_names, frozenset())
+        self.assertIsNone(at.prepare_transport(
+            none_req, MODEL,
+            {"anti_truncation_mode": "both", "anti_truncation_transport_tool_name": "read_database"},
+        )[1])
+        cases = [{"tool_choice": "required"},
                  {"tool_choice": {"type": "function", "function": {"name": "read_database"}}},
                  {"response_format": {"type": "json_object"}}, {"n": 2},
                  {"tools": [{"type": "web_search"}]},
@@ -707,7 +726,7 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
                 allow_finish.set()
         self.assertEqual(content(body), "firstlast")
         self.assertNotIn("ordinary_parts", body)
-        self.assertNotIn("v2o_emit_", body)
+        self.assertNotIn("router_emit", body)
         self.assertTrue(body.endswith("data: [DONE]\n\n"))
         self.assertEqual(chunks(body)[-1]["usage"]["total_tokens"], 15)
         self.assertEqual([c["finish_reason"] for p in chunks(body) for c in p["choices"] if c["finish_reason"]], ["stop"])
@@ -739,7 +758,7 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
                 body = await self.body(result)
             self.assertEqual(content(body), "wire answer")
             self.assertEqual(len(captured), 1)
-            self.assertNotIn("v2o_emit_", body)
+            self.assertNotIn("router_emit", body)
         finally:
             await client.aio.aclose()
             client.close()
@@ -754,7 +773,7 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
             stream_options={"include_usage": True}), generate=generate)
         body = await self.body(result)
         self.assertEqual(content(body), "prefix of answer: rest")
-        self.assertNotIn("v2o_emit_", body)
+        self.assertNotIn("router_emit", body)
         self.assertEqual(chunks(body)[-1]["usage"]["total_tokens"], 15)
 
     async def test_express_429_and_preview_fallback(self):
@@ -858,14 +877,14 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.status_code, 200)
                 text = content(body) if stream else json.loads(body)["choices"][0]["message"]["content"]
                 self.assertEqual(text, "cookie answer")
-                self.assertNotIn("v2o_emit_", body)
+                self.assertNotIn("router_emit", body)
 
     async def test_cookie_preserves_real_calls_and_retries_429(self):
         for stream in (False, True):
             _, body, _ = await self.cookie(transport_request(stream=stream, tools=[TOOL]), real_tool=True)
             self.assertIn("read_database", body)
             self.assertIn("cmVhbC1zaWduYXR1cmU=", body)
-            self.assertNotIn("v2o_emit_", body)
+            self.assertNotIn("router_emit", body)
         _, body, seen = await self.cookie(transport_request(stream=True), retry=True)
         self.assertEqual(len(seen), 2)
         self.assertEqual(content(body), "cookie answer")

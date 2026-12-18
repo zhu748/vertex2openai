@@ -2,6 +2,12 @@
 
 import math
 
+from anti_truncation_rules import (
+    STOP_USAGE_WAIT_MODES,
+    validate_stop_exempt_tag,
+    validate_stop_tag,
+    validate_transport_tool_name,
+)
 import config
 from config import EXPRESS_UA_PROFILES
 from proxies.protocols import validate_proxy_uri
@@ -21,6 +27,7 @@ def validate_keepalive_url(url: str, allow_private: bool = False) -> bool:
 
 _SETTING_ENUMS = {
     "anti_truncation_mode": ("off", "nonstream", "stream", "both"),
+    "anti_truncation_stop_usage_wait": STOP_USAGE_WAIT_MODES,
     "prefill_mode": ("smart", "keep_turn", "minimal", "off"),
     "native_thinking_mode": ("request", "off", "console"),
     "sampling_policy": ("auto", "deprecated", "allowed"),
@@ -31,6 +38,7 @@ _SETTING_ENUMS = {
 }
 # 数值键的允许范围（与读取侧的钳位逻辑一致，如 get_retry_settings 0-50/0-120）
 _SETTING_NUMERIC_RANGE = {
+    "anti_truncation_stop_count": (1, 1000),
     "retry_max": (0, 50),
     "first_reply_timeout_seconds": (0.0, config.MAX_TIMEOUT_SECONDS),
     "resumable_disconnect_grace_seconds": (0.0, config.MAX_TIMEOUT_SECONDS),
@@ -88,6 +96,12 @@ def _check_setting_value(key: str, v) -> str | None:
             len(v) > 128 or not v.isascii() or any(ord(c) < 32 or ord(c) == 127 for c in v)
         ):
             return "cookie_authuser 必须是不含控制字符的 ASCII 请求头，最多 128 字符。"
+        if key == "anti_truncation_transport_tool_name":
+            return validate_transport_tool_name(v)
+        if key == "anti_truncation_stop_tag":
+            return validate_stop_tag(v)
+        if key == "anti_truncation_stop_exempt_tag":
+            return validate_stop_exempt_tag(v)
         return None
     if default is None:
         # default_temperature / default_top_p / default_max_tokens：None=不注入，或数字
@@ -122,6 +136,13 @@ def validate_settings_patch(patch: dict, keys_scope=None) -> dict | None:
         err = _check_setting_value(k, v)
         if err:
             return {"field": k, "error": err}
+    if "anti_truncation_stop_exempt_tag" in patch and (
+        keys_scope is None or "anti_truncation_stop_exempt_tag" in keys_scope
+    ):
+        exempt = patch["anti_truncation_stop_exempt_tag"]
+        stop_tag = patch.get("anti_truncation_stop_tag")
+        if isinstance(exempt, str) and exempt and isinstance(stop_tag, str) and exempt == stop_tag:
+            return {"field": "anti_truncation_stop_exempt_tag", "error": "豁免标签不能与截停标签相同。"}
     return None
 
 

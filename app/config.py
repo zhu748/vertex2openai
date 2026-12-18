@@ -1,4 +1,4 @@
-﻿from typing import Optional
+from typing import Optional
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from credential_config import parse_cookie_records, parse_key_records
 from proxy_config import parse_proxy_list
@@ -59,6 +59,22 @@ class AppSettings(BaseSettings):
     GOOGLE_PROJECT_IDS: Optional[str] = None    # optional positional projects for Cookie strings
     EXPERIMENT_FLAGS: Optional[str] = None      # experimentFlagsBinary (optional; paste from a console request if needed)
 
+    # Anti-truncation alignment settings (aligned with ken050210/vertex-streaming-anti-truncation)
+    ANTI_TRUNCATION_TRANSPORT_TOOL_NAME: Optional[str] = None
+    TRANSPORT_TOOL_NAME: Optional[str] = None
+    ANTI_TRUNCATION_MEOW_COMPAT: Optional[bool] = None
+    MEOW_COMPAT: Optional[bool] = None
+    ANTI_TRUNCATION_TAG_STOP: Optional[bool] = None
+    TAG_STOP: Optional[bool] = None
+    ANTI_TRUNCATION_STOP_TAG: Optional[str] = None
+    STOP_TAG: Optional[str] = None
+    ANTI_TRUNCATION_STOP_COUNT: Optional[int] = None
+    STOP_COUNT: Optional[int] = None
+    ANTI_TRUNCATION_STOP_EXEMPT_TAG: Optional[str] = None
+    STOP_EXEMPT_TAG: Optional[str] = None
+    ANTI_TRUNCATION_STOP_USAGE_WAIT: Optional[str] = None
+    STOP_USAGE_WAIT: Optional[str] = None
+
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
 
@@ -87,6 +103,44 @@ SSL_CERT_FILE = _settings.SSL_CERT_FILE
 VERTEX_BASE_URL = _settings.VERTEX_BASE_URL
 KEEPALIVE_URL = _settings.KEEPALIVE_URL
 KEEPALIVE_INTERVAL_SECONDS = _settings.KEEPALIVE_INTERVAL
+
+ANTI_TRUNCATION_TRANSPORT_TOOL_NAME = (
+    _settings.ANTI_TRUNCATION_TRANSPORT_TOOL_NAME
+    if _settings.ANTI_TRUNCATION_TRANSPORT_TOOL_NAME is not None
+    else (_settings.TRANSPORT_TOOL_NAME or "")
+).strip()
+ANTI_TRUNCATION_MEOW_COMPAT = bool(
+    _settings.ANTI_TRUNCATION_MEOW_COMPAT
+    if _settings.ANTI_TRUNCATION_MEOW_COMPAT is not None
+    else (_settings.MEOW_COMPAT or False)
+)
+ANTI_TRUNCATION_TAG_STOP = bool(
+    _settings.ANTI_TRUNCATION_TAG_STOP
+    if _settings.ANTI_TRUNCATION_TAG_STOP is not None
+    else (_settings.TAG_STOP or False)
+)
+ANTI_TRUNCATION_STOP_TAG = (
+    _settings.ANTI_TRUNCATION_STOP_TAG
+    if _settings.ANTI_TRUNCATION_STOP_TAG is not None
+    else (_settings.STOP_TAG or "tucao")
+).strip() or "tucao"
+_raw_stop_count = (
+    _settings.ANTI_TRUNCATION_STOP_COUNT
+    if _settings.ANTI_TRUNCATION_STOP_COUNT is not None
+    else _settings.STOP_COUNT
+)
+ANTI_TRUNCATION_STOP_COUNT = _raw_stop_count if isinstance(_raw_stop_count, int) and 1 <= _raw_stop_count <= 1000 else 2
+ANTI_TRUNCATION_STOP_EXEMPT_TAG = (
+    _settings.ANTI_TRUNCATION_STOP_EXEMPT_TAG
+    if _settings.ANTI_TRUNCATION_STOP_EXEMPT_TAG is not None
+    else (_settings.STOP_EXEMPT_TAG or "")
+).strip()
+_raw_stop_wait = (
+    _settings.ANTI_TRUNCATION_STOP_USAGE_WAIT
+    if _settings.ANTI_TRUNCATION_STOP_USAGE_WAIT is not None
+    else (_settings.STOP_USAGE_WAIT or "immediate")
+).strip()
+ANTI_TRUNCATION_STOP_USAGE_WAIT = _raw_stop_wait if _raw_stop_wait in ("immediate", "250ms", "natural") else "immediate"
 
 GOOGLE_COOKIE = _settings.GOOGLE_COOKIE
 GOOGLE_COOKIES = _settings.GOOGLE_COOKIES
@@ -119,6 +173,14 @@ if UPSTREAM_MODE not in ("api_key", "web_proxy", "mixed"):
 DEFAULT_SETTINGS = {
     # 仅模型专属有效：控制发布哪些抗截断后缀；普通名称始终不启用。
     "anti_truncation_mode": "off",        # off | nonstream | stream | both
+    # 抗截断传输与标签截停（对齐 ken050210/vertex-streaming-anti-truncation）
+    "anti_truncation_transport_tool_name": ANTI_TRUNCATION_TRANSPORT_TOOL_NAME,
+    "anti_truncation_meow_compat": ANTI_TRUNCATION_MEOW_COMPAT,
+    "anti_truncation_tag_stop": ANTI_TRUNCATION_TAG_STOP,
+    "anti_truncation_stop_tag": ANTI_TRUNCATION_STOP_TAG,
+    "anti_truncation_stop_count": ANTI_TRUNCATION_STOP_COUNT,
+    "anti_truncation_stop_exempt_tag": ANTI_TRUNCATION_STOP_EXEMPT_TAG,
+    "anti_truncation_stop_usage_wait": ANTI_TRUNCATION_STOP_USAGE_WAIT,
     # 思考
     "thinking_g3_level": "",              # 空=按模型各自默认(3.6-flash=medium/pro=high/flash-lite=minimal/4-neon·4-hydrogen=high)；也可强制 minimal|low|medium|high|xhigh（xhigh 仅 4 Neon/Hydrogen，其余模型就近压到 high）
     # 生图
@@ -334,6 +396,13 @@ DEFAULT_SETTINGS = {
 PER_MODEL_KEYS = [
     "first_reply_timeout_seconds",
     "anti_truncation_mode",
+    "anti_truncation_transport_tool_name",
+    "anti_truncation_meow_compat",
+    "anti_truncation_tag_stop",
+    "anti_truncation_stop_tag",
+    "anti_truncation_stop_count",
+    "anti_truncation_stop_exempt_tag",
+    "anti_truncation_stop_usage_wait",
     "native_thinking_mode",
     "thinking_g3_level",
     "image_size",

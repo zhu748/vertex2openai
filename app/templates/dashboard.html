@@ -1121,48 +1121,71 @@
          </details>
         </div>
         <p class="text-xs text-neutral-500 mt-2" id="anti-truncation-note">默认仅 3.5 Flash-Lite 提供抗截断后缀；普通无后缀名称始终不启用。</p>
+        <details class="field-help mt-3" id="anti-truncation-advanced">
+         <summary>预设正文工具、小猫兼容与自定义标签截停</summary>
+         <div class="space-y-3 mt-3">
+          <div>
+           <label class="lbl mb-1" for="anti_truncation_transport_tool_name">预设正文工具名（留空使用内置 router_emit）</label>
+           <input class="inp" id="anti_truncation_transport_tool_name" placeholder="例如 game_content、submit_story_output、soliumbra_reply" type="text"/>
+          </div>
+          <div class="flex items-center justify-between gap-3">
+           <span class="text-sm">小猫兼容模式（Meowssiah 2.1.5+）</span>
+           <label class="switch">
+            <input aria-label="小猫兼容模式" id="anti_truncation_meow_compat" type="checkbox"/>
+            <span class="slider"></span>
+           </label>
+          </div>
+          <div class="flex items-center justify-between gap-3">
+           <span class="text-sm">启用自定义标签截停（仅抗截断生效时应用）</span>
+           <label class="switch">
+            <input aria-label="启用自定义标签截停" id="anti_truncation_tag_stop" type="checkbox"/>
+            <span class="slider"></span>
+           </label>
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+           <div>
+            <label class="lbl mb-1" for="anti_truncation_stop_tag">截停标签名</label>
+            <input class="inp" id="anti_truncation_stop_tag" placeholder="tucao" type="text"/>
+           </div>
+           <div>
+            <label class="lbl mb-1" for="anti_truncation_stop_count">完整出现次数</label>
+            <input class="inp" id="anti_truncation_stop_count" max="1000" min="1" step="1" type="number"/>
+           </div>
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+           <div>
+            <label class="lbl mb-1" for="anti_truncation_stop_exempt_tag">豁免块标签名（留空关闭）</label>
+            <input class="inp" id="anti_truncation_stop_exempt_tag" placeholder="例如 konatan_planning~" type="text"/>
+           </div>
+           <div>
+            <label class="lbl mb-1" for="anti_truncation_stop_usage_wait">截停后用量等待</label>
+            <select aria-label="截停后用量等待" class="inp" id="anti_truncation_stop_usage_wait">
+             <option value="immediate">立即断流（默认）</option>
+             <option value="250ms">最多等 250ms 收取用量</option>
+             <option value="natural">等上游自然结束</option>
+            </select>
+           </div>
+          </div>
+         </div>
+        </details>
         <div class="helpbox" id="h_at">
-         将正文放入临时函数的
-         <code>
-          content
-         </code>
-         参数，网关还原为普通回复，不执行任何函数。
+         默认使用固定内置函数
+         <code>router_emit</code>
+         的
+         <code>content</code>
+         参数传输正文（保留 Vertex 隐式前缀缓存；仅当客户端工具名以
+         <code>router_emit</code>
+         开头时退回随机名），网关还原为普通回复，不执行任何函数。
          <br/>
-         <b>
-          非流式
-         </b>
-         ：等上游完整返回再交付；客户端仍可开启 SSE。
+         <b>非流式</b>：等上游完整返回再交付；客户端仍可开启 SSE。
          <br/>
-         <b>
-          流式
-         </b>
-         ：Express 对支持的 Gemini 3+ 模型使用增量函数参数流（3.1 Flash-Lite 除外）；Cookie 通道、旧模型和混合真实工具请求在函数参数完整后还原。全局“假流式”开启时也会等待完整结果。
+         <b>流式</b>：Express 对支持的 Gemini 3+ 模型使用原生增量参数流（3.1 Flash-Lite 除外），客户端工具与工具历史也可并行启用原生参数流；Cookie 通道和旧模型在完整函数参数返回后还原。全局“假流式”开启时也会等待完整结果。
          <br/>
-         生图、搜索、结构化输出、多候选以及明确指定
-         <code>
-          tool_choice
-         </code>
-         的请求自动跳过。普通自定义函数及其历史记录保留。
+         <b>预设正文工具与小猫兼容</b>：预设已声明单必填字符串正文工具（如 <code>game_content</code>、<code>submit_story_output</code>）或 <code>soliumbra_reply</code> 时，可填写原工具名复用其声明并逐段还原；开启小猫兼容模式时支持 Meowssiah 2.1.5+ 字段按序重命名，无工具声明的普通文本自动回退 <code>router_emit</code>。
          <br/>
-         <b>
-          启用条件
-         </b>
-         ：只在客户端选择已开启的
-         <code>
-          -antitruncation-stream
-         </code>
-         或
-         <code>
-          -antitruncation-nonstream
-         </code>
-         模型时使用；普通模型名称始终不启用，旧请求参数也不会开启或覆盖后缀。仅作用于 OpenAI 对话端点。
+         <b>自定义标签截停</b>：开启后仅在抗截断生效时计数最外层精确、无属性、区分大小写的 <code>&lt;标签&gt;…&lt;/标签&gt;</code>（可配豁免块），保留命中的结束标签并丢弃其后内容。
          <br/>
-         <b>
-          后缀设置
-         </b>
-         ：先选择具体模型，设置显示的后缀并“保存为该模型专属”，再刷新客户端模型列表。不提供全局开启。默认仅 Gemini 4 Argon 和 Gemini 3.8 Flash 显示两种后缀，清除专属设置会恢复各自内置默认。
-         <br/>
-         该方式不能保证消除截断或拒绝；输出 Token 上限、网络中断及上游限制仍然适用，也会增加少量提示词与函数格式开销。
+         <b>启用条件</b>：只在客户端选择已开启的 <code>-antitruncation-stream</code> 或 <code>-antitruncation-nonstream</code> 模型时使用；普通模型名称始终不启用。先选择具体模型设置后缀并“保存为该模型专属”，再刷新客户端模型列表。
         </div>
        </div>
        <!-- 控制台注入（可按模型覆盖） -->

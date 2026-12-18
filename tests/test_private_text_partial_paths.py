@@ -85,7 +85,7 @@ class PrivateTextPathRoutes(SchemaRouteHarness):
             sdk.close()
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(len(posts), 1)
-        self.assertNotIn("v2o_emit_", response.text)
+        self.assertNotIn("router_emit", response.text)
         return chunks(response.text)
 
     async def test_equivalent_private_fragments_deliver_text_and_preserve_late_quota(self):

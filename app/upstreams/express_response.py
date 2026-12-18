@@ -79,9 +79,12 @@ def sdk_fragment_summary(
                 kinds.add("thought" if getattr(part, "thought", None) else "text")
             if getattr(part, "thought_signature", None):
                 kinds.add("signature")
-            if (call := sdk_function_call(part, active=bool(active_calls and active_calls.get(index)))) is not None:
+            active_public = bool(active_calls and active_calls.get(index))
+            if (call := sdk_function_call(part, active=active_public)) is not None:
                 name = call.name
-                if transport_name is not None and (name == transport_name or (not name and transport_streaming)):
+                if transport_name is not None and (
+                    name == transport_name or (not name and transport_streaming and not active_public)
+                ):
                     kinds.add("text_transport")
                 else:
                     if name in declared_names and len(names) < 8:

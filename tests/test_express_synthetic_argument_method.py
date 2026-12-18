@@ -93,8 +93,8 @@ class SyntheticArgumentMethodTests(SchemaRouteHarness):
                         real = (path != "/v1/responses" and stream and not after
                                 and suffix != "-antitruncation-nonstream")
                         self.assertEqual(method, "streamGenerateContent" if real else "generateContent")
-                        self.assertEqual(any(n.startswith("v2o_emit_") for n in names), bool(suffix))
+                        self.assertEqual("router_emit" in names, bool(suffix))
                         self.assertEqual("fixture" in names, tools)
                         eligible = (not suffix and tools) or (
-                            suffix == "-antitruncation-stream" and not tools and not history and base == MODEL)
+                            suffix == "-antitruncation-stream" and base == MODEL)
                         self.assertIs(flag, True if real and eligible else None)

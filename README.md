@@ -1073,21 +1073,26 @@ Google Cloud 已于 2026-11-19 停止向新项目和非活跃项目提供 [Gemin
 
 ### 实现与兼容范围
 
-代理为每次请求声明一个随机命名的正文传输函数，要求模型把正文写入其 `content` 字符串。返回时在原生响应解析阶段将该函数还原为普通 assistant 文本；**不执行函数，也不把临时函数调用交给客户端**。真实自定义函数的声明、调用和思考签名保持独立，仍由原有工具链处理。
+代理默认使用固定工具名 `router_emit` 声明内置正文传输函数（便于复用 Vertex 隐式前缀缓存；仅当客户端已有以 `router_emit` 开头的工具名时才退回到 `router_<24位十六进制>` 随机名），要求模型把正文写入其 `content` 字符串。返回时在原生响应解析阶段将该函数还原为普通 assistant 文本；**不执行函数，也不把临时函数调用交给客户端**。真实自定义函数的声明、调用和思考签名保持独立，仍由原有工具链处理。
+
+同时支持以下与 [`ken050210/vertex-streaming-anti-truncation`](https://github.com/ken050210/vertex-streaming-anti-truncation) 对齐的高级传输能力（均可在控制台「模型参数 → 抗截断进阶选项」中按全局或单模型配置，或通过环境变量设置初始值）：
+
+- **预设正文工具（`anti_truncation_transport_tool_name` / `TRANSPORT_TOOL_NAME`）**：留空使用内置 `router_emit`；填写工具名（如 `game_content`、`submit_story_output` 或 `soliumbra_reply`）时直接复用客户端预设声明的工具，支持任意单一必填字符串字段（如 `content`、`response`）以及 `soliumbra_reply` 多栏目结构化正文渲染。
+- **小猫 / 喵赛亚 2.1.5+ 兼容（`anti_truncation_meow_compat` / `MEOW_COMPAT`）**：针对 `soliumbra_reply` 启用确定性字段别名（如 `a_think_nya` / `b_game_content` 或动态 `p00_...` 列名 + `propertyOrdering`）并放行独立 `context` 工具调用；无工具的纯文本轮次自动回退到内置 `router_emit`。
+- **自定义标签停流（`anti_truncation_tag_stop` / `TAG_STOP`）**：默认关闭。开启后在流式与整取路径按最外层完整 `<tag>...</tag>` 配对精确计数（区分大小写、无属性、跨任意分片边界），达到 `anti_truncation_stop_count`（`STOP_COUNT`，默认 `2`）次后在 `</tag>` 处截断并返回 `stop`。支持豁免标签 `anti_truncation_stop_exempt_tag`（`STOP_EXEMPT_TAG`，例如 `planning~` / `think`）忽略其内部的标签配对，以及停流后用量等待策略 `anti_truncation_stop_usage_wait`（`STOP_USAGE_WAIT`：`immediate` / `250ms` / `natural`）。
 
 | 请求路径/能力 | 流式抗截断的实际交付方式 |
 |---|---|
-| Express + 支持增量函数参数的 Gemini 3+ 文本模型 | 发送 `streamFunctionCallArguments`，直接读取 `partialArgs` 中的字符串片段并输出 `delta.content` |
+| Express + 支持增量函数参数的 Gemini 3+ 文本模型（含带真实工具或工具历史的请求） | 发送 `streamFunctionCallArguments`，直接读取 `partialArgs`（含无值路径收尾分片）增量输出 `delta.content`；同轮真实客户端工具分片并行合并校验后完整交付 |
 | 同上，但请求含内建工具（`-search` 别名、Google Search / 代码执行 / URL 上下文等） | 不发送参数流式开关；搜索与函数调用同时保留，工具调用在参数完整后一次交付 |
 | Gemini 3.1 Flash-Lite、旧模型、旧 SDK | 等完整函数参数返回后还原；不发送不支持的增量参数字段 |
-| Cookie / batchGraphql | 不发送参数流式字段（实测上游从不返回分片）；等完整函数对象到达后还原正文 |
-| 请求声明真实工具或携带工具历史 | 保留真实工具；正文传输函数仍完整还原。Express 的普通工具参数分片仅用于生成进度识别，完整校验后交付 |
+| Cookie / batchGraphql | 不发送参数流式字段（实测上游从不返回分片）；等完整函数对象到达后还原正文（同样支持预设单字段、`soliumbra_reply`、小猫兼容与标签停流） |
 | 全局假流式、非流式抗截断模式 | 等上游完整响应后交付 |
 | `/v1beta/models/...`、`/v1/models/...` 原生 POST 透传 | 保持原始请求和响应，不应用此选项；原生模型目录不加入本地抗截断别名 |
 
 Google 的增量函数参数流有模型限制，详情见[官方说明](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/tools/function-calling#streaming-fc)。Vertex 不支持该开关与内建工具并用（`400 INVALID_ARGUMENT: Streaming function call arguments is not supported with Built-in tools.`），代理在发送前按请求中的工具类型判断并省略该开关。若上游仍以 400 明确拒绝该字段且尚未交付内容，Express 会移除该字段再用完整参数模式重试一次。
 
-生图、音频、Live、嵌入等非文本生成模型不添加抗截断别名。搜索、结构化输出、多候选，以及显式 `tool_choice=none/required/指定函数` 的请求会自动跳过包装并记录原因，以保留客户端约定。搜索模型不再额外组合抗截断别名。
+生图、音频、Live、嵌入等非文本生成模型不添加抗截断别名。搜索、结构化输出、多候选，以及显式 `tool_choice=required/指定函数`（内置模式）会自动跳过包装并记录原因；内置 `router_emit` 在 `tool_choice=none` 时仍可包装正文传输并保持客户端工具不可调用，而指定预设正文工具时 `tool_choice=none` 或与目标工具冲突的 `tool_choice`/`toolConfig` 会自动跳过包装。搜索模型不再额外组合抗截断别名。
 
 Chat Completions 在包装前校验旧版工具字段：`functions` 只允许省略、`null` 或 `[]`；请求级 `function_call` 只允许省略、`null` 或不改变工具选择的 `"auto"`、`"none"`；assistant 历史中的非 `null` `function_call` 不受支持。其他情况返回 HTTP 400。请改用 `tools`、`tool_choice`，以及历史中的 `tool_calls` 和按 `tool_call_id` 匹配的工具结果。仍接受的旧版选择字符串或带 `tool_call_id` 的 `role: "function"` 结果可使请求跳过包装；省略旧字段或传入允许的空值本身不会跳过包装。
 
@@ -1285,7 +1290,7 @@ Express 若在已发出 HTTP 200 后收到上游 HTTP 错误，不能改写已�
 
 本功能的合成函数传输思路参考：
 
-- [ken050210/vertex-streaming-anti-truncation](https://github.com/ken050210/vertex-streaming-anti-truncation)：原生 `partialArgs` 流式还原及模型传输版本划分。
+- [ken050210/vertex-streaming-anti-truncation](https://github.com/ken050210/vertex-streaming-anti-truncation)：原生 `partialArgs` 流式还原（含多工具/工具历史与无值路径收尾）、固定 `router_emit` 隐式前缀缓存、预设单字段正文工具、`soliumbra_reply` / 喵赛亚 2.1.5+ 兼容、自定义标签停流（含豁免标签与用量等待策略）及模型传输版本划分。
 - [Xeltra233/Antigravity-gateway](https://github.com/Xeltra233/Antigravity-anti-truncation-gateway)：动态合成正文工具、真实工具隔离与回复还原；另查阅了其 [experimental 分支](https://github.com/Xeltra233/Antigravity-gateway/tree/experimental)。
 - 原始讨论：[LINUX DO](https://linux.do/t/topic/2619263)、[Discord 抗截断思路](https://discord.com/channels/1134557553011998840/1543451029553545346)、[Discord 转码讨论](https://discord.com/channels/1134557553011998840/1475468066640105514)。Discord 原文需相应访问权限，本次未读取。
 

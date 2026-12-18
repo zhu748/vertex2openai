@@ -45,6 +45,7 @@ class TranslatedOutputCeiling(SchemaRouteHarness):
             body.update(input=MESSAGES, max_output_tokens=maximum, store=False)
         else:
             body.update(messages=MESSAGES, max_tokens=maximum)
+        self.settings["anti_truncation_transport_tool_name"] = "preset_reply" if bypass else ""
         if bypass:
             body["tool_choice"] = {"type": "none"} if protocol == "messages" else "none"
         body.update(extra or {})
@@ -62,7 +63,7 @@ class TranslatedOutputCeiling(SchemaRouteHarness):
         wire, = bodies
         self.assertEqual(wire["generationConfig"].get("maxOutputTokens"), maximum)
         names = [d["name"] for t in wire.get("tools", []) for d in t.get("functionDeclarations", [])]
-        self.assertEqual(any(name.startswith("v2o_emit_") for name in names), private)
+        self.assertEqual("router_emit" in names, private)
 
     async def test_ceiling_uses_actual_delivery_in_all_translated_protocols(self):
         # model, requested suffix, client stream, incompatible tool choice, fake delivery, requested cap, unary cap

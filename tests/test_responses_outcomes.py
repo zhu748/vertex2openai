@@ -261,7 +261,7 @@ class ResponsesOutcomes(SchemaRouteHarness):
                             self.assertEqual("variables" in wire, self.channel == "web_proxy")
                             if model != MODEL:
                                 generation = wire.get("variables", wire)
-                                self.assertTrue(any(fn["name"].startswith("v2o_emit_") for tool in generation["tools"]
+                                self.assertTrue(any(fn["name"] == "router_emit" for tool in generation["tools"]
                                                     for fn in tool.get("functionDeclarations", [])))
                             self.assert_count_delta(before, success=1, error=0,
                                                     tokens=(7, 7) if self.channel == "api_key" else (0, 0))

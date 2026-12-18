@@ -138,7 +138,7 @@ class ChatNativeToolSignatures(SchemaRouteHarness):
                         self.assertNotIn("thoughtSignature", fenced)
 
     async def test_synthetic_transport_cannot_erase_the_fence_when_it_discards_private_text(self):
-        private_name = "v2o_emit_fixture"
+        private_name = "router_emit"
         private = {"functionCall": {"id": "private", "name": private_name, "args": {"content": "decoded"}}}
         self.settings["anti_truncation_mode"] = "both"
         with patch.object(anti_truncation.secrets, "token_hex", return_value="fixture"):
@@ -159,7 +159,7 @@ class ChatNativeToolSignatures(SchemaRouteHarness):
 
     async def test_private_text_keeps_a_separate_explicit_signed_empty_thought_on_exact_echo(self):
         self.settings["anti_truncation_mode"] = "both"
-        name, ident = "v2o_emit_fixture", "city-tool-with-empty-thought"
+        name, ident = "router_emit", "city-tool-with-empty-thought"
         private = {"functionCall": {"id": "private", "name": name, "args": {"content": "decoded"}},
                    "thoughtSignature": b64(b"private text call")}
         bare = {"thoughtSignature": b64(b"private late signature")}
@@ -204,7 +204,7 @@ class ChatNativeToolSignatures(SchemaRouteHarness):
     async def test_chat_empty_thought_extension_does_not_change_buffered_claude_order(self):
         self.settings["anti_truncation_mode"] = "both"
         self.channel = "api_key"
-        name = "v2o_emit_fixture"
+        name = "router_emit"
         private = {"functionCall": {"id": "private", "name": name, "args": {"content": "Checking both cities."}}}
         empty = {"text": "", "thought": True, "thoughtSignature": b64(b"separate empty thought")}
         first, second = (provider_call(f"city-{n}", bytes([n])) for n in (1, 2))

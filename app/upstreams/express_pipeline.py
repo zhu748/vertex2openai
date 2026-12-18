@@ -18,6 +18,7 @@ from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional
 import config as app_config
 import model_capabilities as mc
 from anti_truncation import TextTransport, buffered_sse, supports_argument_stream
+from anti_truncation_tag_stop import STOP_USAGE_WAIT_SECONDS
 from express_endpoint import is_location_pin_failure
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from first_reply import (
@@ -342,7 +343,7 @@ async def _fake_stream_response_frames(
     require_complete_response(raw_gemini_response)
     if text_transport:
         decoder = text_transport.decoder()
-        raw_gemini_response = decoder.restore_sdk(raw_gemini_response)
+        raw_gemini_response = decoder.restore_sdk(raw_gemini_response, buffered=True)
         decoder.validate_end()
     if not is_gemini_response_valid(raw_gemini_response):
         raise ValueError("上游假流式响应无有效内容。")
@@ -443,6 +444,18 @@ class _StreamMeters:
         self.final_p_tk = self.final_usage["prompt_tokens"]
         self.final_c_tk = self.final_usage["completion_tokens"]
         self.final_t_tk = self.final_usage["total_tokens"]
+
+    def clear_usage(self) -> None:
+        self.usage_metadata = {}
+        self.final_usage = {}
+        self.final_p_tk = 0
+        self.final_c_tk = 0
+        self.final_t_tk = 0
+
+    def mark_tag_stop(self) -> None:
+        for index, finish in list(self.candidate_finishes.items()):
+            if finish is None:
+                self.candidate_finishes[index] = "STOP"
 
     def check_candidates(self, chunk: Any) -> Any:
         """Check the raw batch before assemblers or clients consume any of its parts."""
@@ -1072,10 +1085,45 @@ class SDKGeneration:
                     with suppress(Exception):
                         await close()
 
+    async def _drain_tag_stop_usage(
+        self, source_iter: Any, text_decoder: Any, meters: _StreamMeters,
+    ) -> None:
+        tag_stop = text_decoder.tag_stop
+        if tag_stop is None:
+            return
+        if tag_stop.usage_wait != "immediate" and not tag_stop.has_final_sdk_usage():
+            deadline = (
+                time.monotonic() + STOP_USAGE_WAIT_SECONDS
+                if tag_stop.usage_wait == "250ms"
+                else None
+            )
+            while True:
+                if await _request_disconnected(self.fastapi_request):
+                    break
+                try:
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        tail_chunk = await asyncio.wait_for(anext(source_iter), timeout=remaining)
+                    else:
+                        tail_chunk = await anext(source_iter)
+                except (StopAsyncIteration, TimeoutError):
+                    break
+                except Exception:
+                    break
+                tag_stop.observe_sdk_frame(tail_chunk)
+                if tag_stop.usage_wait == "250ms" and tag_stop.has_final_sdk_usage():
+                    break
+        meters.clear_usage()
+        final_usage = tag_stop.final_sdk_usage()
+        if final_usage is not None:
+            meters.note_usage(final_usage)
+
     async def _emit_attempt_frames(
         self, first_reply: FirstReplyGuard, stream_gen_obj: Any, attempt: int, attempt_started: float,
         stream_started: float, *, route: _SDKAttempt,
-    ):
+    ) -> AsyncIterator[str]:
         """单次尝试的帧发射（QUA-P1-1 拆分自 stream_frames）。
 
         逐尝试装配（工具索引 / 参数流合并器 / 去重器 / 预填充先行帧 /
@@ -1085,6 +1133,11 @@ class SDKGeneration:
         # 预填充智能兼容：把预填充文本作为回复开头先发出（仅一次）；
         # 按真实候选 index 独立裁剪模型可能复述的前缀，重试时重建。
         # 每次 attempt 都重置 tool_calls 序号（重试会重发整轮）
+        stream_args_on = bool(
+            self.gen_config_dict.get("tool_config", {})
+            .get("function_calling_config", {})
+            .get("stream_function_call_arguments")
+        )
         st = _AttemptFrameState(
             meters=_StreamMeters(),
             tool_indexer=ToolCallIndexer(
@@ -1094,8 +1147,8 @@ class SDKGeneration:
             text_decoder=self.text_transport.decoder() if self.text_transport else None,
             tool_assembler=(
                 ToolStreamAssembler()
-                if self.text_transport is None
-                and self.gen_config_dict.get("tool_config", {}).get("function_calling_config", {}).get("stream_function_call_arguments")
+                if stream_args_on
+                and (self.text_transport is None or bool(self.text_transport.client_tool_names))
                 else None
             ),
             prefills=(
@@ -1126,9 +1179,11 @@ class SDKGeneration:
         # 按 choice index 追踪首帧：OpenAI 官方帧序的首个 delta
         # 携带 role:"assistant"（Cookie 通道同口径；旧实现缺失，
         # 严格按官方 SDK 消费流的客户端会识别不出角色）。
+        source_iter = stream_gen_obj.__aiter__()
+        has_tag_stop = bool(text_decoder and text_decoder.tag_stop is not None)
 
         async for chunk_item_call in first_reply.iterate(
-            stream_gen_obj, sdk_has_reply
+            source_iter, sdk_has_reply
         ):
             kinds = ()
             if capture_fragments:
@@ -1152,15 +1207,25 @@ class SDKGeneration:
                 kind_summary = f"，类型 {' / '.join(kinds)}" if kinds else ""
                 log.info(f"📥 [首个上游分片] {self.request_obj.model}：第 {attempt + 1} 次尝试等待 "
                          f"{elapsed:.1f} 秒收到分片{kind_summary}。")
-            if getattr(chunk_item_call, "usage_metadata", None):
+            if not has_tag_stop and getattr(chunk_item_call, "usage_metadata", None):
                 meters.note_usage(chunk_item_call.usage_metadata)
 
             # 支持 n>1：按候选序号逐个输出
             require_unblocked_response(chunk_item_call)
             chunk_item_call = meters.check_candidates(chunk_item_call)
             if text_decoder:
-                chunk_item_call = text_decoder.restore_sdk(chunk_item_call)
-            if tool_assembler:
+                chunk_item_call = text_decoder.restore_sdk(
+                    chunk_item_call, allow_public_partial=tool_assembler is not None
+                )
+                if has_tag_stop and getattr(chunk_item_call, "usage_metadata", None):
+                    meters.note_usage(chunk_item_call.usage_metadata)
+            tag_cutoff = bool(text_decoder and text_decoder.stopped_by_tag)
+            if tag_cutoff:
+                meters.mark_tag_stop()
+                if tool_assembler:
+                    tool_assembler.active.clear()
+                    tool_assembler.queues.clear()
+            elif tool_assembler:
                 chunk_item_call = tool_assembler.restore_sdk(
                     chunk_item_call, can_discard_on_cap=can_discard_on_cap, _lend_unchanged=True)
                 if capture_fragments and (remaining := sum(map(len, tool_assembler.active.values()))) != pending_calls:
@@ -1175,6 +1240,9 @@ class SDKGeneration:
                     first_reply=first_reply,
                 ):
                     yield frame
+            if tag_cutoff:
+                await self._drain_tag_stop_usage(source_iter, text_decoder, meters)
+                break
 
         if tool_assembler:
             tool_assembler.validate_end()
@@ -1235,8 +1303,10 @@ class SDKGeneration:
             yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
         # P1-8：Express 真流式此前从不发 usage 块，客户端只能显示 0；
-        # 上游没给 usage 时退三个标量（全 0）。
-        if wants_usage(self.request_obj):
+        # 上游没给 usage 时退三个标量（全 0）；标签截停未收到最终用量时不伪造。
+        if wants_usage(self.request_obj) and not (
+            text_decoder and text_decoder.stopped_by_tag and not meters.final_usage
+        ):
             yield make_usage_chunk(
                 self.response_id_for_stream,
                 self.request_obj.model,
@@ -1522,7 +1592,7 @@ class SDKGeneration:
                 response_obj_call, self.text_transport.tool_name if self.text_transport else None)
         if self.text_transport:
             decoder = self.text_transport.decoder(allow_empty_incomplete=True) if typed_output else self.text_transport.decoder()
-            response_obj_call = decoder.restore_sdk(response_obj_call)
+            response_obj_call = decoder.restore_sdk(response_obj_call, buffered=True)
             decoder.validate_end()
         if not is_gemini_response_valid(response_obj_call, allow_empty_length=typed_output):
             if typed_output:
