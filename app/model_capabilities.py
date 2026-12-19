@@ -19,6 +19,9 @@
 - 全量档位重核（aistudio.google.com/docs/thinking + /docs/latest-model，2026-11-19）：
   XHIGH 仅 Gemini 4 Neon / 4 Hydrogen 支持（两者默认 high，四档 low/medium/high/xhigh）；
   minimal 官方明确「Gemini 4 与 3.8-flash 不支持」；4 Argon / Carbon / 3.8-flash 默认 medium。
+- Gemini Helium（2026-12-18 官方模型页 + 开发者指南）：五档 minimal/low/medium/high(默认)/xhigh，
+  名字不带版本号（按未知型号前向安全处理：采样参数默认已废弃）；单次默认输出上限 65536，
+  超过 65536 需显式开启长解码（最高 1048576）。
 """
 
 import re
@@ -96,11 +99,13 @@ def _supports_minimal(major: int, minor: int, is_pro: bool) -> bool:
     return (major, minor) <= _MINIMAL_MAX_VERSION
 
 
-# 官方支持 XHIGH 的型号名单（aistudio thinking 文档，核对于 2026-11-19）：
-# 仅 Gemini 4 Neon / 4 Hydrogen——两者四档 low/medium/high(默认)/xhigh。
+# 官方支持 XHIGH 的型号名单（aistudio thinking 文档，核对于 2026-11-19；
+# Gemini Helium 开发者指南，核对于 2026-12-19）：
+# - Gemini 4 Neon / 4 Hydrogen——四档 low/medium/high(默认)/xhigh；
+# - Gemini Helium——五档 minimal/low/medium/high(默认)/xhigh（minimal 仅 API，Antigravity 不提供）。
 # XHIGH 不能按版本号推导（同为 4 系的 Argon / Carbon 就没有），只能按名单维护；
 # 新型号发布后查官方档位表再增补。
-_XHIGH_MODELS = ("gemini-4-neon", "gemini-4-hydrogen")
+_XHIGH_MODELS = ("gemini-4-neon", "gemini-4-hydrogen", "gemini-helium")
 
 
 def _supports_xhigh(name: str) -> bool:
@@ -211,7 +216,7 @@ def strip_known_suffixes(name: str) -> str:
     for suf in ("-search", "-1k", "-2k", "-4k", "-512"):
         if n.endswith(suf):
             n = n[: -len(suf)]
-    n = re.sub(r"-think-(minimal|low|medium|high|off|none)$", "", n)
+    n = re.sub(r"-think-(minimal|low|medium|high|xhigh|off|none)$", "", n)
     return n
 
 
@@ -383,7 +388,9 @@ def _compute_profile(name: str) -> Dict[str, Any]:
         if temp_dep:
             allowed -= {"temperature", "top_p", "top_k"}
         max_nonstream_tokens = None
-        if major >= 4:
+        # Helium 名字不带版本号（major 回落到 3），但其 xhigh 档位与 Neon/Hydrogen 同级，
+        # 单次默认输出上限同为 65536（官方开发者指南：超过 65536 需显式开启长解码）。
+        if major >= 4 or _supports_xhigh(name):
             max_nonstream_tokens = 65536 if _supports_xhigh(name) else 32768
         return {
             "family": "g3",

@@ -758,6 +758,7 @@ Chat Completions 也等最终正文的 ASGI 发送完成后才登记用于历史
 - **采样参数弃用**：自 **Gemini 3.6 Flash / 3.5 Flash-Lite 起（及所有更新/未来模型）**，`temperature`/`top_p`/`top_k` 已废弃（现被忽略、未来返回 400），代理会**自动移除**；更早的 3.x（如 3.0–3.5 非 lite）仍可用，但官方建议保持默认。
 - **`candidate_count`**：所有 Gemini 3.x 不支持，自动移除。
 - **思考**：Gemini 3.x 用 `thinking_level`（`minimal`/`low`/`medium`/`high`/`xhigh`，不可完全关闭；各模型默认不同，如 3.6-flash=medium、pro=high、flash-lite=minimal、4-neon/4-hydrogen=high）；
+  - **`gemini-helium`**：官方五档 `minimal`（仅 API，Antigravity 不提供）/ `low` / `medium` / `high`（默认）/ `xhigh`；文本输入输出，图片、音频、视频与 PDF 文档输入；1,048,576 上下文窗口，单次默认输出上限 65,536（超过需显式开启长解码，最高 1,048,576）；`temperature`/`top_p`/`top_k` 已废弃，网关自动移除。
   - **`gemini-4-neon` / `gemini-4-hydrogen`**：网关支持 `low`、`medium`、`high`（默认）和 `xhigh`。请求中的 `xhigh` 只有在下述「跟随请求」规则下才决定出站档位；在不支持该档的 3.x/4.x 文本模型上会折到 `high`。
   - **`gemini-3.7-flash`**：网关默认 `medium`，最低合法档为 `low`，不下发 `minimal`。**2.5 Flash/Pro 文本模型**在转译接口不下发 `thinkingConfig`，因此不能用这些控制台选项或请求字段 `thinking_budget` 指定它们的预算。
   - **原生思考控制（`native_thinking_mode`）**：控制台「思考强度」卡片的下拉，支持「保存为该模型专属」。
@@ -1009,6 +1010,7 @@ Express 文本通道保留普通 `type: "function"` 声明的自定义函数语�
 ```json
 {
   "models": [
+    "gemini-helium",
     "gemini-4-argon",
     "gemini-4-carbon",
     "gemini-4-hydrogen",

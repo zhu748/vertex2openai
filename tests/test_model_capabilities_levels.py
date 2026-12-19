@@ -4,6 +4,7 @@
       aistudio.google.com/docs/latest-model（Neon 条目）。
 
 官方档位表（本次全量重核的结论，逐型号锁定为回归）：
+  gemini-helium       minimal / low / medium / high(默认) / xhigh（2026-12-18 官方模型页 + 开发者指南）
   gemini-4-neon        low / medium / high(默认) / xhigh
   gemini-4-hydrogen    low / medium / high(默认) / xhigh
   gemini-4-carbon      low / medium(默认) / high
@@ -15,7 +16,7 @@
   gemini-3.1-flash-lite minimal(默认) / low / medium / high
   gemini-3-pro-preview low / high(默认)
   官方另注明：minimal 不支持 Gemini 4 全系与 3.8-flash；
-             xhigh 仅 4 Neon / 4 Hydrogen。
+             xhigh 仅 4 Neon / 4 Hydrogen / Helium（Helium 另支持 minimal）。
 3.7-flash / 3.5-flash / 3-flash-preview 不在官方表中，沿用项目既有的
 家族判定（3.7 无 minimal、3.6- 有 minimal；出处见 model_capabilities.py）。
 """
@@ -26,6 +27,7 @@ import model_capabilities as mc
 
 # (模型, 官方合法档位集合, 官方默认档)
 OFFICIAL_LEVEL_MATRIX = [
+    ("gemini-helium", {"minimal", "low", "medium", "high", "xhigh"}, "high"),
     ("gemini-4-neon", {"low", "medium", "high", "xhigh"}, "high"),
     ("gemini-4-hydrogen", {"low", "medium", "high", "xhigh"}, "high"),
     ("gemini-4-carbon", {"low", "medium", "high"}, "medium"),
@@ -61,6 +63,7 @@ class OfficialLevelMatrixTests(unittest.TestCase):
 
     def test_xhigh_only_on_neon_and_hydrogen(self):
         for model, has_xhigh in (("gemini-4-neon", True), ("gemini-4-hydrogen", True),
+                                 ("gemini-helium", True),
                                  ("gemini-4-argon", False), ("gemini-4-carbon", False),
                                  ("gemini-3.8-flash", False), ("gemini-3.6-flash", False),
                                  ("gemini-3.1-pro-preview", False)):
@@ -69,8 +72,9 @@ class OfficialLevelMatrixTests(unittest.TestCase):
                 self.assertEqual("xhigh" in levels, has_xhigh, model)
 
     def test_effort_xhigh_passes_through_on_xhigh_models(self):
-        """reasoning_effort=xhigh 在 Neon/Hydrogen 上保留第四档（旧实现折成 high）。"""
+        """reasoning_effort=xhigh 在 Neon/Hydrogen/Helium 上保留第四档（旧实现折成 high）。"""
         for model, expected in (("gemini-4-neon", "xhigh"), ("gemini-4-hydrogen", "xhigh"),
+                                ("gemini-helium", "xhigh"),
                                 ("gemini-4-argon", "high"), ("gemini-4-carbon", "high"),
                                 ("gemini-3.8-flash", "high"), ("gemini-3-pro", "high")):
             with self.subTest(model=model):
@@ -85,6 +89,30 @@ class OfficialLevelMatrixTests(unittest.TestCase):
         self.assertEqual(mc.resolve_thinking("gemini-4-neon", request, {})["level"], "xhigh")
         request.model = "gemini-4-carbon"
         self.assertEqual(mc.resolve_thinking("gemini-4-carbon", request, {})["level"], "high")
+
+    def test_helium_level_matrix_and_output_ceiling(self):
+        """Helium 官方五档 + 默认 high + 64K 单次上限 + 采样参数废弃。"""
+        prof = mc.get_profile("gemini-helium")
+        self.assertEqual(prof["thinking_kind"], "level")
+        self.assertEqual(prof["thinking_levels"],
+                         {"minimal", "low", "medium", "high", "xhigh"})
+        self.assertEqual(prof["default_level"], "high")
+        self.assertEqual(prof["max_nonstream_output_tokens"], 65536)
+        self.assertTrue(prof["supports_stream_fc_args"])
+        for key in ("temperature", "top_p", "top_k", "candidate_count"):
+            self.assertNotIn(key, prof["allowed_sampling"], key)
+        self.assertEqual(prof["sampling_advice"], "deprecated")
+        # 预填充/关闭原生思考：Helium 有 minimal，压制应降到 minimal（而非 low）
+        request = type("R", (), {"reasoning_effort": "xhigh",
+                                 "model_extra": None, "model": "gemini-helium"})()
+        resolved = mc.resolve_thinking("gemini-helium", request, {"native_thinking_mode": "off"})
+        self.assertEqual(resolved["level"], "minimal")
+        self.assertFalse(resolved["include_thoughts"])
+
+    def test_helium_think_alias_suffix_is_stripped(self):
+        """-think-xhigh 别名后缀应被剥离后再做家族识别（旧正则漏了 xhigh）。"""
+        self.assertEqual(mc.strip_known_suffixes("gemini-helium-think-xhigh"), "gemini-helium")
+        self.assertEqual(mc.strip_known_suffixes("gemini-helium-think-minimal"), "gemini-helium")
 
     def test_console_level_whitelist_accepts_xhigh(self):
         """控制台强制档位 thinking_g3_level=xhigh 能下发到 Neon（合法档校验通过）。"""
@@ -107,6 +135,7 @@ class OfficialLevelMatrixTests(unittest.TestCase):
         request = type("R", (), {"reasoning_effort": None,
                                  "model_extra": None, "model": "gemini-4-neon"})()
         for model, expected in (("gemini-4-neon", "high"), ("gemini-4-hydrogen", "high"),
+                                ("gemini-helium", "high"),
                                 ("gemini-4-carbon", "medium"), ("gemini-4-argon", "medium")):
             with self.subTest(model=model):
                 resolved = mc.resolve_thinking(model, request, {})

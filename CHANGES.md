@@ -2,6 +2,15 @@
 
 基于原版 `vertex2openai-main`（2026-09-01），持续完善兼容性、可靠性和代码组织。
 
+## 未发布：新增 Gemini Helium 模型（五档思考 + 多模态输入）
+
+- 依据官方模型页（`docs.cloud.google.com/gemini/platform/models/gemini/helium`）与开发者指南（2026-12-18 发布，核对于 2026-12-19）：`gemini-helium` 支持五档思考 `minimal`（仅 API，Antigravity 不提供）/ `low` / `medium` / `high`（默认）/ `xhigh`；文本输入输出，图片、音频、视频与 PDF 文档输入；1,048,576 上下文窗口，单次默认输出上限 65,536（超过需显式开启长解码，最高 1,048,576）。
+- `vertexModels.json`：新增 `gemini-helium` 分组（五档思考、`max_nonstream_output_tokens: 65536`、`supports_stream_fc_args: true`、`sampling_deprecated: true`），并加入顶层 `models` 列表；分组按五档单独建类，不并入 `gemini-4-xhigh`（后者无 `minimal`）。
+- `app/model_capabilities.py`：`_XHIGH_MODELS` 名单加入 `gemini-helium`（名字不带版本号，不能按版本推导）；xhigh 型号的单次输出上限统一为 65536（此前仅 `major >= 4` 才有值，Helium 会回落到 3 系而无上限）；`-think-xhigh` 别名后缀补入剥离正则（旧正则漏了 `xhigh`，别名档位提示会失效）。
+- 内置家族判定在目录覆盖缺席时同样正确：Helium 无版本号 → `major` 回落 3，但 `_supports_xhigh` 命中后档位为五档、默认 `high`、采样参数按"未知未来型号"剥离（与官方"所有更新/未来模型已废弃采样参数"一致）。
+- 多模态输入（图片 / 音频 / 视频 / PDF）沿用既有 `inlineData` / `fileData` 透传通道，无需按模型改动；Helium 的输出仅为文本（官方 Modalities：Text 输入输出，Image / Audio / Video 仅输入）。
+- 回归：`tests/test_model_capabilities_levels.py` 的官方档位矩阵加入 Helium（五档 + 默认 `high`），并新增 64K 单次上限、采样废弃、`-think-xhigh` 别名剥离、压制降到 `minimal` 四项断言。
+
 ## 未发布：总预算过期后不再发起重试
 
 - 5xx/429 与异常两条重试分支在诊断读取与关闭之后补一次预算复核：总预算已过期就直接以 504 结束，不再多发一次上游请求、多占一个并发名额（此前只有上游给出 Retry-After 时才会顺带复核）。
