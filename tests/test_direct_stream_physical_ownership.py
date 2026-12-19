@@ -399,7 +399,12 @@ class PhysicalOwnershipTests(SchemaRouteHarness):
                 previous_errors = stats.get_json_stats()["error"]
                 sender = asyncio.create_task(peer.run())
                 try:
-                    await asyncio.wait_for(source.waiting_for_tail.wait(), 1)
+                    # Same 2s ceiling as the other waiting_for_tail waits in this
+                    # file (lines 244/515): a shared CI runner can stall a subsecond
+                    # event loop long enough to trip the old 1s cap (flaky on
+                    # test (3.11), 2026-12-19), while the assertion itself is
+                    # event-based and stays unaffected.
+                    await asyncio.wait_for(source.waiting_for_tail.wait(), 2)
                     await peer.drop()
                     await asyncio.wait_for(source.closing.wait(), 1)
                     # The budget passes during close, but peer cancellation

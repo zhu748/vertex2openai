@@ -2,6 +2,11 @@
 
 基于原版 `vertex2openai-main`（2026-09-01），持续完善兼容性、可靠性和代码组织。
 
+## 未发布：放宽一处 CI 偶发超时的等待上限（与文件内惯例对齐）
+
+- `tests/test_direct_stream_physical_ownership.py` 的 `test_peer_cancellation_before_deadline_is_not_reported_as_timeout`：`waiting_for_tail` 等待上限 1s→2s，与本文件另两处同类等待（244/515 行的 2s）一致；断言本身是事件判定，不受影响。
+- 背景：e120dd0 的 CI `test (3.11)` 上该用例 `channel='cookie'` 子项偶发超时（共享 runner 事件循环停顿可超过 1s），本地 25 连跑全过（单次约 0.9s）；与该提交的模型目录改动无关，镜像 build（amd64/arm64）本身均成功，仅 publish 被 test 门禁连带跳过。
+
 ## 未发布：新增 Gemini Helium 模型（五档思考 + 多模态输入）
 
 - 依据官方模型页（`docs.cloud.google.com/gemini/platform/models/gemini/helium`）与开发者指南（2026-12-18 发布，核对于 2026-12-19）：`gemini-helium` 支持五档思考 `minimal`（仅 API，Antigravity 不提供）/ `low` / `medium` / `high`（默认）/ `xhigh`；文本输入输出，图片、音频、视频与 PDF 文档输入；1,048,576 上下文窗口，单次默认输出上限 65,536（超过需显式开启长解码，最高 1,048,576）。
