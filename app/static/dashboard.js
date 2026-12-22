@@ -13,10 +13,20 @@
   let toastTimer;
   function toast(m) {
     const t = $('toast');
-    clearTimeout(toastTimer);
-    t.textContent = m;
-    t.classList.add('show');
-    toastTimer = setTimeout(() => t.classList.remove('show'), 4000);
+    const isErr = /^❌/.test(String(m || ''));
+    if (t) {
+      clearTimeout(toastTimer);
+      t.textContent = m;
+      if (typeof window.showToast === 'function' && $('toastHost')) {
+        t.classList.remove('show');
+        window.showToast(m, { type: isErr ? 'error' : 'info', duration: isErr ? 4500 : 2600 });
+        return;
+      }
+      t.classList.add('show');
+      toastTimer = setTimeout(() => t.classList.remove('show'), 4000);
+    } else if (typeof window.showToast === 'function') {
+      window.showToast(m, { type: isErr ? 'error' : 'info', duration: isErr ? 4500 : 2600 });
+    }
   }
   function fmt(n) {
     return (n || 0).toLocaleString('en-US');
@@ -34,11 +44,7 @@
     }
   }
   // SEC-P2-3：撤销全部控制台会话（含其它设备/浏览器上仍登录的会话）。
-  async function revokeAllSessions() {
-    if (
-      !confirm('确定撤销全部控制台会话？所有已登录的设备（含当前）都会被登出，需重新输入口令登录。')
-    )
-      return;
+  async function executeRevokeAllSessions() {
     try {
       const response = await fetch('/api/sessions/revoke-all', {
         signal: AbortSignal.timeout(10000),
@@ -53,6 +59,21 @@
     } catch (error) {
       toast(error.name === 'TimeoutError' ? '请求超时，请重试' : error.message);
     }
+  }
+  async function revokeAllSessions() {
+    const desc =
+      '确定撤销全部控制台会话？所有已登录的设备（含当前）都会被登出，需重新输入口令登录。';
+    if (typeof window.openConfirmModal === 'function' && $('confirmModal')) {
+      window.openConfirmModal({
+        title: '撤销全部会话',
+        desc,
+        confirmLabel: '确认撤销',
+        onConfirm: executeRevokeAllSessions
+      });
+      return;
+    }
+    if (!confirm(desc)) return;
+    await executeRevokeAllSessions();
   }
   async function readJSON(url) {
     const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(15000) });
@@ -680,7 +701,7 @@
     const box = $('proxy-test-result');
     box.classList.remove('hidden');
     box.innerHTML =
-      '<span class="text-neutral-500">🛰️ 正在测试，首次启动协议转换可能需要较长时间…</span>';
+      '<span class="field-hint">🛰️ 正在测试，首次启动协议转换可能需要较长时间…</span>';
     try {
       const r = await fetch('/api/proxy/test', {
         signal: AbortSignal.timeout(60000),

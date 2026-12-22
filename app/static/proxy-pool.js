@@ -45,6 +45,10 @@
   document.body.append(notify);
   let timer;
   function message(text, error = false) {
+    if (!dialog.open && !standalone && typeof window.showToast === 'function') {
+      window.showToast(text, { type: error ? 'error' : 'info' });
+      return;
+    }
     const block = dialog.open ? dialog.querySelector('[role="alert"]') : notify;
     block.textContent = text;
     block.hidden = false;
@@ -254,14 +258,19 @@
     const { nodes, accounts } = state;
     const order = state.global;
     const count = accounts.filter((a) => a.node).length;
-    root.innerHTML = `<div class="pm-top"><div><h1>代理管理</h1><p>${nodes.filter((n) => n.enabled).length} / ${nodes.length} 个节点启用 · ${count} 个账号已固定</p></div>
-      <div class="pm-tools">${standalone ? '<a class="pm-btn" href="/#channel" target="_blank" rel="noopener">打开凭证页 ↗</a>' : popupLink}
+    root.innerHTML = `<div class="pm-top${standalone ? '' : ' page-header has-hero-stage'}">${standalone ? '' : '<div class="page-hero-art" data-hero-tab="proxies" aria-hidden="true"></div>'}<div class="page-title-wrap"><h1 class="page-title">${standalone ? '' : '<span class="title-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><rect x="8" y="2" width="8" height="6" rx="2"/><rect x="2" y="16" width="7" height="6" rx="2"/><rect x="15" y="16" width="7" height="6" rx="2"/><path d="M12 8v4M5.5 16v-4h13v4"/></svg></span>'}代理管理</h1><p class="page-desc">${nodes.filter((n) => n.enabled).length} / ${nodes.length} 个节点启用 · ${count} 个账号已固定</p></div>
+      <div class="pm-tools header-controls">${standalone ? '<a class="pm-btn" href="/#channel" target="_blank" rel="noopener">打开凭证页 ↗</a>' : popupLink}
       ${button('refresh', '刷新')}${button('add', '＋ 添加 / 批量导入', '', 'pm-primary')}</div></div>
       <div class="pm-toolbar">
         <div class="pm-tools">${button('pool', '代理池', '', active === 'pool' ? 'pm-selected' : '')}${button('global', '全局顺序 · ' + order.length, '', active === 'global' ? 'pm-selected' : '')}</div>
         <div class="pm-tools"><label class="pm-check"><input type="checkbox" id="pm-auto" ${state.auto_assign ? 'checked' : ''}>新增账号自动随机固定</label>${button('allocate', '随机固定分配', '', 'pm-primary')}</div>
       </div>
       ${active === 'global' ? globalHTML(order) : poolHTML(nodes)}`;
+    if (!standalone) {
+      window.AP2A_THEMES?.renderHeroStages?.(
+        document.documentElement.getAttribute('data-theme') || 'sky-day'
+      );
+    }
   }
   function globalHTML(order) {
     return `<div class="pm-box"><div class="pm-toolbar"><h2>全局出口顺序</h2>${button('source', '从全局导入代理池', 'global', '', !order.length)}</div>

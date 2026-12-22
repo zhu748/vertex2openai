@@ -1512,7 +1512,7 @@
         <polygon points="440,0 640,0 640,160 388,160" fill="url(#hs_pop_dots)"/>
         <path d="M388 160 L440 0" stroke="#1a1726" stroke-width="2" stroke-dasharray="6 5" opacity="0.35"/>
         <rect x="526" y="20" width="90" height="24" rx="4" transform="rotate(-4 571 32)" fill="#ffd43b" stroke="#1a1726" stroke-width="2"/>
-        <text x="571" y="36" text-anchor="middle" font-family="monospace" font-size="11" font-weight="800" fill="#1a1726">${tabKey === 'channel' ? '通道 · 池' : tabKey === 'params' ? '参数 · 域' : tabKey === 'logs' ? '终端 · 流' : '概览 · 脉'}</text>
+        <text x="571" y="36" text-anchor="middle" font-family="monospace" font-size="11" font-weight="800" fill="#1a1726">${tabKey === 'channel' ? '通道 · 池' : tabKey === 'proxies' ? '代理 · 池' : tabKey === 'params' ? '参数 · 域' : tabKey === 'logs' ? '终端 · 流' : '概览 · 脉'}</text>
       </svg>`;
     }
     if (theme === 'star-night') {
@@ -1687,6 +1687,28 @@
         <div class="theme-group">
           <div class="theme-group-head">${nightIcon}<span>夜间主题</span></div>
           <div class="theme-row-3 theme-row-4">${nightRow}</div>
+        </div>`;
+    }
+
+    if (layout === 'sidebar-compact') {
+      const orb = (t) => `
+        <button type="button" class="theme-orb-btn ${t.id === cur ? 'active' : ''}" aria-pressed="${t.id === cur ? 'true' : 'false'}" aria-label="${t.name}（${t.desc}）" title="${t.name}（${t.desc}）" onclick="setTheme('${t.id}', event)">
+          <span class="swatch ${t.swatch}" aria-hidden="true"></span>
+        </button>`;
+      const dayOrbs = THEMES.filter((t) => t.mode === 'day')
+        .map(orb)
+        .join('');
+      const nightOrbs = THEMES.filter((t) => t.mode === 'night')
+        .map(orb)
+        .join('');
+      return `
+        <div class="theme-orb-row" role="group" aria-label="日间主题">
+          <span class="theme-orb-ico" title="日间">${dayIcon}</span>
+          ${dayOrbs}
+        </div>
+        <div class="theme-orb-row" role="group" aria-label="夜间主题">
+          <span class="theme-orb-ico" title="夜间">${nightIcon}</span>
+          ${nightOrbs}
         </div>`;
     }
 

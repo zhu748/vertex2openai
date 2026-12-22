@@ -89,10 +89,12 @@
     }
 
     host.appendChild(el);
-    if (!isErr) {
-      setTimeout(dismiss, 2400);
+    const duration = typeof opts?.duration === 'number' ? opts.duration : isErr ? 0 : 2400;
+    if (duration > 0) {
+      setTimeout(dismiss, duration);
     }
   }
+  window.showToast = showToast;
 
   /* Network Status Banner */
   let consecutiveNetErrors = 0;
@@ -155,6 +157,7 @@
     }
     if ($('confirmCancelBtn')) $('confirmCancelBtn').focus();
   }
+  window.openConfirmModal = openConfirmModal;
 
   window.closeConfirmModal = function () {
     confirmCallback = null;
@@ -200,9 +203,12 @@
     const playIcon = `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polygon points="10 8 16 12 10 16 10 8"/></svg>`;
     const sBtn = $('sideFxBtn');
     if (sBtn) {
+      const label = `氛围动效：${fxPaused ? '静' : '开'}`;
       sBtn.classList.toggle('sfx-on', fxPaused);
       sBtn.setAttribute('aria-pressed', fxPaused ? 'true' : 'false');
-      sBtn.innerHTML = `${fxPaused ? playIcon : pauseIcon}<span id="sideFxText">氛围动效：${fxPaused ? '静' : '开'}</span>`;
+      sBtn.setAttribute('aria-label', label);
+      sBtn.setAttribute('title', label);
+      sBtn.innerHTML = `${fxPaused ? playIcon : pauseIcon}<span class="sr-only" id="sideFxText">${label}</span>`;
     }
     const mSheetBtn = $('mobSheetFxBtn');
     if (mSheetBtn) {
@@ -219,18 +225,18 @@
   };
 
   function renderThemePickers() {
-    const html = T.renderThemePickerHtml(currentTheme);
-    ['sideThemeGrid', 'mobThemeGrid'].forEach((id) => {
-      const el = $(id);
-      if (el) el.innerHTML = html;
-    });
+    const sideEl = $('sideThemeGrid');
+    if (sideEl)
+      sideEl.innerHTML = T.renderThemePickerHtml(currentTheme, { layout: 'sidebar-compact' });
+    const mobEl = $('mobThemeGrid');
+    if (mobEl) mobEl.innerHTML = T.renderThemePickerHtml(currentTheme);
     const active = T.getThemeMeta(currentTheme);
     if ($('mobThemeName') && active) $('mobThemeName').textContent = active.name;
     if ($('mobThemeShort') && active)
       $('mobThemeShort').textContent = active.short || active.name.slice(0, 2);
     if ($('mobThemeOrb') && active)
       $('mobThemeOrb').className = `theme-swatch ${active.swatch} mob-theme-orb`;
-    if ($('sideThemeDesc') && active) $('sideThemeDesc').textContent = active.desc;
+    if ($('sideThemeDesc') && active) $('sideThemeDesc').textContent = active.name;
     T.renderThemeFx(currentTheme, { tab: getCurrentSceneKey() });
     T.renderHeroStages(currentTheme);
     window.AP2A_ICONS?.applyThemeIcons(currentTheme);
@@ -318,9 +324,12 @@
     const offIcon = `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`;
     const sBtn = $('sideSfxBtn');
     if (sBtn) {
+      const label = `触控音效：${sfxEnabled ? '开' : '关'}`;
       sBtn.classList.toggle('sfx-on', sfxEnabled);
       sBtn.setAttribute('aria-pressed', sfxEnabled ? 'true' : 'false');
-      sBtn.innerHTML = `${sfxEnabled ? onIcon : offIcon}<span id="sideSfxText">触控音效：${sfxEnabled ? '开' : '关'}</span>`;
+      sBtn.setAttribute('aria-label', label);
+      sBtn.setAttribute('title', label);
+      sBtn.innerHTML = `${sfxEnabled ? onIcon : offIcon}<span class="sr-only" id="sideSfxText">${label}</span>`;
     }
     const mSheetSfx = $('mobSheetSfxBtn');
     if (mSheetSfx) {
