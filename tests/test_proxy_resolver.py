@@ -450,14 +450,14 @@ class KeyPriorityTests(unittest.TestCase):
                                     {"key": "k3", "proxy": "direct"}])
         records = {r["key"]: r for r in app_state.get_express_keys()}
         self.assertEqual(records["k1"]["proxy"], REAL_VLESS)
-        self.assertEqual(records["k2"]["proxy"], "")
+        self.assertNotIn("proxy", records["k2"])
         self.assertEqual(records["k3"]["proxy"], "direct")
         app_state.set_express_keys([])
 
     def test_string_records_default_to_global(self):
         app_state.set_express_keys(["plain-key"])
         rec = app_state.get_express_keys()[0]
-        self.assertEqual(rec["proxy"], "")
+        self.assertNotIn("proxy", rec)
         with mock.patch("config.PROXY_URL", "socks5://global:1080"):
             self.assertEqual(get_effective_proxy_uri_for_key(rec), "socks5://global:1080")
 

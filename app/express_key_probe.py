@@ -45,7 +45,7 @@ _probe_semaphore = asyncio.Semaphore(MAX_CONCURRENT_PROBES)
 
 
 def _client_args(key_proxy_raw: str = "") -> dict:
-    """探测请求的 httpx 参数：代理用**该 Key 自己的**出口（Key 级优先，全局兑底）。
+    """探测请求的 httpx 参数：代理用**该 Key 自己的**出口（固定节点或池顺序）。
 
     多账号场景下不同 Key 可能挂不同代理，探测请求理应走该 Key 的
     实际出口——否则可能出现「代理 A 能通但探测走了代理 B 失败」的
@@ -75,7 +75,7 @@ async def probe_project_id(key: str) -> Tuple[Optional[str], str]:
     错误信息里带 `projects/{project}/...` 路径，从中提取项目；
     Key 无效时返回 400/401/403。全程不消耗配额。
 
-    代理：走该 Key 自己的出站代理（含全局兑底），与真实调用同路径。
+    代理：走该 Key 当前绑定或默认代理池，与真实调用同路径。
 
     指纹：头集合/线序走 build_direct_headers(key)（与官方 SDK 逐字节
     一致，含 Content-Type 与 x-goog-api-key 的位置）；body 用
@@ -90,9 +90,10 @@ async def probe_project_id(key: str) -> Tuple[Optional[str], str]:
     url = GENERATE_CONTENT_URL.format(model=PROBE_FAKE_MODEL)
     # 键序对齐 SDK pydantic 字段序：parts → role（抓包对照）
     body = {"contents": [{"parts": [{"text": "ping"}], "role": "user"}]}
-    # 该 Key 的出站代理（Key 级优先 / direct / 全局兑底）
-    records = {r["key"]: r for r in app_state.get_express_keys()}
-    rec = records.get(key)
+    # Direct callers can probe an unsaved key. A saved key removed while
+    # waiting must never lose its binding and fall through to another exit.
+    initial = app_state.committed_state
+    rec = next((r for r in app_state.get_express_keys() if r["key"] == key), None)
     try:
         async def send(raw, resolved):
             async with httpx.AsyncClient(**_client_args(raw)) as client:
@@ -104,6 +105,11 @@ async def probe_project_id(key: str) -> Tuple[Optional[str], str]:
                     data = await read_limited_bytes(response, MAX_PROBE_RESPONSE_BYTES)
                     return httpx.Response(response.status_code, content=data, request=response.request)
         async with _probe_semaphore:
+            if initial is not app_state.committed_state:
+                latest = next((r for r in app_state.get_express_keys() if r["key"] == key), None)
+                if rec and (not latest or latest["proxy_ref"] != rec["proxy_ref"]):
+                    return None, "该 Key 已更换或删除，跳过探测。"
+                rec = latest
             async with asyncio.timeout(PROBE_TOTAL_TIMEOUT_SECONDS):
                 resp = await ProxyChain(rec).run(send)
     except Exception as e:

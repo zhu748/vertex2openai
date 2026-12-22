@@ -10,6 +10,7 @@ from typing import Any, List, Optional, TypedDict, NotRequired
 
 import config as app_config
 from proxy_failover import ProxyChain
+from proxy_resolver import ProxyResolveError
 from express_fingerprint import build_direct_headers
 from http_io import read_limited_bytes
 from proxy_tls import build_httpx_proxy
@@ -326,7 +327,11 @@ async def fetch_and_parse_models_config() -> ModelCatalog | None:
     client_args = {"timeout": 20.0, "trust_env": False}
     if app_config.SSL_CERT_FILE:
         client_args["verify"] = app_config.SSL_CERT_FILE
-    chain = ProxyChain()
+    try:
+        chain = ProxyChain()
+    except ProxyResolveError as exc:
+        log.warn(f"[模型配置] {exc} 保留当前模型缓存。")
+        return None
     fp_headers = build_direct_headers()
     for index, url in enumerate(_model_sources(), start=1):
         if not _source_ready(url, time.monotonic()):

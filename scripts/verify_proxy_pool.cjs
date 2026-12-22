@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
-const { mkdtemp, rm, mkdir } = require('node:fs/promises');
+const { mkdtemp, rm, mkdir, writeFile, readFile, readdir } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
@@ -11,7 +11,9 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const password = 'proxy-integration-fixture';
 const fixture = [
   'from main import app',
-  'import model_loader, uvicorn, os',
+  'import model_loader, uvicorn, os, lifecycle',
+  'async def skip_probe(): pass',
+  'lifecycle._probe_express_projects_on_startup = skip_probe',
   'model_loader._next_refresh_allowed = float("inf")',
   'model_loader._model_cache = model_loader._load_local_models_config()',
   'uvicorn.run(app, host="127.0.0.1", port=int(os.environ["POOL_PORT"]), log_level="warning", lifespan="on")'
@@ -41,7 +43,7 @@ async function main() {
       await ended;
     }
   }
-  async function boot() {
+  async function boot(overrides = {}) {
     await stop();
     server = spawn(process.env.PYTHON || 'python', ['-c', fixture], {
       cwd: path.resolve(__dirname, '../app'),
@@ -55,7 +57,8 @@ async function main() {
         GOOGLE_COOKIES: '[]',
         PROXY_URLS: '[]',
         UPSTREAM_MODE: 'mixed',
-        KEEPALIVE_URL: ''
+        KEEPALIVE_URL: '',
+        ...overrides
       }
     });
     for (const stream of [server.stdout, server.stderr])
@@ -98,6 +101,107 @@ async function main() {
     browser = await chromium.launch({
       executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined
     });
+    // A pre-upgrade volume can already have both credential import flags set.
+    const legacyDir = path.join(dir, 'legacy');
+    await mkdir(legacyDir);
+    const old = {
+      settings: { proxy_url: 'http://old.invalid:80', cookie_auto_refresh: false },
+      express_keys_initialized: true,
+      cookie_accounts_initialized: true,
+      express_keys: [
+        {
+          key: 'old-key',
+          proxies: ['socks5://specific.invalid:1080', 'http://old.invalid:80'],
+          proxy_fallback: true
+        }
+      ],
+      cookie_accounts: [
+        {
+          id: 'existing',
+          cookie: 'SAPISID=fixture; SID=old',
+          project_id: 'project',
+          proxy: 'direct'
+        }
+      ]
+    };
+    await writeFile(path.join(legacyDir, 'web_state.json'), JSON.stringify(old));
+    const legacy = {
+      STATE_DIR: legacyDir,
+      VERTEX_EXPRESS_API_KEYS: 'removed,http://removed.invalid:80'
+    };
+    await boot(legacy);
+    const migrated = await snapshot();
+    assert.deepEqual(
+      migrated.nodes.map((n) => new URL(n.address).hostname),
+      ['old.invalid', 'specific.invalid']
+    );
+    assert.deepEqual(
+      migrated.accounts.map((a) => a.mode),
+      ['fixed', 'direct']
+    );
+    assert.equal(migrated.accounts[0].node, migrated.order[1]);
+    assert.equal((await send('/api/settings')).proxy_url, undefined);
+    assert.equal((await send('/api/express-keys')).keys[0].proxies, undefined);
+    const backups = async () =>
+      (await readdir(legacyDir)).filter((n) => n.startsWith('web_state.json.pre-pool-'));
+    const files = await backups();
+    assert.equal(files.length, 1);
+    assert.deepEqual(JSON.parse(await readFile(path.join(legacyDir, files[0]), 'utf8')), old);
+    await boot(legacy);
+    assert.deepEqual(await snapshot(), migrated);
+    assert.deepEqual(await backups(), files);
+    console.log('Legacy state migrated once with rollback copy and stable bindings.');
+
+    // The singular variables also accept inline or JSON proxy entries.
+    await boot({
+      STATE_DIR: path.join(dir, 'singular'),
+      PROXY_URLS: undefined,
+      PROXY_URL: 'http://base.invalid:8080',
+      VERTEX_EXPRESS_API_KEYS: undefined,
+      VERTEX_EXPRESS_API_KEY: 'fixture-single,socks5://pin.invalid:1080',
+      GOOGLE_COOKIES: undefined,
+      GOOGLE_COOKIE: 'SAPISID=fixture; SID=single,http://base.invalid:8080'
+    });
+    const single = await snapshot();
+    assert.equal(single.nodes.length, 2);
+    assert.deepEqual(
+      single.accounts.map((a) => a.node),
+      [single.order[1], single.order[0]]
+    );
+    console.log('Singular proxy, Key and Cookie variables imported.');
+
+    // Exercise configuration parsing and lifespan in two actual server processes.
+    const seeded = {
+      STATE_DIR: path.join(dir, 'seeded'),
+      PROXY_URLS: '["http://first.invalid:80#first"]',
+      VERTEX_EXPRESS_API_KEYS: 'fixture-env-key,socks5://bound.invalid:1080#bound,unassigned',
+      GOOGLE_COOKIES: 'SAPISID=fixture; SID=foo,socks5://bound.invalid:1080#also-bound'
+    };
+    await boot(seeded);
+    const firstBoot = await snapshot();
+    assert.equal(firstBoot.nodes.length, 2);
+    assert.deepEqual(
+      firstBoot.accounts.map((a) => a.mode),
+      ['fixed', 'pool', 'fixed']
+    );
+    assert.deepEqual(
+      firstBoot.accounts.map((a) => a.node),
+      [firstBoot.order[1], '', firstBoot.order[1]]
+    );
+    const seededPage = await context.newPage();
+    await seededPage.goto('/#channel');
+    await seededPage.locator('#keys-list .pm-route').first().filter({ hasText: 'bound' }).waitFor();
+    await seededPage.locator('#keys-list [data-pm-action=pick]').first().click();
+    await seededPage.locator('.pm-dialog input[value="' + firstBoot.order[0] + '"]').check();
+    await submit(seededPage);
+    await settled(seededPage);
+    await seededPage.locator('#keys-list .pm-route').first().filter({ hasText: 'first' }).waitFor();
+    const rebound = await snapshot();
+    assert.equal(rebound.accounts[0].node, firstBoot.order[0]);
+    assert.equal(rebound.accounts[2].node, firstBoot.order[1]);
+    await boot(seeded);
+    assert.deepEqual(await snapshot(), rebound);
+    console.log('Environment Key and Cookie imported, switched live, and preserved on restart.');
     await boot();
     await send('/api/settings', { cookie_auto_refresh: false });
     await send('/api/express-keys', {
@@ -277,11 +381,12 @@ async function main() {
     const switched = map(await snapshot());
     assert.equal(switched[data.accounts[0].ref], data.nodes[0].id);
     assert.equal(switched[data.accounts[10].ref], data.nodes[0].id);
-    const autoSaved = mainPage.waitForResponse(
+    const orderSaved = mainPage.waitForResponse(
       (r) => r.request().method() === 'PATCH' && r.url().endsWith('/api/proxies')
     );
-    await mainPage.click('#pm-auto');
-    assert.equal((await autoSaved).status(), 200);
+    await act(mainPage, 'down').click();
+    assert.equal((await orderSaved).status(), 200);
+    assert.equal((await snapshot()).order[0], data.nodes[1].id);
     await mainPage.click('#tab-channel');
     await mainPage.click('[onclick="addKeyRow()"]');
     await mainPage.fill('#key-10', 'offline-new-1');
@@ -299,8 +404,8 @@ async function main() {
     await mainPage.click('[onclick*="saveExpressKeys"]');
     assert.equal((await listSaved).status(), 200);
     const saved = await snapshot();
-    assert.equal(saved.accounts[10].mode, 'random');
-    assert(saved.accounts[10].node);
+    assert.equal(saved.accounts[10].mode, 'pool');
+    assert.equal(saved.accounts[10].node, '');
     assert.equal(saved.accounts[11].mode, 'fixed');
     assert.equal(saved.accounts[11].node, data.nodes[1].id);
     for (const [ref, id] of Object.entries(switched)) assert.equal(map(saved)[ref], id);

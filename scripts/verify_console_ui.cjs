@@ -38,6 +38,7 @@ from request_tracking import request_registry
 from runtime_state import app_state
 import uvicorn, os
 app_state.set_express_keys([{'key':'ui-fixture-key','project_id':'fixture-project','project_source':'auto','enabled':True}])
+app_state.initialize_proxy_pool()
 app_state.set_cookie_accounts([])
 app_state.set_model_override('${modelLeaf}', {'default_max_tokens':321,'first_reply_timeout_seconds':23})
 app_state.set_model_override('${opaqueModel}', {'default_max_tokens':321,'sampling_policy':'allowed'})
@@ -799,7 +800,7 @@ async function main() {
     await openTab('channel');
     await page.waitForSelector('.k-key');
     await page.fill('.k-project', 'unsaved-manual-project');
-    await page.fill('.k-proxy', 'direct');
+    assert.equal(await page.locator('.k-proxy').count(),0);
     await page.locator('button[onclick="addKeyRow()"]').click();
     const draft = 'draft<&\"\'><img src=x onerror=window.uiInjected=true>';
     await page.locator('.k-key').nth(1).fill(draft);
@@ -812,7 +813,7 @@ async function main() {
     assert.equal(await page.locator('.k-key').count(), 2);
     assert.equal(await page.locator('.k-key').nth(1).inputValue(), draft);
     assert.equal(await page.locator('.k-project').first().inputValue(), 'unsaved-manual-project');
-    assert.equal(await page.locator('.k-proxy').first().inputValue(), 'direct');
+    assert.ok(await page.locator('#keys-list [data-pm-action=pick]').count());
     assert.equal(await page.evaluate(() => Boolean(window.uiInjected)), false);
     await page.route('**/api/settings/mode', route => route.fulfill({status: 503, json: {error: '测试失败'}}));
     await page.click('input[name=mode][value=web_proxy]');
@@ -844,7 +845,9 @@ async function main() {
     await page.unroute('**/api/express-keys');
     check('凭证保存期间隔离编辑与探测，长请求头状态不撑开页面');
 
-    await page.getByRole('button',{name:'管理 / 添加代理',exact:true}).click();
+    await openTab('proxies');
+    const savedPool=async()=> (await page.request.get(origin+'/api/proxies')).json();
+    await page.click('[data-pm-action=form]');
     await openProxyForm();
     await page.fill('#proxy-paste','socks5://127.0.0.1:1080:proxy-user:p%40ss');
     await page.click('.proxy-recognize');
@@ -887,40 +890,25 @@ async function main() {
     await page.locator('[data-proxy-index="0"]').getByRole('button',{name:'测试',exact:true}).click();
     await page.waitForFunction(()=>document.querySelector('#proxy-result-0').textContent.includes('75 ms') && !document.querySelector('#proxy-form-add').matches(':disabled'));
     await screenshot('proxy-editor-desktop');
-    await page.click('#proxy-dialog-apply');
+    await page.click('#proxy-dialog-save');
     await page.waitForFunction(()=>!document.querySelector('#proxy-dialog').open);
-    assert.equal(await page.inputValue('#proxy-input'),'http://proxy-second.invalid:8081\nsocks5://proxy-user:p%40ss@127.0.0.1:1080');
-    // The raw editor accepts the same comma-separated complete URLs as env.
-    await page.fill('#proxy-input','http://proxy-second.invalid:8081, socks5://proxy-user:p%40ss@127.0.0.1:1080');
-    pending=responseFor('/api/settings');
-    await page.locator('button[onclick*="saveProxy()"]').click();
-    response=await pending;
-    assert.equal(response.status(),200);
-    assert.equal(response.request().postDataJSON().proxy_urls.length,2);
-    await page.waitForFunction(()=>document.querySelector('#proxy-draft-state').classList.contains('hidden') && !document.querySelector('#proxy-input').matches(':disabled'));
+    const batchBaseline='http://proxy-second.invalid:8081\nsocks5://proxy-user:p%40ss@127.0.0.1:1080';
+    const initialPool=await savedPool();
+    assert.equal(initialPool.order.length,2);
+    assert.ok(initialPool.nodes[0].address.includes('proxy-second.invalid:8081'));
+    assert.ok(!JSON.stringify(initialPool).includes('p%40ss'));
     check('代理弹窗识别供应商格式、字段填写、特殊字符、排序、编辑、测试与持久化');
-
-    const savedProxyText=await page.inputValue('#proxy-input');
-    await page.locator('button[onclick*="testProxy()"]').click();
-    await page.waitForFunction(()=>document.querySelector('#proxy-test-result').textContent.includes('75 ms') && !document.querySelector('#proxy-input').matches(':disabled'));
-    await page.fill('#proxy-input','socks5://invalid.example:0');
-    assert.equal(await page.locator('#proxy-draft-state').isVisible(),true);
-    assert.equal(await page.locator('#proxy-test-result').isVisible(),false);
-    pending=responseFor('/api/settings');
-    await page.locator('button[onclick*="saveProxy()"]').click();
-    assert.equal((await pending).status(),400);
-    await page.waitForFunction(()=>document.activeElement.id==='proxy-input' && document.querySelector('#proxy-input').getAttribute('aria-invalid')==='true');
-    await page.fill('#proxy-input',savedProxyText);
-    assert.equal(await page.locator('#proxy-draft-state').isVisible(),false);
-    const expiredProxyTest=route=>route.fulfill({status:401,json:{detail:'未登录'}});
-    await page.route('**/api/proxy/test',expiredProxyTest);
-    await page.locator('button[onclick*="testProxy()"]').click();
-    await page.waitForFunction(()=>document.querySelector('#proxy-test-result').textContent.includes('登录已过期') && !document.querySelector('#proxy-input').matches(':disabled'));
-    await page.unroute('**/api/proxy/test',expiredProxyTest);
-    await page.fill('#proxy-input',savedProxyText);
-    check('代理草稿提示、编辑后清除旧测试结果、错误定位与会话过期反馈');
-
-    await page.getByRole('button',{name:'管理 / 添加代理',exact:true}).click();
+    await page.click('[data-pm-action=add]');
+    await page.fill('.pm-dialog textarea','socks5://invalid.example:0');
+    await page.click('.pm-dialog [type=submit]');
+    await page.waitForSelector('.pm-dialog [role=alert]:visible');
+    assert.deepEqual(await savedPool(),initialPool);
+    await page.click('.pm-dialog [data-pm-action=close]');
+    check('无效地址保留池状态并显示错误');
+    await page.click('[data-pm-action=form]');
+    await page.fill('#proxy-paste',batchBaseline);
+    await page.click('.proxy-recognize');
+    await finishProxyBatch();
     await openProxyForm();
     await page.selectOption('#proxy-type','sstp');
     await openProxyForm();
@@ -1015,19 +1003,16 @@ async function main() {
     await page.click('#proxy-dialog-cancel');
     check('TURN / TURNS / SSTP 多格式识别、ICE / 节点 JSON、直接添加粘贴、备注编辑与凭据脱敏');
 
-    const originalProxyDraft=await page.inputValue('#proxy-input');
-    await page.fill('#proxy-input',JSON.stringify({urls:['turn:raw-ice.example?transport=tcp','turns:raw-ice.example?transport=tcp'],username:'fixture',credential:'private-raw-ice'}));
-    await page.getByRole('button',{name:'管理 / 添加代理',exact:true}).click();
-    await page.click('#proxy-tab-list');
-    await page.locator('[data-proxy-index="0"]').getByRole('button',{name:'编辑',exact:true}).click();
-    await page.waitForFunction(()=>document.querySelectorAll('[data-proxy-index]').length===2 && !document.querySelector('#proxy-form-add').matches(':disabled'));
-    assert.match(await page.locator('[data-proxy-index="0"] strong').textContent(),/turn:\/\//);
-    assert.match(await page.locator('[data-proxy-index="1"] strong').textContent(),/turns:\/\//);
-    await page.click('#proxy-dialog-cancel');
-    await page.fill('#proxy-input',originalProxyDraft);
-    check('原始 ICE JSON 编辑先展开全部节点，取消保留配置草稿');
+    await page.click('[data-pm-action=add]');
+    await page.fill('.pm-dialog textarea',JSON.stringify({urls:['turn:raw-ice.example?transport=tcp','turns:raw-ice.example?transport=tcp'],username:'fixture',credential:'private-raw-ice'}));
+    await page.click('.pm-dialog [data-pm-action=close]');
+    assert.deepEqual(await savedPool(),initialPool);
+    check('取消快速粘贴保留已保存的节点');
 
-    await page.getByRole('button',{name:'管理 / 添加代理',exact:true}).click();
+    await page.click('[data-pm-action=form]');
+    await page.fill('#proxy-paste',batchBaseline);
+    await page.click('.proxy-recognize');
+    await finishProxyBatch();
     await openProxyForm();
     await page.selectOption('#proxy-type','turn');
     const pasteProxy=async value=>{
@@ -1066,13 +1051,13 @@ async function main() {
     // 无凭据 TURN 节点直接加入：可测试、可直接应用，不再阻断保存。
     assert.equal((await page.locator('[data-proxy-index="5"] small').textContent()).includes('待补齐'),false);
     assert.equal(await page.locator('[data-proxy-index="5"]').getByRole('button',{name:'测试',exact:true}).isDisabled(),false);
-    await page.click('#proxy-dialog-apply');
-    await page.waitForFunction(()=>!document.querySelector('#proxy-dialog').open);
-    assert.equal((await page.inputValue('#proxy-input')).split('\n').length,6);
-    await page.fill('#proxy-input',originalProxyDraft);
+    await page.click('#proxy-dialog-cancel');
     check('所选协议下粘贴即填字段，匿名 TURN 免凭据直通，SSTP 仍强制凭据');
 
-    await page.getByRole('button',{name:'管理 / 添加代理',exact:true}).click();
+    await page.click('[data-pm-action=form]');
+    await page.fill('#proxy-paste',batchBaseline);
+    await page.click('.proxy-recognize');
+    await finishProxyBatch();
     const legacySsPayload=Buffer.from('chacha20-ietf-poly1305:private-password@9.9.9.9:9999').toString('base64');
     await openProxyForm();
     await page.fill('#proxy-paste','ss://'+legacySsPayload);
@@ -1127,10 +1112,9 @@ async function main() {
     assert.equal(await page.textContent('#proxy-editor-error'),'');
     assert.equal(await page.locator('[data-proxy-index]').count(),32);
     await page.click('#proxy-dialog-cancel');
-    assert.equal(await page.inputValue('#proxy-input'),'http://proxy-second.invalid:8081\nsocks5://proxy-user:p%40ss@127.0.0.1:1080');
+    assert.deepEqual(await savedPool(),initialPool);
     check('编辑代理时排序保留输入，重复批量导入按去重后的数量校验，取消不保存草稿');
 
-    const batchBaseline=await page.inputValue('#proxy-input');
     const batchCalls=[];
     let batchActive=0,batchMaxActive=0,failBatchNode=true,slowBatch=false;
     const slowBatchReleases=[];
@@ -1147,7 +1131,13 @@ async function main() {
       finally{batchActive--;}
     };
     await page.route('**/api/proxy/test',batchProbe);
-    await page.getByRole('button',{name:'批量导入',exact:true}).click();
+    await page.click('[data-pm-action=form]');
+    await page.fill('#proxy-paste',batchBaseline);
+    await page.click('.proxy-recognize');
+    await page.locator('#proxy-import-tested').uncheck();
+    await finishProxyBatch();
+    await page.click('#proxy-tab-import');
+    await page.locator('#proxy-import-tested').check();
     const batchText=['http://batch-user:batch-private@batch-fast.invalid:8080#主用出口',
       'http://batch-retry.invalid:8080','socks5://batch-third.invalid:1080',
       'http://batch-user:batch-private@batch-fast.invalid:8080#同节点不同备注',
@@ -1180,34 +1170,31 @@ async function main() {
     assert.equal(await page.locator('[data-import-id] input:checked').count(),2);
     await page.click('#proxy-import-select');
     const failBatchSave=route=>route.request().method()==='POST'?route.fulfill({status:503,json:{error:'测试落盘失败'}}):route.fallback();
-    await page.route('**/api/settings',failBatchSave);
+    await page.route('**/api/proxies',failBatchSave);
     await page.click('#proxy-import-commit');
     await page.waitForFunction(()=>document.querySelector('#proxy-editor-error').textContent.includes('测试落盘失败')&&!document.querySelector('#proxy-import-commit').matches(':disabled'));
     assert.equal(await page.inputValue('#proxy-import-text'),batchText);
     assert.equal(await page.locator('[data-import-id] input:checked').count(),3);
     assert.equal(await page.locator('[data-proxy-index]').count(),2);
-    assert.equal(await page.inputValue('#proxy-input'),batchBaseline);
-    await page.unroute('**/api/settings',failBatchSave);
+    assert.deepEqual(await savedPool(),initialPool);
+    await page.unroute('**/api/proxies',failBatchSave);
     let releaseBatchSave;
     const batchSaveGate=new Promise(resolve=>{releaseBatchSave=resolve;});
     const delayedBatchSave=async route=>{if(route.request().method()==='POST')await batchSaveGate;await route.fallback();};
-    await page.route('**/api/settings',delayedBatchSave);
-    const savingBatchRequest=page.waitForRequest(r=>new URL(r.url()).pathname==='/api/settings'&&r.method()==='POST');
+    await page.route('**/api/proxies',delayedBatchSave);
+    const savingBatchRequest=page.waitForRequest(r=>new URL(r.url()).pathname==='/api/proxies'&&r.method()==='POST');
     await page.click('#proxy-import-commit');await savingBatchRequest;
     assert.equal(await page.locator('#proxy-dialog-close').isDisabled(),true);
     assert.equal(await page.locator('#proxy-dialog-cancel').isDisabled(),true);
     releaseBatchSave();
     await page.waitForFunction(()=>!document.querySelector('#proxy-dialog').open);
-    await page.unroute('**/api/settings',delayedBatchSave);
+    await page.unroute('**/api/proxies',delayedBatchSave);
     const importedSettings=await (await page.request.get(origin+'/api/settings')).json();
     assert.equal(importedSettings.cookie_structured_output,true,'Proxy import must preserve the upstream structured output setting');
-    const importedGlobal=importedSettings.proxy_urls;
-    assert.equal(importedGlobal.length,5);
-    assert.deepEqual(importedGlobal.slice(2).map(uri=>new URL(uri).hostname),['batch-fast.invalid','batch-retry.invalid','batch-third.invalid']);
-    assert.equal(await page.locator('#proxy-draft-state').isVisible(),false);
-    await page.fill('#proxy-input',batchBaseline);
-    await page.locator('button[onclick*="saveProxy()"]').click();
-    await page.waitForFunction(()=>document.querySelector('#proxy-draft-state').classList.contains('hidden')&&!document.querySelector('#proxy-input').matches(':disabled'));
+    const importedPool=await savedPool();
+    assert.equal(importedPool.nodes.length,5);
+    assert.deepEqual(importedPool.nodes.slice(2).map(n=>new URL(n.address).hostname),['batch-fast.invalid','batch-retry.invalid','batch-third.invalid']);
+    assert.equal(importedSettings.proxy_urls,undefined);
     check('批量导入逐条错误、去重、三路并发、目标隔离、重试、结果保留、保存失败回滚和按原序保存');
 
     await page.getByRole('button',{name:'批量导入',exact:true}).click();
@@ -1219,13 +1206,13 @@ async function main() {
     assert.equal(batchCalls.length,callsBeforeUntested);
     await page.click('#proxy-import-add');
     await page.waitForSelector('#proxy-panel-list:not(.hidden)');
-    assert.equal(await page.textContent('#proxy-result-2'),'未测试');
+    assert.equal(await page.textContent('#proxy-result-0'),'未测试');
     await page.click('#proxy-dialog-close');
     await page.waitForSelector('#proxy-close-prompt:not(.hidden)');
     await page.locator('#proxy-close-prompt').getByRole('button',{name:'继续编辑',exact:true}).click();
-    assert.equal(await page.locator('[data-proxy-index]').count(),4);
+    assert.equal(await page.locator('[data-proxy-index]').count(),2);
     await page.click('#proxy-dialog-cancel');
-    assert.equal(await page.inputValue('#proxy-input'),batchBaseline);
+    assert.deepEqual(await savedPool(),importedPool);
     check('可选跳过测试、未测试状态、关闭前草稿保护和明确放弃操作');
 
     await page.getByRole('button',{name:'批量导入',exact:true}).click();
@@ -1233,12 +1220,12 @@ async function main() {
     await page.locator('#proxy-import-tested').uncheck();
     await page.click('#proxy-import-preview');
     await page.waitForFunction(()=>document.querySelector('#proxy-import-summary').textContent.includes('识别 40'));
-    assert.equal(await page.locator('#proxy-import-commit').isDisabled(),true);
+    assert.equal(await page.locator('#proxy-import-commit').isDisabled(),false);
     await page.click('#proxy-import-select');
-    assert.equal(await page.locator('[data-import-id] input:checked').count(),30);
+    assert.equal(await page.locator('[data-import-id] input:checked').count(),40);
     assert.equal(await page.locator('#proxy-import-commit').isDisabled(),false);
     assert.equal(await page.locator('#proxy-dialog-save').isVisible(),false);
-    assert.equal(await page.locator('#proxy-dialog-apply').isVisible(),false);
+    assert.equal(await page.locator('#proxy-dialog-apply').count(),0);
     await page.click('#proxy-dialog-cancel');
     check('候选列表可超过 32 条，按剩余容量一键选择，导入视图只提供对应导入动作');
 
@@ -1247,7 +1234,7 @@ async function main() {
     await page.click('#proxy-import-preview');
     await page.waitForFunction(()=>document.querySelector('#proxy-stop-tests').classList.contains('hidden')&&document.querySelector('#proxy-import-summary').textContent.includes('失败 2'));
     assert.equal(await page.locator('#proxy-import-commit').isDisabled(),true);
-    assert.equal((await (await page.request.get(origin+'/api/settings')).json()).proxy_urls.length,2);
+    assert.deepEqual(await savedPool(),importedPool);
     await page.click('#proxy-dialog-cancel');
     check('全部探测失败时禁止空导入，保留原有生效代理');
 
@@ -1278,26 +1265,22 @@ async function main() {
     await page.unroute('**/api/proxy/test',batchProbe);
     check('停止测试立即取消在途与排队项，忽略迟到结果，并可重试未完成节点；移动端导入布局');
 
-    await page.evaluate(()=>consoleForms.openAccount('key',0));
-    await page.locator('#keys-list .field-heading button').first().click();
-    await page.click('#proxy-tab-list');
-    await page.locator('[data-proxy-index="0"]').getByRole('button',{name:'删除第 1 条代理',exact:true}).click();
-    await openProxyForm();
-    await page.fill('#proxy-paste','["socks5://10.0.0.1:1080:user:pass","http://dedicated-backup:8080"]');
-    await page.click('.proxy-recognize');
-    await finishProxyBatch();
-    await page.waitForFunction(()=>document.querySelectorAll('[data-proxy-index]').length===2 && !document.querySelector('#proxy-form-add').matches(':disabled'));
-    await page.click('#proxy-dialog-apply');
-    await page.waitForFunction(()=>!document.querySelector('#proxy-dialog').open);
-    await page.locator('.k-fallback').first().uncheck();
+    await openTab('channel');
+    const chooseProxy=async (kind,id)=>{
+      await page.locator('#'+kind+'-list [data-pm-action=pick]').first().click();
+      await page.locator('.pm-dialog input[value="'+id+'"]').check();
+      await page.click('.pm-dialog [type=submit]');
+      await page.waitForSelector('.pm-dialog',{state:'hidden'});
+    };
+    await chooseProxy('keys',importedPool.order[1]);
     pending=responseFor('/api/express-keys');
     await page.locator('button[onclick*="saveExpressKeys"]').click();
     response=await pending;
     assert.equal(response.status(),200);
     const savedKeys=await response.json();
-    assert.equal(savedKeys.keys[0].proxies.length,2);
-    assert.equal(savedKeys.keys[0].proxy_fallback,false);
-    check('账号专属代理批量导入与全局回退开关保存');
+    assert.equal(savedKeys.keys[0].proxies,undefined);
+    assert.equal((await savedPool()).accounts[0].node,importedPool.order[1]);
+    check('直接切换已保存 Key 的节点，整表保存保留绑定');
 
     pending=responseFor('/api/settings/mode');
     await page.click('input[name=mode][value=mixed]');
@@ -1310,22 +1293,8 @@ async function main() {
     await page.getByRole('button',{name:'＋ 添加 Cookie',exact:true}).click();
     await page.locator('.c-cookie').nth(1).fill('SAPISID=ui-cookie-two; SID=ui-sid-two');
     await page.locator('.c-project').nth(1).fill('cookie-project-two');
-    await page.locator('#cookies-list .field-heading button').first().click();
-    await openProxyForm();
-    await page.fill('#proxy-host','cookie-proxy.invalid');
-    await openProxyForm();
-    await page.fill('#proxy-port','1080');
-    await openProxyForm();
-    await page.fill('#proxy-username','cookie-user');
-    await openProxyForm();
-    await page.fill('#proxy-password','private:password');
-    await openProxyForm();
-    await page.click('#proxy-form-add');
-    await page.waitForFunction(()=>document.querySelectorAll('[data-proxy-index]').length===1);
-    await page.click('#proxy-dialog-apply');
-    await page.waitForFunction(()=>!document.querySelector('#proxy-dialog').open);
+    await chooseProxy('cookies',importedPool.order[2]);
     assert.equal(await page.locator('.c-cookie').nth(1).inputValue(),'SAPISID=ui-cookie-two; SID=ui-sid-two');
-    await page.locator('.c-fallback').first().uncheck();
     const cookieSaveLabel='保存 Cookie 列表';
     const saveCookieList=page.getByRole('button',{name:cookieSaveLabel,exact:true});
     pending=responseFor('/api/cookie-accounts');
@@ -1368,8 +1337,8 @@ async function main() {
     const savedCookies=await response.json();
     assert.equal(savedCookies.enabled,1);
     assert.equal(savedCookies.accounts[0].cookie_configured,true);
-    assert.equal(savedCookies.accounts[0].proxy_fallback,false);
-    assert.equal(savedCookies.accounts[0].proxies[0],'socks5://cookie-user:private%3Apassword@cookie-proxy.invalid:1080');
+    assert.equal(savedCookies.accounts[0].proxies,undefined);
+    assert.equal((await savedPool()).accounts.find(a=>a.ref==='cookie:'+savedCookies.accounts[0].id).node,importedPool.order[2]);
     await page.waitForFunction(()=>!document.querySelector('.c-cookie').matches(':disabled'));
     await firstCookie.getByRole('button',{name:'显示 Cookie',exact:true}).click();
     await page.waitForFunction(()=>document.querySelector('.cookie-secret-preview').value==='SAPISID=ui-cookie-one; SID=ui-sid-one');
@@ -1511,7 +1480,8 @@ async function main() {
       if (width === 390) await screenshot('request-detail-mobile');
       await page.keyboard.press('Escape');
       await openTab('channel');
-      await page.getByRole('button',{name:'管理 / 添加代理',exact:true}).click();
+      await openTab('proxies');
+      await page.click('[data-pm-action=form]');
       assert.ok(await page.locator('#proxy-dialog').evaluate(el=>el.scrollWidth<=el.clientWidth),`${width}px proxy dialog overflow`);
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),`${width}px modal page overflow`);
       if(width===390) await screenshot('proxy-editor-mobile');
@@ -1586,15 +1556,14 @@ async function main() {
     await cachedComponentPage.waitForFunction(()=>window.consoleChannels && document.querySelectorAll('[data-cookie-index]').length===2 && document.querySelectorAll('.k-key').length===2);
     assert.equal(componentRequests,2);
     assert.equal(await cachedComponentPage.inputValue('#first_reply_timeout_seconds'),'35');
-    await cachedComponentPage.getByRole('button',{name:'管理 / 添加代理',exact:true}).click();
+    await cachedComponentPage.evaluate(()=>switchTab('proxies'));
+    await cachedComponentPage.click('[data-pm-action=form]');
     await cachedComponentPage.waitForSelector('#proxy-dialog[open]');
     await cachedComponentPage.keyboard.press('Escape');
     await cachedComponentPage.close();
     check('旧版缓存脚本自动重新加载，账号与代理组件重试不发生全局变量冲突');
 
-    const originalSettings=await (await page.request.get(origin+'/api/settings')).json();
-    const offlineProxy='socks5://invalid-user:invalid-pass@127.0.0.1:9';
-    assert.equal((await page.request.post(origin+'/api/settings',{data:{proxy_urls:[offlineProxy]}})).status(),200);
+    const beforeOffline=await savedPool();
     const offlinePage=await context.newPage();
     await offlinePage.route('**/static/channel-config.js*',route=>route.abort());
     await offlinePage.goto(origin+'/#channel');
@@ -1602,23 +1571,19 @@ async function main() {
     await offlinePage.waitForFunction(()=>settingsLoaded && keysLoaded && runtimeLoaded && capabilitiesLoaded);
     assert.equal(await offlinePage.locator('.k-key').count(),2);
     assert.ok(await offlinePage.locator('#model-sel option').count()>1);
-    assert.equal(await offlinePage.inputValue('#proxy-input'),offlineProxy);
-    await offlinePage.fill('#proxy-input','http://replacement.invalid:8080');
-    pending=offlinePage.waitForResponse(r=>new URL(r.url()).pathname==='/api/settings' && r.request().method()==='POST');
-    await offlinePage.locator('button[onclick*="saveProxy()"]').click();
-    response=await pending;
-    assert.equal(response.status(),200);
-    assert.deepEqual((await response.json()).proxy_urls,['http://replacement.invalid:8080']);
+    await offlinePage.evaluate(()=>switchTab('proxies'));
+    await offlinePage.waitForSelector('.pm-node');
+    assert.equal(await offlinePage.locator('.pm-node').count(),beforeOffline.nodes.length);
     await offlinePage.unroute('**/static/channel-config.js*');
     await offlinePage.evaluate(()=>reloadConfiguration());
     await offlinePage.waitForFunction(()=>window.consoleChannels && document.querySelectorAll('[data-cookie-index]').length===2);
     assert.equal(await offlinePage.locator('#console-assets-error').isHidden(),true);
-    await offlinePage.getByRole('button',{name:'管理 / 添加代理',exact:true}).click();
+    await offlinePage.click('[data-pm-action=form]');
     await offlinePage.waitForSelector('#proxy-dialog[open]');
     await offlinePage.keyboard.press('Escape');
     await offlinePage.close();
-    assert.equal((await page.request.post(origin+'/api/settings',{data:{proxy_urls:originalSettings.proxy_urls}})).status(),200);
-    check('代理离线且编辑器脚本不可用时，Key、模型与参数仍加载，原代理可修改保存，组件可重新加载恢复');
+    assert.deepEqual(await savedPool(),beforeOffline);
+    check('账号脚本不可用时代理池仍可加载，重试后可编辑');
 
     // The proxy script alone can fail while the Cookie component, credentials
     // and all other controls are already loaded. Retrying must not reload forms.
@@ -1642,8 +1607,8 @@ async function main() {
     await partialPage.locator('#console-assets-error button').click();
     await partialPage.waitForSelector('#console-assets-error',{state:'hidden'});
     assert.equal(channelLoads,1);assert.equal(proxyLoads,3);assert.equal(cookieGets,beforeGets);
-    await cookieRow.locator('button[onclick*="manageProxies"]').click();
-    await partialPage.waitForSelector('#proxy-dialog[open]');await partialPage.keyboard.press('Escape');
+    await cookieRow.locator('[data-pm-action=pick]').click();
+    await partialPage.waitForSelector('.pm-dialog[open]');await partialPage.keyboard.press('Escape');
     assert.equal(await cookieRow.locator('.c-note').inputValue(),'保留的组件重试草稿');
     assert.equal(await partialPage.evaluate(()=>consoleForms.dirty()),true);
     await partialPage.close();
@@ -1658,7 +1623,7 @@ async function main() {
     await mismatchedPage.waitForSelector('#console-assets-error:not(.hidden)');
     await mismatchedPage.waitForFunction(()=>settingsLoaded && keysLoaded && capabilitiesLoaded && document.querySelectorAll('[data-cookie-index]').length===2);
     assert.ok(await mismatchedPage.locator('#model-sel option').count()>1);
-    assert.equal(await mismatchedPage.inputValue('#proxy-input'),originalSettings.proxy_urls.join('\n'));
+    assert.equal(await mismatchedPage.locator('.pm-node').count(),beforeOffline.nodes.length);
     assert.ok((await mismatchedPage.textContent('#console-assets-error')).includes('版本不一致'));
     await mismatchedPage.close();
     await page.bringToFront();

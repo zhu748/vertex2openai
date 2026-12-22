@@ -14,6 +14,7 @@ __pycache__/
 .env.*
 web_state.json
 app/web_state.json
+**/web_state.json.pre-pool-*
 scripts/
 tests/
 *.md

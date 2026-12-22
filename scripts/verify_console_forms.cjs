@@ -13,7 +13,7 @@ async function main(beforeBootstrap){
  const virtualConsole=new VirtualConsole();virtualConsole.on('jsdomError',e=>errors.push(e.message));
  const dom=new JSDOM(fs.readFileSync(path.join(root,'app/templates/dashboard.html'),'utf8'),{url:'http://console.test/',runScripts:'dangerously',pretendToBeVisual:true,virtualConsole});
  const w=dom.window,d=w.document;
- const settings={thinking_g3_level:'low',native_thinking_mode:'request',first_reply_timeout_seconds:15,anti_truncation_transport_tool_name:'',anti_truncation_meow_compat:false,anti_truncation_tag_stop:false,anti_truncation_stop_tag:'tucao',anti_truncation_stop_count:2,anti_truncation_stop_exempt_tag:'',anti_truncation_stop_usage_wait:'immediate',image_size:'4K',image_aspect_ratio:'16:9',sampling_policy:'auto',default_top_p:null,default_temperature:null,default_max_tokens:null,roundrobin:false,retry_backoff_mode:'fixed',image_max_concurrency:1,proxy_urls:[],cookie_impersonate:'chrome',express_ua_profile:'sdk',retry_max:10,retry_backoff_seconds:5,retry_jitter_seconds:1,request_timeout_seconds:1800,upstream_max_concurrency:32,resumable_enabled:true,resumable_disconnect_grace_seconds:10,resumable_ttl_seconds:1800,resumable_max_streams:200,resumable_max_buffer_mb:64,resumable_max_total_mb:256,keepalive_interval:60,img_compress_enabled:true,img_compress_max_dim:1536,img_compress_max_mb:1.5,img_compress_quality:85,fake_streaming_interval:1,prefill_mode:'smart',express_location:'global'};
+ const settings={thinking_g3_level:'low',native_thinking_mode:'request',first_reply_timeout_seconds:15,anti_truncation_transport_tool_name:'',anti_truncation_meow_compat:false,anti_truncation_tag_stop:false,anti_truncation_stop_tag:'tucao',anti_truncation_stop_count:2,anti_truncation_stop_exempt_tag:'',anti_truncation_stop_usage_wait:'immediate',image_size:'4K',image_aspect_ratio:'16:9',sampling_policy:'auto',default_top_p:null,default_temperature:null,default_max_tokens:null,roundrobin:false,retry_backoff_mode:'fixed',image_max_concurrency:1,cookie_impersonate:'chrome',express_ua_profile:'sdk',retry_max:10,retry_backoff_seconds:5,retry_jitter_seconds:1,request_timeout_seconds:1800,upstream_max_concurrency:32,resumable_enabled:true,resumable_disconnect_grace_seconds:10,resumable_ttl_seconds:1800,resumable_max_streams:200,resumable_max_buffer_mb:64,resumable_max_total_mb:256,keepalive_interval:60,img_compress_enabled:true,img_compress_max_dim:1536,img_compress_max_mb:1.5,img_compress_quality:85,fake_streaming_interval:1,prefill_mode:'smart',express_location:'global'};
  const overrides={},builtins={text:{anti_truncation_mode:'both'}};
  settings.cookie_auto_refresh=true;settings.cookie_refresh_interval_seconds=600;settings.debug_failed_request_body=false;
  d.querySelector('meta[name="console-settings"]').content=JSON.stringify({
@@ -23,8 +23,8 @@ async function main(beforeBootstrap){
   numeric_defaults:Object.fromEntries(Object.entries(settings).filter(([,value])=>typeof value==='number'))
  });
  let mode='mixed';
- let keys=[{key:'ui-fixture-key',project_id:'project-one',note:'主账号',enabled:true,proxies:[],proxy_fallback:true}];
- let cookies=[{id:'cookie-one',project_id:'project-cookie',note:'备用账号',enabled:true,cookie_configured:true,proxies:[],proxy_fallback:true}];
+ let keys=[{key:'ui-fixture-key',project_id:'project-one',note:'主账号',enabled:true}];
+ let cookies=[{id:'cookie-one',project_id:'project-cookie',note:'备用账号',enabled:true,cookie_configured:true}];
  let savedCookie='SAPISID=ui-cookie-secret; SID=ui-cookie-sid';
  const cap={family:'3',thinking:{kind:'level',levels:['low','medium','high']},supports_anti_truncation:true,supports_search:true,image_sizes:['1K','2K','4K'],image_aspect_ratios:['1:1','16:9']};
  const summary={connections:1,generations:1,background:0,retry_wait:0,active:1};
@@ -49,7 +49,7 @@ async function main(beforeBootstrap){
    const conflict=Object.entries(body._expected).find(([key,old])=>old.present!==Object.hasOwn(baseline,key)||(old.present&&JSON.stringify(baseline[key])!==JSON.stringify(old.value)));
    if(conflict)return new Response(JSON.stringify({error:'已被另一页面修改，请重新加载后检查草稿再保存。',field:conflict[0]}),{status:409});
   }
-  if(target.pathname==='/api/proxies')result={revision:'demo',accounts:[],nodes:[],global:[],auto_assign:false};
+  if(target.pathname==='/api/proxies')result={revision:'pool-v1',nodes:[],accounts:[],order:[]};
   else if(target.pathname==='/api/settings/runtime')result={mode};
   else if(target.pathname==='/api/settings'){if(body)Object.assign(settings,Object.fromEntries(Object.entries(body).filter(([k])=>k!=='_expected')));result={...settings};}
   else if(target.pathname==='/api/capabilities')result={models:modelCatalog,capabilities:Object.fromEntries(modelCatalog.map(m=>[m,{...cap,is_image:m==='image'}])),overrides:{text:{...builtins.text,...overrides.text},...Object.fromEntries(Object.entries(overrides).filter(([m])=>m!=='text'))},saved_overrides:overrides,builtin_overrides:builtins};
@@ -68,7 +68,7 @@ async function main(beforeBootstrap){
    result={summary,total:requestTotal,items:Array.from({length:Math.max(0,Math.min(limit,requestTotal-offset))},(_,i)=>({...record,id:requestTotal===1?record.id:record.id+'-'+(offset+i)}))};
   }
   else if(target.pathname.startsWith('/api/requests/'))result={...record,id:decodeURIComponent(target.pathname.split('/').pop())};
-  else if(target.pathname==='/api/proxy/parse')result={proxies:[]};
+  else if(target.pathname==='/api/proxy/parse')result={proxies:[{url:'http://proxy.test:80',type:'http'}]};
   else if(target.pathname==='/api/settings/mode'){mode=body.mode;result={status:'success',mode};}
   else throw Error('Unexpected endpoint '+target.pathname);
   const response=new Response(JSON.stringify(result),{status:200,headers:{'content-type':'application/json'}});
@@ -100,30 +100,10 @@ async function main(beforeBootstrap){
   assert.equal(el('key-0').type,'password');
   check('Navigation, initial clean state, account masking/collapse, recent metrics');
 
-  {
-   const newest=['http://one.invalid:81','https://two.invalid:82'], older=['http://old.invalid:83'];
-   const draft='http://draft.invalid:84', saved=settings.proxy_urls;
-   const normalize=w.proxyDraft, normalized=[];
-   // Count the GET's raw list, not the textarea strings used by draft comparisons.
-   w.proxyDraft=value=>{
-    if(Array.isArray(value)&&(value[0]===newest[0]||value[0]===older[0]))normalized.push([...value]);
-    return normalize(value);
-   };
-   const view=()=>[el('proxy-input').value,el('proxy-status').textContent,el('proxy-draft-state').classList.contains('hidden')];
-   try{
-    settings.proxy_urls=older;
-    const release=holdConfigRead('/api/settings'), pending=w.loadParams();
-    settings.proxy_urls=newest;await w.loadParams();
-    assert.deepEqual(view(),[newest.join('\n'),'已配置 2 条',true]);
-    edit('proxy-input',draft);
-    release();await pending;
-    assert.deepEqual(view(),[draft,'已配置 2 条',false]);
-    assert.deepEqual(normalized,[newest],'normalize the accepted proxy list once and ignore the obsolete list');
-   }finally{
-    w.proxyDraft=normalize;settings.proxy_urls=saved;w.consoleForms.discard('proxy');await w.loadParams();
-   }
-   check('An accepted proxy list fills the textarea and badge in one pass; an older GET cannot replace a newer draft');
-  }
+  assert.equal(el('proxy-input'),null);
+  assert.equal(d.querySelector('.k-proxy,.c-proxy,.k-fallback,.c-fallback'),null);
+  assert.ok(d.querySelector('[data-pm-action="pick"]'));
+  check('Credential rows provide pool selection without independent proxy controls');
 
   w.switchTab('logs');
   const logSource=eventSources.find(source=>source.url==='/stream-logs');
@@ -526,8 +506,8 @@ async function main(beforeBootstrap){
   w.addKeyRow();assert.equal(el('keys-list').lastElementChild.querySelector('details').open,true);
   w.consoleForms.discard('keys');assert.equal(el('keys-list').children.length,1);
   edit('credential-strategy','roundrobin');await tick();assert.equal(settings.roundrobin,true);assert.equal(w.consoleForms.dirty(),false);
-  edit('proxy-input','http://proxy.test:80');await w.saveProxy();assert.equal(w.consoleForms.dirty(),false);
-  check('Credential drafts, filters, add/undo, immediate strategy and proxy save state');
+  assert.equal(w.consoleForms.dirty(),false);
+  check('Credential drafts, filters, add/undo and immediate strategy');
 
   {
    const original=keys, posts=()=>requests.filter(r=>r.path==='/api/express-keys'&&r.method==='POST');
@@ -636,10 +616,15 @@ async function main(beforeBootstrap){
   await w.loadExpressKeys();
   check('Probe revisions rebase expected metadata only; repeated probes cannot bypass conflicts or discard drafts');
 
+  const openDraft=async()=>{
+   w.proxyEditorKit.open('form');
+   edit('proxy-host','proxy.test');edit('proxy-port','80');
+   assert(await w.addProxyDraft());
+  };
   let resolveOldProxy;
   transport=target=>{if(target.pathname==='/api/proxy/test'){transport=null;return new Promise(resolve=>{resolveOldProxy=resolve;});}};
-  w.consoleChannels.open('global');const oldProxyJob=w.testAllEditorProxies();await tick();
-  w.closeProxyEditor(true);w.consoleChannels.open('global');
+  await openDraft();const oldProxyJob=w.testAllEditorProxies();await tick();
+  w.closeProxyEditor(true);await openDraft();
   transport=target=>{if(target.pathname==='/api/proxy/test'){transport=null;return new Response(JSON.stringify({ok:true,message:'fresh pass'}));}};
   await w.testAllEditorProxies();assert.equal(el('proxy-result-0').dataset.state,'passed');
   resolveOldProxy(new Response(JSON.stringify({ok:false,message:'late stale failure'})));await oldProxyJob;
@@ -647,7 +632,7 @@ async function main(beforeBootstrap){
   assert(el('proxy-result-0').textContent.includes('fresh pass'));w.closeProxyEditor(true);
   let resolveStoppedProxy;
   transport=target=>{if(target.pathname==='/api/proxy/test'){transport=null;return new Promise(resolve=>{resolveStoppedProxy=resolve;});}};
-  w.consoleChannels.open('global');const stoppedProxyJob=w.testAllEditorProxies();await tick();w.stopProxyTests();
+  await openDraft();const stoppedProxyJob=w.testAllEditorProxies();await tick();w.stopProxyTests();
   resolveStoppedProxy(new Response(JSON.stringify({ok:true,message:'late cancelled pass'})));await stoppedProxyJob;
   assert.equal(el('proxy-result-0').dataset.state,'cancelled');
   assert(el('proxy-job-state').textContent.includes('通过 0 / 1'));w.closeProxyEditor(true);
@@ -869,35 +854,34 @@ async function main(beforeBootstrap){
   check('Runtime reload merges only dirty fields; repeated reload retains the original comparison; matching edits converge');
 
   for(const [id,key,group,local,remote,save] of [
-    ['proxy-input','proxy_urls','proxy','http://local.invalid:81','http://remote.invalid:82',()=>w.saveProxy()],
     ['cookie-impersonate','cookie_impersonate','fingerprint','firefox','edge',()=>w.saveFingerprint()],
     ['express-ua-profile','express_ua_profile','express-fingerprint','node','gcloud',()=>w.saveExpressUa()]
   ]){
-    const before=settings[key],asWire=v=>key==='proxy_urls'?[v]:v;
-    edit(id,local);settings[key]=asWire(remote);await w.loadParams();await w.loadParams();
+    const before=settings[key];
+    edit(id,local);settings[key]=remote;await w.loadParams();await w.loadParams();
     await save();
-    assert.deepEqual(lastSettings()._expected[key],{present:true,value:before});assert.deepEqual(settings[key],asWire(remote));
+    assert.deepEqual(lastSettings()._expected[key],{present:true,value:before});assert.deepEqual(settings[key],remote);
     assert.equal(el(id).value,local);w.consoleForms.discard(group);assert.equal(el(id).value,remote);
-    edit(id,local);await save();assert.deepEqual(settings[key],asWire(local));
+    edit(id,local);await save();assert.deepEqual(settings[key],local);
   }
   settings.express_ua_custom='server-before';await w.loadParams();
   edit('express-ua-profile','custom');settings.express_ua_custom='server-after';await w.loadParams();
   assert.equal(el('express-ua-custom').value,'server-after');await w.saveExpressUa();
   assert.deepEqual(lastSettings(),{express_ua_profile:'custom',_expected:{express_ua_profile:{present:true,value:'node'}}});
-  check('Proxy and both fingerprint forms preserve same-field conflicts and save only changed settings');
+  check('Both fingerprint forms preserve same-field conflicts and save only changed settings');
 
-  const proxyAtOpen=settings.proxy_urls;
-  w.consoleChannels.open('global');w.deleteProxy(0);
-  settings.proxy_urls=['http://another.invalid:83'];await w.loadParams();
-  assert.equal(await w.applyProxyEditor(true),false);
-  assert.deepEqual(lastSettings()._expected.proxy_urls,{present:true,value:proxyAtOpen});
-  assert.equal(el('proxy-dialog').open,true);assert(el('proxy-editor-error').textContent.includes('另一页面'));
-  assert.equal(await w.applyProxyEditor(false),true);assert.equal(el('proxy-input').value,'');
-  await w.saveProxy();
-  assert.deepEqual(lastSettings()._expected.proxy_urls,{present:true,value:proxyAtOpen});
-  assert.deepEqual(settings.proxy_urls,['http://another.invalid:83']);
-  w.consoleForms.discard('proxy');assert.equal(el('proxy-input').value,'http://another.invalid:83');
-  check('A global proxy dialog retains its opening comparison for direct saves and applying to the page draft');
+  await openDraft();
+  transport=(target,options)=>{
+    if(target.pathname!=='/api/proxies'||options.method!=='POST')return;
+    transport=null;
+    assert.equal(JSON.parse(options.body).revision,'pool-v1');
+    return Response.json({error:'另一页面已更新代理池'},{status:409});
+  };
+  assert.equal(await w.applyProxyEditor(),false);
+  assert.equal(el('proxy-dialog').open,true);assert.match(el('proxy-editor-error').textContent,/另一页面/);
+  assert.equal(d.querySelectorAll('[data-proxy-index]').length,1);
+  w.closeProxyEditor(true);
+  check('A stale pool editor retains its draft on version conflict');
 
   let resolveSettings;
   transport=target=>{if(target.pathname==='/api/settings'){transport=null;return new Promise(resolve=>{resolveSettings=resolve;});}};
@@ -1195,8 +1179,7 @@ async function main(beforeBootstrap){
   }
 
   {
-   const proxies=['http://first.invalid:81','http://second.invalid:82'];
-   const row={key:'fixture-proxy-draft',project_id:'',note:'before',enabled:true,proxy_fallback:true,proxies};
+   const row={key:'fixture-proxy-draft',project_id:'',note:'before',enabled:true,proxy_ref:'key:fixture'};
    transport=(target,opts)=>{
     if(target.pathname!=='/api/express-keys')return;
     return Response.json(opts.method==='POST'
@@ -1204,23 +1187,12 @@ async function main(beforeBootstrap){
    };
    await w.loadExpressKeys();
    edit('key-note-0','after');
-   const normalize=w.proxyDraft, fresh=new WeakSet();
-   // Detect re-normalizing a result from the textarea, not normalization of saved server arrays.
-   w.proxyDraft=value=>{
-    assert(!fresh.has(value),'do not copy a freshly normalized proxy list');
-    const result=normalize(value);
-    if(typeof value==='string'&&value===proxies.join('\n'))fresh.add(result);
-    return result;
-   };
-   try{
-    const read=()=>w.consoleForms.capture().keys.find(field=>field.id==='key-0-proxies').value;
-    const first=read();assert(fresh.has(first));first.pop();assert.deepEqual([...read()],proxies);
-    w.consoleForms.discard('keys');assert.equal(el('key-note-0').value,'before');
-    edit('key-note-0','after');await w.saveExpressKeys();
-    const post=requests.filter(r=>r.path==='/api/express-keys'&&r.method==='POST').at(-1);
-    assert.deepEqual(post.body,{keys:[{...row,note:'after',proxy:proxies[0]}],revision:'r1'});
-   }finally{w.proxyDraft=normalize;transport=null;}
-   check('Express draft reads normalize each proxy list once, isolate captures and preserve undo and the revisioned save');
+   w.consoleForms.discard('keys');assert.equal(el('key-note-0').value,'before');
+   edit('key-note-0','after');await w.saveExpressKeys();
+   const post=requests.filter(r=>r.path==='/api/express-keys'&&r.method==='POST').at(-1);
+   assert.deepEqual(post.body,{keys:[{...row,note:'after'}],revision:'r1'});
+   transport=null;
+   check('Express credentials preserve their stable reference without writing pool bindings');
   }
 
   console.log(`${passed} groups of console DOM checks passed. Layout requires the browser suite.`);

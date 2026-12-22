@@ -22,7 +22,6 @@ class Revision(BaseModel):
 class AddNodes(Revision):
     text: str = Field(default="", max_length=MAX_IMPORT_BYTES)
     name: str = Field(default="", max_length=80)
-    source: str = Field(default="", max_length=128)
     scheme: Literal["socks5", "socks5h", "http", "https", "socks4"] = "socks5"
 
 
@@ -33,13 +32,12 @@ class EditNode(Revision):
 
 
 class PoolSettings(Revision):
-    auto_assign: bool | None = None
-    order: list[str] | None = Field(default=None, max_length=32)
+    order: list[str] = Field(max_length=513)
 
 
 class Binding(Revision):
     refs: list[str]
-    mode: Literal["fixed", "random", "global", "direct", "custom"]
+    mode: Literal["fixed", "random", "pool", "direct", "global"]
     node: str = ""
 
 

@@ -46,6 +46,8 @@ class CredentialsRepository:
 
     @staticmethod
     def _account_proxy_fields(item) -> dict:
+        if not any(k in item for k in ("proxy", "proxies", "proxy_fallback")):
+            return {}
         proxies = parse_proxy_list(item.get("proxies") if "proxies" in item else item.get("proxy", ""))
         return {"proxies": proxies, "proxy": proxies[0] if proxies else "",
                 "proxy_fallback": bool(item.get("proxy_fallback", True))}
@@ -75,8 +77,7 @@ class CredentialsRepository:
             "detected_at": detected,
             "note": str(item.get("note", "") or "").strip(),
             "enabled": bool(item.get("enabled", True)),
-            # Key 级出站代理：支持 http/https/socks5/socks4/vless/vmess/trojan/ss/
-            # hysteria2/tuic 等 URI（见 proxy_resolver.py）；空 = 跟随全局，direct = 强制直连。
+            # Legacy input only. Pool migration and new saves consume these fields.
             **CredentialsRepository._account_proxy_fields(item),
         }
 

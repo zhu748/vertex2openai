@@ -200,10 +200,8 @@ async def rotate_account(record: dict) -> dict:
         return {"id": account_id, "label": label, "status": "error",
                 "changed": [], "detail": "账号缺少 ID 或 Cookie，跳过。", "elapsed_ms": 0}
 
-    # 账号专属代理（空列表则继承全局），与生成流量同一 ProxyChain 语义。
-    chain = ProxyChain(record)
     options = {"timeout": _ROTATE_TIMEOUT, "follow_redirects": False,
-               "trust_env": False, "_proxy_chain": chain}
+               "trust_env": False}
     if config.SSL_CERT_FILE:
         options["verify"] = config.SSL_CERT_FILE
 
@@ -215,6 +213,7 @@ async def rotate_account(record: dict) -> dict:
     })
 
     try:
+        options["_proxy_chain"] = ProxyChain(record)
         # Bound all proxy attempts and the decoded body, including curl's
         # streaming path. A read timeout alone does not stop a trickling peer.
         async with asyncio.timeout(ROTATE_TOTAL_TIMEOUT_SECONDS):

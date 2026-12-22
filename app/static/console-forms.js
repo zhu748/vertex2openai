@@ -3,13 +3,11 @@
   const snapshots = new Map(),
     accountOpen = new Map(),
     settingsWrites = new Map();
-  const settingsGroups = ['runtime', 'proxy', 'fingerprint', 'express-fingerprint'];
+  const settingsGroups = ['runtime', 'fingerprint', 'express-fingerprint'];
   // Keep the pre-edit expectation for a genuine conflict, even after another reload.
   const conflicts = new Map();
-  const settingKey = (id) => (id === 'proxy-input' ? 'proxy_urls' : id.replaceAll('-', '_'));
+  const settingKey = (id) => id.replaceAll('-', '_');
   function sameSetting(id, left, right) {
-    if (id === 'proxy-input')
-      return JSON.stringify(proxyDraft(left)) === JSON.stringify(proxyDraft(right));
     if (id === 'keepalive_url' || id === 'express-ua-custom') return left.trim() === right.trim();
     if (RUNTIME_NUMERIC_KEYS.includes(id))
       return runtimeNumericValue(id, left) === runtimeNumericValue(id, right);
@@ -70,9 +68,8 @@
         project_id: record.project_id || '',
         note: record.note || '',
         enabled: record.enabled !== false,
-        proxies: proxyDraft(record.proxies ?? record.proxy),
         proxy_choice: record.proxy_choice || '',
-        proxy_fallback: record.proxy_fallback !== false
+        proxy_node: record.proxy_node || ''
       }).map(([field, value]) => ({ id: `key-${index}-${field}`, value }))
     );
   const read = (el) => {
@@ -83,9 +80,8 @@
           project_id: projectFromInput(row.querySelector('.k-project').value),
           note: row.querySelector('.k-note').value.trim(),
           enabled: row.querySelector('.k-enabled').checked,
-          proxies: row.querySelector('.k-proxy').value,
           proxy_choice: row.querySelector('.pm-choice')?.value || '',
-          proxy_fallback: row.querySelector('.k-fallback').checked
+          proxy_node: row.querySelector('.pm-node-choice')?.value || ''
         }))
       );
     return controls(el).map(readField);
@@ -257,7 +253,6 @@
       for (const [id, entry] of settingsWrites.get(name)?.fields || []) entry.last = value($(id));
     }
     updateExpressCustomVis();
-    updateProxyDraft();
     refresh();
   }
   function dirty() {
@@ -282,7 +277,6 @@
       entry.later = null;
     }
     updateExpressCustomVis();
-    updateProxyDraft();
     refresh();
   }
   function fieldError(input, message) {

@@ -39,21 +39,34 @@ def binding_for(state, record):
 def available(host, record):
     state = getattr(host, "committed_state", {})
     binding = binding_for(state, record)
-    if not binding or binding["mode"] not in ("fixed", "random"):
+    nodes = state.get("proxy_pool", {})
+    if binding and binding["mode"] in ("fixed", "random"):
+        return bool(nodes.get(binding["node"], {}).get("enabled"))
+    if binding and binding["mode"] == "direct":
         return True
-    return bool(state.get("proxy_pool", {}).get(binding["node"], {}).get("enabled"))
+    order = state.get("proxy_order", [])
+    return not order or any(key == "direct" or nodes[key]["enabled"] for key in order)
 
 
-def route(state, record):
-    """Return None for the original account chain, [] for global inheritance."""
-    binding = binding_for(state, record)
-    if not binding:
-        return None
-    if binding["mode"] == "global":
-        return []
+def pool_urls(state):
+    """An empty pool allows direct access. A disabled pool does not."""
+    nodes = state["proxy_pool"]
+    order = state["proxy_order"]
+    urls = ["direct" if key == "direct" else nodes[key]["uri"] for key in order
+            if key == "direct" or nodes[key]["enabled"]]
+    if order and not urls:
+        raise ProxyResolveError("代理池没有启用的节点，请在代理管理中启用节点。", retry_new_port=False)
+    return urls
+
+
+def route(state, record=None):
+    """Resolve one immutable committed snapshot, including its node order."""
+    binding = binding_for(state, record) if record else None
+    if not binding or binding["mode"] in ("pool", "global"):
+        return pool_urls(state) or ["direct"]
     if binding["mode"] == "direct":
         return ["direct"]
-    node = state.get("proxy_pool", {}).get(binding["node"])
+    node = state["proxy_pool"].get(binding["node"])
     if not node or not node["enabled"]:
         raise ProxyResolveError("账号固定代理已停用或等待分配，请先检查代理管理。", retry_new_port=False)
     return [node["uri"]]
@@ -64,9 +77,9 @@ def _candidates(nodes, exclude=""):
 
 
 def _choose(nodes, current, mode, node_id=""):
-    if mode == "custom":
+    if mode in ("pool", "global"):
         return None
-    if mode in ("global", "direct"):
+    if mode == "direct":
         return {"mode": mode, "node": ""}
     if mode == "fixed" and nodes.get(node_id, {}).get("enabled"):
         return {"mode": mode, "node": node_id}
@@ -83,6 +96,8 @@ def reconcile_accounts(state, old, records, submitted, *, express=False):
     """Called on list replacement, never on token refresh. Publish only after validation."""
     bindings = dict(state.get("proxy_bindings", {}))
     nodes = state.get("proxy_pool", {})
+    # Stage additions until every credential has passed validation.
+    index = None
     previous = {account_ref(row) for row in old}
     by_key = {row["key"]: account_ref(row) for row in old} if express else {}
     field = "key" if express else "cookie"
@@ -101,11 +116,21 @@ def reconcile_accounts(state, old, records, submitted, *, express=False):
         if ref in kept:
             raise PoolConflict("不可重复使用同一凭证标识。")
         kept.add(ref)
+        mode = item.get("proxy_choice")
+        if "proxy_order" in state:
+            own = _take_proxies(row)
+            if own:
+                if ref in previous or mode:
+                    raise PoolConflict("请在凭证行选择代理池节点，旧代理配置不能覆盖已有绑定。")
+                try:
+                    if index is None:
+                        index = NodeIndex(dict(nodes), list(state["proxy_order"]))
+                    bindings[ref] = index.import_account(own)
+                except ValueError as exc:
+                    raise PoolConflict(str(exc)) from exc
+                continue
         if ref in previous:
             continue
-        mode = item.get("proxy_choice")
-        if not mode and not row["proxies"] and state.get("proxy_auto_assign"):
-            mode = "random"
         if mode:
             try:
                 selection = _choose(nodes, None, mode, str(item.get("proxy_node", "")))
@@ -113,6 +138,8 @@ def reconcile_accounts(state, old, records, submitted, *, express=False):
                 raise PoolConflict(str(exc)) from exc
             if selection:
                 bindings[ref] = selection
+    if index:
+        state.update(proxy_pool=index.nodes, proxy_order=index.order)
     for ref in previous - kept:
         bindings.pop(ref, None)
     if bindings or "proxy_bindings" in state:
@@ -129,43 +156,114 @@ def _globals(state):
     return parse_proxy_list(stored)
 
 
-def reconcile_order(state, urls):
-    """A legacy list edit retains explicit pool links only for unchanged entries."""
-    if "proxy_global_refs" in state:
-        old = dict(zip(_globals(state), state["proxy_global_refs"], strict=False))
-        state["proxy_global_refs"] = [old.get(uri, "") for uri in urls]
+def _take_proxies(row):
+    row.pop("proxy", None)
+    row.pop("proxy_fallback", None)
+    return row.pop("proxies", [])
 
 
-def _order(state):
-    refs = state.get("proxy_global_refs", [])
-    nodes = state.get("proxy_pool", {})
-    result = {}
-    for index, uri in enumerate(_globals(state)):
-        ref = refs[index] if index < len(refs) else ""
-        if not ref or nodes.get(ref, {}).get("uri") != uri:
-            ref = f"legacy:{index}"
-        result[ref] = uri
-    return result
+def validate_order(nodes, order):
+    ids = set(order)
+    if len(order) != len(ids) or ids - {"direct"} != set(nodes) or "direct" in nodes:
+        raise ValueError("代理顺序必须包含全部节点，不能重复或遗漏。")
 
 
-def _set_order(state, order, legacy):
-    if len(order) > 32 or len(order) != len(set(order)):
-        raise ValueError("全局列表最多 32 条，不能包含重复项。")
-    urls, refs = [], []
-    for key in order:
-        node = state.get("proxy_pool", {}).get(key)
-        if node and node["enabled"]:
-            urls.append(node["uri"])
-            refs.append(key)
-        elif key.startswith("legacy:") and key in legacy:
-            urls.append(legacy[key])
-            refs.append("")
-        else:
-            raise ValueError("全局列表含停用或不存在的节点。")
-    if len(set(urls)) != len(urls):
-        raise ValueError("此地址已在全局列表中，请先移除重复项。")
-    state["settings"] = dict(state.get("settings", {}), proxy_urls=urls, proxy_url=urls[0] if urls else "")
-    state["proxy_global_refs"] = refs
+class NodeIndex:
+    """Resolve legacy addresses to stable IDs once, preserving the first occurrence."""
+
+    def __init__(self, nodes, order):
+        self.nodes = nodes
+        self.order = order
+        self.ids = {}
+        for key, node in nodes.items():
+            identity = proxy_identity(_validated(node["uri"]))
+            if identity in self.ids or key == "direct":
+                raise ValueError("代理池存在重复配置或无效标识。")
+            self.ids[identity] = key
+
+    def include(self, uri, name=""):
+        if uri == "direct":
+            return "direct"
+        identity = proxy_identity(_validated(uri))
+        if identity not in self.ids:
+            if len(self.nodes) >= 512:
+                raise ValueError("代理池最多保存 512 条，未写入任何更改。")
+            key = self.ids[identity] = uuid4().hex
+            label = name.strip() or unquote(urlsplit(uri).fragment)[:80].strip() or "代理 " + key[:6]
+            self.nodes[key] = {"uri": uri, "name": label, "enabled": True, "version": uuid4().hex}
+        key = self.ids[identity]
+        if key not in self.order:
+            self.order.append(key)
+        return key
+
+    def import_account(self, urls):
+        first = [self.include(uri) for uri in urls][0]
+        if first == "direct":
+            return {"mode": "direct", "node": ""}
+        return {"mode": "fixed", "node": first}
+
+
+def migration_draft(state, repo):
+    """Prepare a detached upgrade, including first-run environment imports."""
+    draft = copy.deepcopy(state)
+    keys = repo._express_records(draft)
+    if not keys and not draft.get("express_keys_initialized"):
+        keys = repo._clean_express_records(config.ENV_EXPRESS_KEYS)
+    cookies = repo._clean_cookie_accounts(
+        repo._cookie_records(draft), reject_duplicates=isinstance(draft.get("cookie_accounts"), list)
+    )
+    nodes = draft.setdefault("proxy_pool", {})
+    old_nodes = list(nodes)
+    index = NodeIndex(nodes, [])
+    for uri in _globals(draft):
+        key = index.include(uri)
+        if key == "direct" and key not in index.order:
+            index.order.append(key)
+    original_order = set(index.order)
+    index.order.extend(key for key in old_nodes if key not in original_order)
+    bindings, seen = {}, set()
+    formerly_custom, lost_fallback, paused = [], [], []
+    for row in [*keys, *cookies]:
+        ref = account_ref(row)
+        if ref in seen:
+            raise ValueError("凭证标识重复，无法迁移代理绑定。")
+        seen.add(ref)
+        binding = binding_for(draft, row)
+        fallback = row.get("proxy_fallback", True)
+        own = _take_proxies(row)
+        imported = index.import_account(own) if own else None
+        if not binding:
+            binding = imported
+            if own and own[0] != "direct":
+                formerly_custom.append(ref)
+                if len(own) > 1 or (fallback and original_order):
+                    lost_fallback.append(ref)
+        if binding and binding["mode"] not in ("global", "pool"):
+            mode, key = binding["mode"], binding["node"]
+            if (mode not in ("fixed", "random", "direct") or
+                    (mode != "direct" and key not in nodes and not (mode == "random" and not key))):
+                raise ValueError("代理绑定引用了不存在的节点，无法自动迁移。")
+            bindings[ref] = binding
+            if mode != "direct" and not nodes.get(key, {}).get("enabled"):
+                paused.append(ref)
+    validate_order(nodes, index.order)
+    settings = draft.get("settings")
+    if isinstance(settings, dict):
+        settings.pop("proxy_url", None)
+        settings.pop("proxy_urls", None)
+    for field in ("proxy_global_refs", "proxy_auto_assign", "google_cookie"):
+        draft.pop(field, None)
+    draft.update(proxy_schema_version=1, proxy_order=index.order, proxy_bindings=bindings,
+                 express_keys=keys, express_keys_initialized=True,
+                 cookie_accounts=cookies, cookie_accounts_initialized=True)
+    newly_shared = [mask_proxy_uri(nodes[key]["uri"]) for key in index.order
+                    if key not in original_order and nodes[key]["enabled"]]
+    summary = {"added": len(nodes) - len(old_nodes), "existing": len(old_nodes),
+               "fixed": len(formerly_custom), "shared": len(newly_shared),
+               "following": len(seen) - len(bindings), "new_shared_nodes": newly_shared,
+               "fixed_accounts": formerly_custom, "fallback_removed": lost_fallback,
+               "paused": paused, "auto_assign_removed": bool(state.get("proxy_auto_assign"))}
+    return draft, summary
 
 
 def _digest(value):
@@ -176,27 +274,6 @@ def _validated(uri):
     if not uri or uri == "direct" or len(uri) > 16384 or validate_proxy_uri(uri):
         raise ValueError("请输入完整、有效的代理节点，直连不能加入代理池。")
     return uri
-
-
-def _add(nodes, uris, name):
-    if not uris or len(uris) > 200 or (len(uris) > 1 and name):
-        raise ValueError("每次导入 1–200 条，批量添加请使用链接自带的备注。")
-    identities = {proxy_identity(n["uri"]) for n in nodes.values()}
-    added = 0
-    for uri in uris:
-        identity = proxy_identity(_validated(uri))
-        if identity in identities:
-            continue
-        identities.add(identity)
-        if len(nodes) >= 512:
-            raise ValueError("代理池最多保存 512 条。")
-        node_id = uuid4().hex
-        label = name.strip() or unquote(urlsplit(uri).fragment)[:80].strip() or "代理 " + node_id[:6]
-        nodes[node_id] = {"uri": uri, "name": label, "enabled": True, "version": uuid4().hex}
-        added += 1
-    if not added:
-        raise ValueError("所有节点均已存在，未重复添加。")
-    return added
 
 
 class ProxyPool:
@@ -210,33 +287,25 @@ class ProxyPool:
     @staticmethod
     def _revision(state, records):
         # Leave automatically rotated cookie values out of the comparison.
-        return _digest([state.get("proxy_pool"), state.get("proxy_bindings"),
-                        state.get("proxy_auto_assign"), list(_order(state).items()),
-                        [(ref, row.get("note"), row["enabled"], row["proxies"], row["project_id"],
+        return _digest([state.get("proxy_pool"), state.get("proxy_bindings"), state.get("proxy_order"),
+                        [(ref, row.get("note"), row["enabled"], row["project_id"],
                           row.get("key")) for ref, row in records.items()]])
 
     def snapshot(self, state=None):
         state = self.host.committed_state if state is None else state
         records = self._records(state)
         nodes = state.get("proxy_pool", {})
+        order = state.get("proxy_order", list(nodes))
         accounts = []
         for ref, row in records.items():
-            own = row["proxies"]
-            mode = "direct" if own == ["direct"] else "custom" if own else "global"
-            binding = binding_for(state, row)
+            binding = binding_for(state, row) or {"mode": "pool", "node": ""}
             accounts.append({"ref": ref, "note": row["note"], "enabled": row["enabled"],
-                             "mode": binding["mode"] if binding else mode,
-                             "node": binding["node"] if binding else "",
-                             "custom": [mask_proxy_uri(uri) for uri in own],
-                             "linked": bool(binding)})
-        return {"revision": self._revision(state, records), "global_version": _digest(list(_order(state).items())),
+                             "mode": binding["mode"], "node": binding["node"]})
+        return {"revision": self._revision(state, records), "order": order,
                 "nodes": [{"id": key, "name": n["name"], "enabled": n["enabled"],
                            "version": n["version"], "address": mask_proxy_uri(n["uri"])}
-                          for key, n in nodes.items()],
-                "accounts": accounts,
-                "global": [{"id": key, "address": mask_proxy_uri(uri)}
-                           for key, uri in _order(state).items()],
-                "auto_assign": bool(state.get("proxy_auto_assign"))}
+                          for key in order if key != "direct" for n in (nodes[key],)],
+                "accounts": accounts}
 
     def test_uri(self, node_id, ref, revision):
         state = self.host.committed_state
@@ -249,11 +318,7 @@ class ProxyPool:
             return state["proxy_pool"][node_id]["uri"]
         if ref not in records:
             raise ValueError("凭证已删除。")
-        row = records[ref]
-        selected = route(state, row)
-        if selected is None:
-            selected = row["proxies"]
-        return (selected or _globals(state) or ["direct"])[0]
+        return route(state, records[ref])[0]
 
     def change(self, op, body, node_id=""):
         saved = []
@@ -267,19 +332,17 @@ class ProxyPool:
             draft = dict(current)
             nodes = draft["proxy_pool"] = copy.deepcopy(current.get("proxy_pool", {}))
             bindings = draft["proxy_bindings"] = dict(current.get("proxy_bindings", {}))
-            order = _order(current)
+            order = draft["proxy_order"] = list(current.get("proxy_order", nodes))
             if op == "add":
-                if body.source:
-                    if body.source == "global":
-                        uris = list(order.values())
-                    elif body.source in records:
-                        uris = records[body.source]["proxies"]
-                    else:
-                        raise ValueError("来源账号不存在。")
-                    uris = [u for u in uris if u != "direct"]
-                else:
-                    uris = parse_proxy_list(body.text, default_scheme=body.scheme)
-                _add(nodes, uris, body.name)
+                uris = parse_proxy_list(body.text, default_scheme=body.scheme)
+                if not uris or len(uris) > 200 or (len(uris) > 1 and body.name):
+                    raise ValueError("每次导入 1–200 条，批量添加请使用链接自带的备注。")
+                index = NodeIndex(nodes, order)
+                before = len(nodes)
+                for uri in uris:
+                    index.include(_validated(uri), body.name)
+                if len(nodes) == before:
+                    raise ValueError("所有节点均已存在，未重复添加。")
             elif op == "edit":
                 if node_id not in nodes:
                     raise ValueError("节点不存在。")
@@ -299,13 +362,9 @@ class ProxyPool:
                            for key, n in nodes.items() if key != node_id):
                         raise ValueError("此代理已存在。")
                     node.update(uri=uri, version=uuid4().hex)
-                if node_id in order:
-                    _set_order(draft, list(order), order)
             elif op == "settings":
-                if body.auto_assign is not None:
-                    draft["proxy_auto_assign"] = body.auto_assign
-                if body.order is not None:
-                    _set_order(draft, body.order, order)
+                validate_order(nodes, body.order)
+                draft["proxy_order"] = list(body.order)
             elif op == "bind":
                 if not body.refs:
                     raise ValueError("请选择要绑定的账号。")
@@ -331,8 +390,7 @@ class ProxyPool:
                         if ref not in records:
                             raise ValueError("凭证不存在。")
                         b = bindings.get(ref)
-                        if (not b and not records[ref]["proxies"]) or (b and (
-                                b["mode"] == "global" or (b["mode"] == "random" and not b["node"]))):
+                        if not b or (b["mode"] == "random" and not b["node"]):
                             targets.append(ref)
                     if not targets:
                         raise ValueError("没有需要分配的账号，已有固定绑定已保留。")
@@ -342,17 +400,12 @@ class ProxyPool:
                 if op == "preview":
                     return {"revision": body.revision, "plan": {
                         ref: secrets.choice(choices) if choices else "" for ref in targets},
-                        "global_removed": removing in order,
-                        "global_copy": bool(removing and removing not in order and
-                                            nodes[removing]["uri"] in order.values()),
-                        "copies": [ref for ref, row in records.items() if removing and
-                                   nodes[removing]["uri"] in row["proxies"]]}
+                        "empties_pool": bool(removing and len(nodes) == 1)}
                 if set(targets) != set(body.plan) or any(key not in (choices or [""]) for key in body.plan.values()):
                     raise PoolConflict("预览与当前绑定不一致，请重新预览。")
                 if removing:
                     del nodes[removing]
-                    if removing in order:
-                        _set_order(draft, [key for key in order if key != removing], order)
+                    order.remove(removing)
                 for ref, key in body.plan.items():
                     bindings[ref] = {"mode": "random", "node": key}
             else:

@@ -13,8 +13,7 @@ const channelAssets = {
   proxy: {
     file: 'proxy-editor.js',
     ready: () =>
-      typeof window.proxyEditorKit?.mount === 'function' &&
-      typeof window.proxyEditorKit.init === 'function' &&
+      typeof window.proxyEditorKit?.init === 'function' &&
       typeof window.proxyEditorKit.open === 'function' &&
       window.proxyEditorKit
   }
@@ -96,20 +95,6 @@ async function refreshCookies(index = null) {
     toast('Cookie 刷新未完成：' + error.message);
   }
 }
-async function manageProxies(scope = 'global', index = 0, view = 'list') {
-  try {
-    const channels = await ensureChannelConfig();
-    channels.open(scope, index, view);
-    channelAssetNotice('');
-  } catch (error) {
-    channelAssetNotice(error.message + '，请重新加载配置或刷新面板。');
-    toast(error.message);
-  }
-}
-// Keep buttons in a cached previous HTML document usable during an upgrade.
-function openProxyEditor(scope = 'global', index = 0) {
-  return manageProxies(scope, index);
-}
 function reloadConfiguration() {
   if (window.consoleForms?.dirty() && !confirm('重新加载会丢弃尚未保存的账号修改。继续？')) return;
   loadNotice('channel', '');
@@ -179,7 +164,6 @@ for (const button of document.querySelectorAll('button[data-cookie-action]')) {
 document.addEventListener('input', (event) => {
   event.target.removeAttribute('aria-invalid');
   window.consoleForms?.clearError(event.target);
-  if (event.target.id === 'proxy-input') updateProxyDraft();
   if (PER_MODEL_KEYS.includes(event.target.id)) {
     recordModelField(event.target.id);
     refreshModelDraft();

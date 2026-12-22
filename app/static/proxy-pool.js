@@ -17,15 +17,13 @@
   const modes = {
     fixed: '手动固定',
     random: '随机固定',
-    global: '跟随全局',
-    custom: '自定义顺序',
+    pool: '跟随代理池',
     direct: '强制直连'
   };
   const byRow = new WeakMap();
   const results = new Map();
   let state = null,
     seq = 0,
-    active = 'pool',
     target = 'both',
     job = null,
     saving = false,
@@ -72,7 +70,7 @@
     }
     const data = await response.json();
     if (!response.ok) {
-      if (response.status === 409) refresh();
+      if (response.status === 409) await refresh();
       throw Error(data.error || data.message || '请求失败，HTTP ' + response.status);
     }
     return data;
@@ -81,10 +79,14 @@
   const node = (id) => state?.nodeMap.get(id);
   const account = (ref) => state?.accountMap.get(ref);
   const label = (a) => a.title + (a.note ? ' · ' + a.note : '');
+  function preferred() {
+    const first = state.order.find((id) => id === 'direct' || node(id)?.enabled);
+    if (first === 'direct' || !state.order.length) return '直连';
+    return node(first)?.name || '无可用节点';
+  }
   function locationLabel(a) {
     if (!a) return '等待同步';
-    if (a.mode === 'global') return '跟随全局 · ' + (state.global[0]?.address || '直连');
-    if (a.mode === 'custom') return '自定义顺序 · ' + a.custom.length + ' 条';
+    if (a.mode === 'pool') return '跟随代理池 · ' + preferred();
     if (a.mode === 'direct') return '强制直连';
     const n = node(a.node);
     return n
@@ -99,7 +101,6 @@
     if (!Array.isArray(data.nodes) || !Array.isArray(data.accounts) || !data.revision)
       throw Error('代理数据不完整，请刷新。');
     if (state?.revision === data.revision) return;
-    const previous = state;
     const counters = { Key: 0, Cookie: 0 };
     for (const a of data.accounts) {
       const kind = refType(a.ref);
@@ -112,13 +113,6 @@
       if (n) n.bound = (n.bound || 0) + 1;
     }
     state = data;
-    if (
-      previous &&
-      !standalone &&
-      previous.global_version !== data.global_version &&
-      window.settingsLoaded
-    )
-      window.loadParams?.();
     render();
     renderQuick();
     if (dialog.open && dialog.dataset.revision !== data.revision)
@@ -171,7 +165,7 @@
     if (e.persisted) refresh();
   });
   async function write(path, method, fields, success = '已保存', revision = state.revision) {
-    if (saving) return;
+    if (saving) throw Error('正在保存其他修改，请稍后重试。');
     if (revision !== state.revision) throw Error('配置已更新，请重新核对。');
     saving = true;
     try {
@@ -200,7 +194,12 @@
         field.className = 'pm-choice';
         field.id = 'pm-' + kind + '-' + i;
         field.value = rec.proxy_choice || '';
-        slot.after(field);
+        const nodeField = document.createElement('input');
+        nodeField.type = 'hidden';
+        nodeField.id = field.id + '-node';
+        nodeField.className = 'pm-node-choice';
+        nodeField.value = rec.proxy_node || '';
+        slot.after(field, nodeField);
       }
     });
     renderQuick();
@@ -215,23 +214,8 @@
         ? locationLabel(a)
         : rec.proxy_choice
           ? modes[rec.proxy_choice] + ' ' + (node(rec.proxy_node)?.name || '') + ' · 待保存'
-          : state?.auto_assign
-            ? '保存时随机固定'
-            : '新账号 · 待保存';
+          : '跟随代理池 · 待保存';
       el.innerHTML = `<span class="pm-route">${esc(text)}</span>${key ? resultHTML(key) : ''}<div class="pm-tools">${button('quick-test', '测速', ref, '', !!job || !canUse(a))}${button('pick', '切换代理', ref, '', !state || (!!ref && !a))}</div>`;
-      const old = el.parentElement.querySelector('.account-proxy-field');
-      if (old) {
-        let hint = old.querySelector('.pm-hint');
-        if (!hint) {
-          hint = document.createElement('div');
-          hint.className = 'pm-hint';
-          old.prepend(hint);
-        }
-        hint.textContent =
-          a?.linked || (rec.proxy_choice && rec.proxy_choice !== 'custom')
-            ? '当前使用上方代理策略。切换到「自定义顺序」后才会使用下方配置。'
-            : '';
-      }
     }
   }
   function resultHTML(key) {
@@ -256,32 +240,30 @@
   function render() {
     if (!state) return;
     const { nodes, accounts } = state;
-    const order = state.global;
     const count = accounts.filter((a) => a.node).length;
     root.innerHTML = `<div class="pm-top${standalone ? '' : ' page-header has-hero-stage'}">${standalone ? '' : '<div class="page-hero-art" data-hero-tab="proxies" aria-hidden="true"></div>'}<div class="page-title-wrap"><h1 class="page-title">${standalone ? '' : '<span class="title-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><rect x="8" y="2" width="8" height="6" rx="2"/><rect x="2" y="16" width="7" height="6" rx="2"/><rect x="15" y="16" width="7" height="6" rx="2"/><path d="M12 8v4M5.5 16v-4h13v4"/></svg></span>'}代理管理</h1><p class="page-desc">${nodes.filter((n) => n.enabled).length} / ${nodes.length} 个节点启用 · ${count} 个账号已固定</p></div>
       <div class="pm-tools header-controls">${standalone ? '<a class="pm-btn" href="/#channel" target="_blank" rel="noopener">打开凭证页 ↗</a>' : popupLink}
-      ${button('refresh', '刷新')}${button('add', '＋ 添加 / 批量导入', '', 'pm-primary')}</div></div>
+      ${button('refresh', '刷新')}${standalone ? button('add', '＋ 添加 / 批量导入', '', 'pm-primary') : button('add', '快速粘贴') + button('import', '批量导入') + button('form', '＋ 添加代理', '', 'pm-primary')}</div></div>
       <div class="pm-toolbar">
-        <div class="pm-tools">${button('pool', '代理池', '', active === 'pool' ? 'pm-selected' : '')}${button('global', '全局顺序 · ' + order.length, '', active === 'global' ? 'pm-selected' : '')}</div>
-        <div class="pm-tools"><label class="pm-check"><input type="checkbox" id="pm-auto" ${state.auto_assign ? 'checked' : ''}>新增账号自动随机固定</label>${button('allocate', '随机固定分配', '', 'pm-primary')}</div>
+        <span>默认按顺序切换 · 首选 ${esc(preferred())}</span>
+        <div class="pm-tools">${!state.order.includes('direct') ? button('append-direct', '添加直连步骤') : ''}${button('allocate', '随机固定分配')}</div>
       </div>
-      ${active === 'global' ? globalHTML(order) : poolHTML(nodes)}`;
+      <p class="pm-muted">未指定节点的账号依次尝试所有启用节点，包括其他账号已绑定的节点。固定账号只使用指定节点。</p>
+      ${poolHTML()}`;
     if (!standalone) {
       window.AP2A_THEMES?.renderHeroStages?.(
         document.documentElement.getAttribute('data-theme') || 'sky-day'
       );
     }
   }
-  function globalHTML(order) {
-    return `<div class="pm-box"><div class="pm-toolbar"><h2>全局出口顺序</h2>${button('source', '从全局导入代理池', 'global', '', !order.length)}</div>
-      <p>跟随全局的账号从第一条开始尝试。列表为空时直连。池内节点需要手动加入。</p>
-      ${order.map((item, i) => `<div class="pm-line"><div>${i + 1}. ${esc(node(item.id)?.name || '独立地址')}<small>${esc(item.address)}</small></div><div class="pm-tools">${button('up', '上移', i, '', i === 0)}${button('down', '下移', i, '', i === order.length - 1)}${button('unlink', '移除', i, 'pm-danger')}</div></div>`).join('')}
-      <div class="pm-tools pm-extra"><select id="pm-global-node" aria-label="选择全局代理"><option value="">选择池内节点</option>${state.nodes
-        .filter((n) => n.enabled && !order.some((item) => item.id === n.id))
-        .map((n) => `<option value="${n.id}">${esc(n.name)}</option>`)
-        .join('')}</select>${button('append', '加入全局顺序')}</div></div>`;
+  function moveButtons(i) {
+    return (
+      button('up', '上移', i, '', i === 0) +
+      button('down', '下移', i, '', i === state.order.length - 1)
+    );
   }
-  function poolHTML(nodes) {
+  function poolHTML() {
+    const { nodes, order } = state;
     return `<div class="pm-box"><div class="pm-toolbar"><div class="pm-tools">
       <select id="pm-target" aria-label="测速目标" ${job ? 'disabled' : ''}>${[
         ['both', '双通道'],
@@ -293,19 +275,21 @@
       ${job ? button('stop', '停止测速', '', 'pm-danger') : button('all', '全部测速', '', '', !nodes.length) + button('failed', '重测失败', '', '', !nodes.length)}</div>
       <span class="pm-muted" role="status" id="pm-progress">${job ? '已完成 ' + job.done + ' / ' + job.total : 'HTTPS 延迟 · 不消耗模型额度'}</span></div>
       ${
-        nodes.length
-          ? nodes
-              .map(
-                (n) => `<article class="pm-node" data-node="${n.id}">
-        <div><div class="pm-tools"><h2>${esc(n.name)}</h2><span class="${n.enabled ? 'pm-ok' : 'pm-error'}">${n.enabled ? '启用' : '停用'}</span></div><small>${esc(n.address)}</small></div>
-        <div class="pm-measure">${measurements(n)}</div>
-        <div class="pm-tools">${button('test', '测速', n.id, '', !!job)}${button('bind', '绑定账号 · ' + (n.bound || 0), n.id, 'pm-selected')}${button('edit', '编辑', n.id)}${button('enable', n.enabled ? '停用' : '启用', n.id)}${button('delete', '删除', n.id, 'pm-danger')}</div>
-      </article>`
-              )
+        order.length
+          ? order
+              .map((id, i) => {
+                const n = node(id);
+                if (id === 'direct')
+                  return `<article class="pm-node"><h2>${i + 1}. 直连</h2><small>按顺序直接连接，不绑定账号</small><div class="pm-tools">${moveButtons(i)}${button('remove-direct', '移除', i, 'pm-danger')}</div></article>`;
+                return `<article class="pm-node" data-node="${esc(n.id)}">
+          <div><div class="pm-tools"><h2>${i + 1}. ${esc(n.name)}</h2><span class="${n.enabled ? 'pm-ok' : 'pm-error'}">${n.enabled ? '启用' : '停用'}</span></div><small>${esc(n.address)}</small></div>
+          <div class="pm-measure">${measurements(n)}</div>
+          <div class="pm-tools">${moveButtons(i)}${button('test', '测速', n.id, '', !!job)}${button('bind', '绑定账号 · ' + (n.bound || 0), n.id, 'pm-selected')}${button('edit', '编辑', n.id)}${button('enable', n.enabled ? '停用' : '启用', n.id)}${button('delete', '删除', n.id, 'pm-danger')}</div>
+          </article>`;
+              })
               .join('')
-          : `<div class="pm-empty"><h2>尚未添加代理</h2><p>粘贴代理链接，或将已有的全局代理导入池中。导入不会修改原有路由。</p><div class="pm-tools">${button('add', '添加代理', '', 'pm-primary')}${button('source', '导入全局代理', 'global', '', !state.global.length)}</div></div>`
-      }
-      </div><p class="pm-muted">测速只检查目标站连通性。固定节点临时失效时保留绑定，停用后暂停关联账号。</p>`;
+          : '<div class="pm-empty"><h2>尚未添加代理</h2><p>代理池为空，未绑定的账号将直连。</p></div>'
+      }</div><p class="pm-muted">测速只检查目标站连通性。停用节点会暂停绑定账号。</p>`;
   }
 
   function show(title, content, action, confirmText = '保存') {
@@ -340,7 +324,7 @@
     const draft = byRow.get(el);
     const a = account(ref);
     if (!a && !draft) throw Error('账号已移除，请刷新。');
-    const mode = a?.mode || draft?.rec.proxy_choice || (state.auto_assign ? 'random' : 'global');
+    const mode = a?.mode || draft?.rec.proxy_choice || 'pool';
     const current = a?.node || draft?.rec.proxy_node;
     const enabled = state.nodes.filter((n) => n.enabled);
     const testTarget = (ref ? refType(ref) === 'Key' : draft?.kind === 'key') ? 'vertex' : 'cookie';
@@ -370,13 +354,7 @@
         mode === 'random' && enabled.length > 0,
         !enabled.length
       ) +
-      radio(
-        'global',
-        '跟随全局',
-        state.global[0]?.address || '全局未配置，将直连',
-        mode === 'global'
-      ) +
-      radio('custom', '自定义顺序', '使用账号编辑区内的专属列表和回退策略', mode === 'custom') +
+      radio('pool', '跟随代理池', '按顺序切换，首选 ' + preferred(), mode === 'pool') +
       radio('direct', '强制直连', '此账号不使用代理', mode === 'direct');
     show(
       a ? '切换代理 · ' + label(a) : '新账号代理策略',
@@ -390,6 +368,7 @@
           draft.rec.proxy_choice = value;
           draft.rec.proxy_node = id;
           el.nextElementSibling.value = value;
+          el.nextElementSibling.nextElementSibling.value = id;
           renderQuick();
           window.consoleForms?.refresh();
           dialog.close();
@@ -407,16 +386,12 @@
   }
   function edit(n) {
     const assigned = n ? state.accounts.filter((a) => a.node === n.id) : [];
-    const sourceOptions = state.accounts
-      .filter((a) => a.custom.some((url) => !url.startsWith('direct')))
-      .map((a) => `<option value="${esc(a.ref)}">${esc(label(a))} · ${a.custom.length} 条</option>`)
-      .join('');
     show(
       n ? '编辑节点' : '添加 / 批量导入',
       `${
         n
           ? `<p>${esc(n.address)} · 已绑定 ${assigned.length} 个账号。修改地址后，这些账号将使用新出口。</p>`
-          : `<label>导入来源<select name="source"><option value="">粘贴地址或节点链接</option><option value="global">全局代理列表</option>${sourceOptions}</select></label>`
+          : '<p>加入后所有跟随代理池的账号都可以使用这些节点。</p>'
       }
       <div id="pm-inputs">
       <label>备注 <input name="name" value="${esc(n?.name)}" maxlength="80" placeholder="单条添加时可填写，如 东京 01" ${n ? 'required' : ''}></label>
@@ -431,35 +406,20 @@
             { text: fields.get('text').trim(), name: fields.get('name') },
             '节点已更新'
           );
-        const source = fields.get('source');
-        const payload = source ? { source } : Object.fromEntries(fields);
-        if (!source && !payload.text.trim()) throw Error('请粘贴代理或选择已有来源。');
+        const payload = Object.fromEntries(fields);
+        if (!payload.text.trim()) throw Error('请粘贴代理地址。');
         const before = state.nodes.length;
         await write('/api/proxies', 'POST', payload, '已添加节点');
-        active = 'pool';
-        render();
         message('已新增 ' + (state.nodes.length - before) + ' 个代理，原绑定保持不变。');
       },
       n ? '保存修改' : '加入代理池'
     );
-    const source = dialog.querySelector('[name=source]');
-    if (source)
-      source.onchange = () => {
-        dialog.querySelector('#pm-inputs').hidden = !!source.value;
-        const urls =
-          source.value === 'global'
-            ? state.global.map((g) => g.address)
-            : account(source.value)?.custom;
-        dialog.querySelector('#pm-source-info').textContent = urls
-          ? '导入副本，原配置保持不变。直连将跳过。 ' + urls.join('、')
-          : '支持每行一条、JSON 数组或节点分享链接。';
-      };
   }
   function selectAccounts(n) {
     const all = state.accounts;
     const candidates = n
       ? all.filter((a) => a.node !== n.id)
-      : all.filter((a) => a.mode === 'global' || (a.mode === 'random' && !a.node));
+      : all.filter((a) => a.mode === 'pool' || (a.mode === 'random' && !a.node));
     const bound = n ? all.filter((a) => a.node === n.id) : [];
     const allow = candidates.length && (!n || n.enabled);
     const lines = bound
@@ -476,7 +436,7 @@
       .join('');
     show(
       n ? '绑定账号 · ' + n.name : '随机固定分配',
-      `${n ? '<h3>已绑定 ' + bound.length + ' 个账号</h3>' + lines : '<p>只分配跟随全局和等待分配的账号，已有固定绑定保持不变。不同账号可能分到同一节点。</p>'}
+      `${n ? '<h3>已绑定 ' + bound.length + ' 个账号</h3>' + lines : '<p>只分配跟随代理池和等待分配的账号，已有固定绑定保持不变。不同账号可能分到同一节点。</p>'}
       ${allow ? `<h3>选择要${n ? '改为手动固定' : '分配'}的账号</h3><div class="pm-tools">${['全部', 'Key', 'Cookie', '清空'].map((k) => button('select', k, k)).join('')}</div>${list}` : `<p>${n && !n.enabled ? '请先启用此节点。' : '没有待分配的账号。'}</p>`}`,
       allow
         ? async (fields) => {
@@ -497,14 +457,10 @@
   }
   async function preview(fields) {
     const revision = state.revision;
-    const { plan, global_removed, global_copy, copies } = await request(
-      '/api/proxies/preview',
-      'POST',
-      {
-        revision,
-        ...fields
-      }
-    );
+    const { plan, empties_pool } = await request('/api/proxies/preview', 'POST', {
+      revision,
+      ...fields
+    });
     if (revision !== state.revision) throw Error('配置发生变化，请重新预览。');
     const n = node(fields.delete_id);
     const rows = Object.entries(plan)
@@ -516,9 +472,7 @@
     show(
       n ? '删除 ' + n.name : '确认随机分配',
       `<p>将调整 ${Object.keys(plan).length} 个账号。其他绑定保持不变。</p>
-      ${global_removed ? `<p class="pm-error">此节点将从全局顺序中移除。${state.global.length === 1 ? '跟随全局的账号将直连。' : ''}</p>` : ''}
-      ${global_copy ? '<p>全局顺序中仍保留此地址的独立副本。</p>' : ''}
-      ${copies.length ? `<p>以下账号仍保留独立地址副本，删除不会修改这些副本。${esc(copies.map((ref) => label(account(ref))).join('、'))}</p>` : ''}${rows}`,
+      ${empties_pool ? '<p class="pm-error">删除最后一个节点后，跟随代理池的账号将直连。</p>' : ''}${rows}`,
       () =>
         write(
           '/api/proxies/apply',
@@ -654,17 +608,11 @@
     if (action === 'stop') return job?.controller.abort();
     if (!state || saving) return;
     if (['quick-test', 'test', 'all', 'failed'].includes(action)) return probe(action, key);
-    if (['pool', 'global'].includes(action)) {
-      active = action;
-      render();
-      return;
-    }
     if (action === 'add') return edit();
-    if (action === 'source') {
-      edit();
-      const s = dialog.querySelector('[name=source]');
-      s.value = key;
-      s.onchange();
+    if (action === 'form' || action === 'import') {
+      const kit = await ensureChannelAsset(channelAssets.proxy);
+      kit.init();
+      kit.open(action);
       return;
     }
     if (action === 'pick' || action === 'change') return pick(key, control.closest('.pm-quick'));
@@ -675,33 +623,25 @@
         .forEach((box) => (box.checked = key === '全部' || refType(box.value) === key));
       return;
     }
-    if (['append', 'up', 'down', 'unlink'].includes(action)) {
-      const order = state.global.map((g) => g.id),
+    if (['append-direct', 'remove-direct', 'up', 'down'].includes(action)) {
+      const order = [...state.order],
         i = Number(key);
-      if (action === 'append') {
-        const id = document.getElementById('pm-global-node').value;
-        if (!id) throw Error('请先选择节点。');
-        order.push(id);
-      } else if (action === 'unlink') {
-        if (
-          order.length === 1 &&
-          !confirm('移除后，全局列表将为空，跟随全局的账号将直连。确定移除？')
-        )
+      if (action === 'append-direct') {
+        if (!confirm('添加后，前面的代理失败或停用时，跟随代理池的请求将直接连接。确定添加？'))
           return;
-        order.splice(i, 1);
-      } else {
+        order.push('direct');
+      } else if (action === 'remove-direct') order.splice(i, 1);
+      else {
         const other = i + (action === 'up' ? -1 : 1);
         [order[i], order[other]] = [order[other], order[i]];
       }
-      return write('/api/proxies', 'PATCH', { order }, '全局顺序已保存');
+      return write('/api/proxies', 'PATCH', { order }, '代理池顺序已保存');
     }
     const n = node(key);
     if (!n) return;
     if (action === 'edit') return edit(n);
     if (action === 'bind') return selectAccounts(n);
     if (action === 'enable') {
-      if (n.enabled && state.global.some((g) => g.id === n.id))
-        throw Error('请先从全局顺序移除此节点。');
       if (n.enabled && !confirm('停用后将暂停关联的固定账号，保留绑定。确定停用？')) return;
       return write('/api/proxies/' + key, 'PATCH', { enabled: !n.enabled });
     }
@@ -722,14 +662,6 @@
   });
   root.addEventListener('change', (e) => {
     if (e.target.id === 'pm-target') target = e.target.value;
-    if (e.target.id === 'pm-auto') {
-      const next = e.target.checked;
-      e.target.checked = state.auto_assign;
-      if (next && !state.nodes.some((n) => n.enabled)) return message('请先添加并启用代理。', true);
-      write('/api/proxies', 'PATCH', { auto_assign: next }, '新账号分配策略已保存').catch((error) =>
-        message(error.message, true)
-      );
-    }
   });
   dialog.addEventListener('cancel', (e) => {
     if (saving) e.preventDefault();
@@ -737,6 +669,18 @@
   dialog.addEventListener('close', () => {
     if (!dialog.open) dialog.replaceChildren();
   });
-  window.proxyPool = { attach, refresh, changed };
+  window.proxyPool = {
+    attach,
+    refresh,
+    changed,
+    get revision() {
+      return state?.revision;
+    },
+    get remaining() {
+      return Math.max(0, 512 - state.nodes.length);
+    },
+    add: (urls, revision) =>
+      write('/api/proxies', 'POST', { text: JSON.stringify(urls) }, '已加入代理池', revision)
+  };
   refresh();
 })();

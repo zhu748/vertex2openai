@@ -77,7 +77,6 @@ function protectSettingsReads(keys) {
   for (const { settings } of PARAMS_READS) {
     for (const key of keys) {
       settings.add(key);
-      if (key === 'proxy_urls') settings.add('proxy_url');
     }
   }
 }
@@ -166,11 +165,6 @@ async function loadParams() {
       'cookie_auto_refresh'
     ].forEach((k) => setV(k, s[k]));
     setV('credential-strategy', s.roundrobin ? 'roundrobin' : 'random');
-    // 出站代理：回填输入框并刷新状态徽标
-    const proxies = proxyDraft(s.proxy_urls ?? s.proxy_url);
-    setV('proxy-input', proxies.join('\n'));
-    updateProxyPill(proxies.length);
-    updateProxyDraft();
     // Cookie 通道指纹伪装：回填下拉框并刷新徽标
     setV('cookie-impersonate', s.cookie_impersonate || 'chrome');
     updateFpPill(s.cookie_impersonate || 'chrome');

@@ -13,12 +13,12 @@ from pydantic import BaseModel, Field
 from console_auth import is_authenticated, require_auth
 import config
 from runtime_state import app_state, get_effective_proxy_url, get_effective_proxy_urls, mask_proxy_url
-from proxy_resolver import classify_proxy_uri, validate_proxy_uri
+from proxy_resolver import ProxyResolveError, classify_proxy_uri, validate_proxy_uri
 from proxy_config import (BRIDGE_PROXY_SCHEMES, FORM_PROXY_SCHEMES, ProxyFormatError,
                           build_proxy_uri, parse_proxy_list, proxy_fields)
 from proxy_failover import PROXY_FAILURE_STATUSES
 from proxy_pool import PoolConflict, ProxyPool
-from proxy_import import MAX_IMPORT_BYTES, preview_proxy_import
+from proxy_import import MAX_IMPORT_BYTES, MAX_IMPORT_ITEMS, preview_proxy_import
 from proxy_tls import build_httpx_proxy
 
 
@@ -68,7 +68,11 @@ def _private_proxy_denied_response(target: str) -> JSONResponse:
 
 
 def _healthz_payload() -> dict:
-    proxy_urls = get_effective_proxy_urls()
+    blocked = False
+    try:
+        proxy_urls = get_effective_proxy_urls()
+    except ProxyResolveError:
+        proxy_urls, blocked = [], True
     proxy_url = proxy_urls[0] if proxy_urls else ""
     express_keys = app_state.get_express_keys()
     # healthz 是被监控高频轮询的公开端点：Cookie 账号列表取一次复用，
@@ -89,6 +93,7 @@ def _healthz_payload() -> dict:
         "cookie_accounts": {"total": len(accounts),
                             "enabled": sum(r["enabled"] for r in accounts)},
         "proxy": {
+            **({"blocked": True} if blocked else {}),
             "enabled": classify_proxy_uri(proxy_url) != "direct",
             "url": mask_proxy_url(proxy_url),  # 脱敏：绝不回传认证凭据
             "urls": [mask_proxy_url(uri) for uri in proxy_urls],
@@ -125,7 +130,7 @@ class ProxyTestBody(BaseModel):
 class ProxyImportBody(BaseModel):
     text: str = Field(max_length=MAX_IMPORT_BYTES)
     type: str = "socks5"
-    existing: list[str] = Field(default_factory=list, max_length=32)
+    existing: list[str] = Field(default_factory=list, max_length=MAX_IMPORT_ITEMS)
 
 
 @router.post("/api/proxy/import-preview")
@@ -255,10 +260,10 @@ async def _test_proxy_candidate(body: ProxyTestBody):
                 "message": "代理地址格式不合法：" + format_error,
             },
         )
-    effective = get_effective_proxy_url()
-    # 优先测前端传来的候选值（用户还没保存、想先验证的场景）；
-    # 前端为空时测当前已生效的代理；两者都空 = 测直连（验证平台能否直达 Google）。
-    target = candidate or effective
+    try:
+        target = candidate or get_effective_proxy_url()
+    except ProxyResolveError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "message": str(exc)})
     via_proxy = classify_proxy_uri(target) != "direct"
     # SEC-P3-6：内网代理地址默认拒绝（探测面），开关见 proxy_test_allow_private。
     if via_proxy and _proxy_host_is_private(target) and not bool(

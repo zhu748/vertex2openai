@@ -116,7 +116,7 @@ def preview_proxy_import(text, *, default_scheme="socks5", existing=()):
                 if error:
                     raise ProxyFormatError(error)
                 if classify_proxy_uri(uri) == "direct":
-                    row.update(status="skipped", label="强制直连", message="直连不是代理节点，请在单条添加中单独设置。")
+                    row.update(status="skipped", label="强制直连", message="请在代理池顺序或凭证行单独选择直连。")
                 else:
                     identity = proxy_identity(uri)
                     fields = proxy_fields(uri)
@@ -133,4 +133,4 @@ def preview_proxy_import(text, *, default_scheme="socks5", existing=()):
             items.append(row)
     if not items:
         raise ProxyFormatError("没有识别到代理节点。")
-    return {"items": items, "limit": MAX_IMPORT_ITEMS, "save_limit": 32}
+    return {"items": items, "limit": MAX_IMPORT_ITEMS, "save_limit": MAX_IMPORT_ITEMS}

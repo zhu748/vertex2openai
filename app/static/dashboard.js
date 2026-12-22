@@ -110,8 +110,6 @@
     if (response.status === 401) return '登录已过期，请重新登录';
     const data = result || (await response.json().catch(() => ({})));
     const aliases = {
-      proxy_url: 'proxy-input',
-      proxy_urls: 'proxy-input',
       express_ua_custom: 'express-ua-custom',
       express_ua_profile: 'express-ua-profile',
       cookie_impersonate: 'cookie-impersonate'
@@ -154,7 +152,7 @@
         const saved = await r.json().catch(() => null);
         // A successful HTTP status can still carry an incomplete receipt, or a
         // superseding reload's values. Never turn that into a clean form or a
-        // false CAS baseline. Proxy lists can be expanded/canonicalized server-side.
+        // false CAS baseline.
         const fields = Object.entries(payload).filter(
           ([key]) => key !== '_expected' && key !== '_inherit'
         );
@@ -164,10 +162,6 @@
           Array.isArray(saved) ||
           fields.some(([key, value]) => {
             if (!Object.hasOwn(saved, key)) return true;
-            if (key === 'proxy_urls' && Array.isArray(value))
-              return (
-                !Array.isArray(saved[key]) || saved[key].some((url) => typeof url !== 'string')
-              );
             return saved[key] !== value;
           })
         ) {
@@ -196,26 +190,8 @@
   }
 
   /* ---------- Shared credential forms (available even if the editor fails to load) ---------- */
-  function proxyDraft(value) {
-    if (Array.isArray(value))
-      return value.map((v) => (typeof v === 'string' ? v : JSON.stringify(v)));
-    const text = String(value || '').trim();
-    if (!text) return [];
-    // Preserve a whole ICE/node object until the shared backend parser expands it.
-    if (text.startsWith('{')) return [text];
-    if (text.startsWith('[')) {
-      try {
-        const list = JSON.parse(text);
-        if (Array.isArray(list)) return proxyDraft(list);
-      } catch (_) {}
-    }
-    return text
-      .split(/[\r\n]+|,\s*(?=[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|turns?:)/i)
-      .map((v) => v.trim())
-      .filter(Boolean);
-  }
   function credentialCopy(record) {
-    return { ...record, proxies: proxyDraft(record.proxies ?? record.proxy) };
+    return { ...record };
   }
   function projectFromInput(value) {
     const text = value.trim(),
@@ -227,15 +203,6 @@
       return match[1];
     }
   }
-  function accountProxyFields(scope, index, record) {
-    const prefix = scope === 'key' ? 'k' : 'c',
-      proxies = proxyDraft(record.proxies ?? record.proxy);
-    return `<div class="account-proxy-field"><div class="field-heading"><label for="${scope}-proxy-${index}">专属代理（按顺序尝试）</label>
-    <button type="button" class="btn-ghost" onclick="manageProxies('${scope}',${index})">管理代理 · ${proxies.length} 条</button></div>
-    <textarea id="${scope}-proxy-${index}" class="inp log ${prefix}-proxy" rows="2" spellcheck="false" autocomplete="off" placeholder="每行一条；留空跟随全局；direct 强制直连">${esc(proxies.join('\n'))}</textarea>
-    <label class="fallback-option"><input type="checkbox" class="${prefix}-fallback" ${record.proxy_fallback === false ? '' : 'checked'}>专属代理全部失效后，使用全局代理</label></div>`;
-  }
-
   /* ---------- Channel ---------- */
   let currentMode = 'api_key';
   const validMode = (mode) => ['api_key', 'web_proxy', 'mixed'].includes(mode);
@@ -329,16 +296,6 @@
       return '<span data-project-source class="pill">来源 manual</span>';
     return '<span data-project-source class="pill" style="color:#b45309">未探测</span>';
   }
-  function keyProxyPill(rec) {
-    const proxies = proxyDraft(rec.proxies ?? rec.proxy),
-      v = (proxies[0] || '').trim().toLowerCase();
-    if (!v) return '';
-    if (v === 'direct' || v === 'none' || v === '直连')
-      return '<span class="pill" style="background:#f5f5f5;color:#737373">强制直连</span>';
-    const proto = (proxies[0] || '').split(':')[0] || 'proxy';
-    const native = ['http', 'https', 'socks5', 'socks5h'].includes(proto) ? '#047857' : '#1d4ed8';
-    return `<span class="pill" style="color:${native}">专属代理 ${proxies.length} 条</span>`;
-  }
   function credentialLabActions(target) {
     if (!target) return '';
     return `<span class="pill" data-credential-usage="${esc(target)}" title="已发起上游调用的请求按最后一次实际使用的凭证归属">调用 —</span>`;
@@ -355,7 +312,7 @@
       (rec, i) => `
     <div class="key-card" data-i="${i}">
       <div class="key-head">
-        <div class="key-title"><span class="pill pill-accent">Key ${i + 1}</span>${keySrcPill(rec)}${window.proxyPool ? '' : keyProxyPill(rec)}${credentialLabActions(rec.lab_target)}</div>
+        <div class="key-title"><span class="pill pill-accent">Key ${i + 1}</span>${keySrcPill(rec)}${credentialLabActions(rec.lab_target)}</div>
         <div class="key-actions">
           <label><input type="checkbox" class="k-enabled" ${rec.enabled === false ? '' : 'checked'} aria-label="启用 Key ${i + 1}">启用</label>
           <button type="button" onclick="runAction(this,()=>probeOneKey(${i}))">探测项目</button>
@@ -366,7 +323,6 @@
       <div class="key-fields">
         <div><label for="key-${i}">Express API Key</label><input id="key-${i}" class="inp log k-key" placeholder="粘贴 Express API Key" spellcheck="false" autocomplete="off" value="${esc(rec.key)}"></div>
         <div><label for="project-${i}">Project ID</label><input id="project-${i}" class="inp log k-project" placeholder="留空 = 等待自动探测" spellcheck="false" value="${esc(rec.project_id)}"><label class="note-label" for="key-note-${i}">备注</label><input id="key-note-${i}" class="inp k-note" placeholder="便于区分账号" value="${esc(rec.note)}"></div>
-        ${accountProxyFields('key', i, rec)}
       </div>
       <div class="key-meta" data-detected ${rec.detected_at ? '' : 'hidden'}>${keyDetectionText(rec)}</div>
       ${rec._msg ? `<div class="key-meta ${rec._msg_ok === false ? 'error-message' : ''}" role="status">${esc(rec._msg)}</div>` : ''}
@@ -445,12 +401,6 @@
       const i = Number(row.dataset.i);
       if (!KEYS[i]) return;
       collectKeyIdentity(row, KEYS[i]);
-      const kProxy = row.querySelector('.k-proxy');
-      if (kProxy) {
-        KEYS[i].proxies = proxyDraft(kProxy.value);
-        KEYS[i].proxy = KEYS[i].proxies[0] || '';
-      }
-      KEYS[i].proxy_fallback = row.querySelector('.k-fallback').checked;
       KEYS[i].note = row.querySelector('.k-note').value.trim();
       KEYS[i].enabled = row.querySelector('.k-enabled').checked;
     });
@@ -459,15 +409,7 @@
   function keysForSave(rows) {
     return rows.filter((row, i) => {
       if (row.key) return true;
-      if (
-        row[newKeyDraft] &&
-        !row.project_id &&
-        !row.note &&
-        !row.proxies.length &&
-        !row.proxy_choice &&
-        row.enabled &&
-        row.proxy_fallback
-      )
+      if (row[newKeyDraft] && !row.project_id && !row.note && !row.proxy_choice && row.enabled)
         return false; // pristine new placeholder; not a saved row or partial draft
       const input = $('key-' + i);
       const message = '第 ' + (i + 1) + ' 个 Key 不能为空；如需删除该行，请使用“删除”。';
@@ -517,9 +459,6 @@
       key: '',
       project_id: '',
       project_source: '',
-      proxy: '',
-      proxies: [],
-      proxy_fallback: true,
       enabled: true
     }),
     focusNew: (n) => $('key-' + n).focus(),
@@ -628,8 +567,7 @@
           project_id: rec.project_id || '',
           project_source: rec.project_source || '',
           detected_at: rec.detected_at || 0,
-          proxies: proxyDraft(rec.proxies ?? rec.proxy),
-          proxy_fallback: rec.proxy_fallback !== false
+          proxy_ref: rec.proxy_ref
         }))
       );
     const safeRebase = snapshot(expected) === snapshot(saved);
@@ -656,74 +594,6 @@
     SAVED_KEYS = (safeRebase ? saved : expected).map(credentialCopy);
     renderKeys();
     window.consoleForms?.rebaseKeys();
-  }
-
-  /* ---------- 出站代理（网络出口） ---------- */
-  function updateProxyPill(on) {
-    const p = $('proxy-status');
-    if (!p) return;
-    p.textContent = on
-      ? typeof on === 'number'
-        ? '已配置 ' + on + ' 条'
-        : '已启用'
-      : '未启用（直连）';
-    p.style.background = on ? '#eeeeff' : '#f5f5f5';
-    p.style.color = on ? '#5556d9' : '#737373';
-  }
-  function updateProxyDraft() {
-    const saved = proxyDraft(GLOBAL_SETTINGS.proxy_urls ?? GLOBAL_SETTINGS.proxy_url);
-    const draft = proxyDraft($('proxy-input').value);
-    $('proxy-draft-state')?.classList.toggle(
-      'hidden',
-      !settingsLoaded || JSON.stringify(saved) === JSON.stringify(draft)
-    );
-    // 旧节点的测试结果不能作为新草稿的连通性结论。
-    $('proxy-test-result').classList.add('hidden');
-  }
-  async function saveProxy() {
-    const proxies = proxyDraft($('proxy-input').value);
-    await postFormSettings({ proxy_urls: proxies }, (saved) => {
-      GLOBAL_SETTINGS.proxy_url = saved.proxy_url;
-      $('proxy-input').value = saved.proxy_urls.join('\n');
-      updateProxyPill(saved.proxy_urls.length);
-      updateProxyDraft();
-      window.consoleForms?.saved('proxy');
-      window.proxyPool?.changed();
-      toast(
-        proxies.length
-          ? '✅ 已保存 ' + saved.proxy_urls.length + ' 条代理（按顺序故障切换）'
-          : '已清空代理，恢复直连'
-      );
-    });
-  }
-  async function testProxy() {
-    const v = proxyDraft($('proxy-input').value)[0] || 'direct';
-    const box = $('proxy-test-result');
-    box.classList.remove('hidden');
-    box.innerHTML =
-      '<span class="field-hint">🛰️ 正在测试，首次启动协议转换可能需要较长时间…</span>';
-    try {
-      const r = await fetch('/api/proxy/test', {
-        signal: AbortSignal.timeout(60000),
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ proxy_url: v })
-      });
-      const d = await r.json();
-      if (!r.ok) throw new Error(await responseError(r, '测试失败', d));
-      if (d.ok) {
-        box.innerHTML = `<span style="color:#047857">✅ ${esc(d.message)} · 延迟 ${d.latency_ms} ms${d.via_proxy ? ' · 经 ' + esc(d.proxy) : ''}</span>`;
-        toast('✅ 连通成功（' + d.latency_ms + ' ms）');
-      } else {
-        box.innerHTML = `<span style="color:#be123c">❌ ${esc(d.message)} · ${d.latency_ms} ms<br>详细：${esc(d.error || '')}</span>`;
-        toast('❌ 连通失败');
-      }
-    } catch (e) {
-      box.innerHTML =
-        '<span style="color:#be123c">❌ ' +
-        esc(e.name === 'TimeoutError' ? '代理测试超时，请重试或检查节点状态' : e.message) +
-        '</span>';
-    }
   }
 
   /* ---------- Cookie 通道指纹伪装 ---------- */
@@ -798,7 +668,6 @@
    * console-forms 的 discard 会重绑 KEYS，guard 变量由 console-models
    * 置位、channel-config / console-forms 读取，闭包内重绑也要让外部读到。 */
   Object.assign(window, {
-    accountProxyFields,
     addKeyRow,
     collectKeys,
     credentialLabActions,
@@ -806,7 +675,6 @@
     credentialCopy,
     esc,
     fmt,
-    keyProxyPill,
     keySrcPill,
     loadExpressKeys,
     loadNotice,
@@ -818,7 +686,6 @@
     probeAllKeys,
     probeOneKey,
     projectFromInput,
-    proxyDraft,
     readJSON,
     removeKeyRow,
     renderKeys,
@@ -827,15 +694,11 @@
     saveExpressKeys,
     saveExpressUa,
     saveFingerprint,
-    saveProxy,
-    testProxy,
     toast,
     updateExpressCustomVis,
     updateExpressPill,
     updateFpPill,
-    updateMode,
-    updateProxyDraft,
-    updateProxyPill
+    updateMode
   });
   Object.defineProperty(window, '$', { get: () => $ });
   Object.defineProperty(window, 'FP_LABELS', { get: () => FP_LABELS });

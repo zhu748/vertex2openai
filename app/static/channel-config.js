@@ -180,7 +180,6 @@
           ${rec.cookie_preview ? `<div class="key-meta">${esc(rec.cookie_preview)}</div>` : ''}</div>
         <div><label for="cookie-project-${index}">Project ID</label><input id="cookie-project-${index}" class="inp log c-project" spellcheck="false" placeholder="此账号对应的项目 ID 或控制台 URL" value="${esc(rec.project_id)}">
           <label class="note-label" for="cookie-note-${index}">备注</label><input id="cookie-note-${index}" class="inp c-note" placeholder="便于区分账号" value="${esc(rec.note)}"></div>
-        ${accountProxyFields('cookie', index, rec)}
       </div>
       ${rec._msg ? `<div class="key-meta ${rec._msg_ok === false ? 'error-message' : ''}" role="status">${esc(rec._msg)}</div>` : ''}
     </div>`
@@ -206,9 +205,6 @@
       target.project_id = projectFromInput(row.querySelector('.c-project')?.value ?? '');
       target.note = row.querySelector('.c-note')?.value.trim() ?? '';
       target.enabled = row.querySelector('.c-enabled')?.checked ?? true;
-      target.proxies = proxyDraft(row.querySelector('.c-proxy')?.value ?? '');
-      target.proxy = target.proxies[0] || '';
-      target.proxy_fallback = row.querySelector('.c-fallback')?.checked ?? true;
     });
     return COOKIE_ACCOUNTS;
   }
@@ -247,9 +243,7 @@
       cookie: '',
       project_id: '',
       note: '',
-      enabled: true,
-      proxies: [],
-      proxy_fallback: true
+      enabled: true
     }),
     focusNew: (n) => $('cookie-' + n).focus()
   });
@@ -395,12 +389,6 @@
     renderCookieAccounts();
   }
 
-  const proxyDependencies = {
-    isLoaded: () => cookiesLoaded,
-    collect: collectCookieAccounts,
-    accounts: () => COOKIE_ACCOUNTS,
-    render: renderCookieAccounts
-  };
   window.consoleChannels = {
     // 草稿 = Cookie 账号草稿 || 代理编辑器草稿（后者经显式命名空间委托）。
     hasDraft: () => window.proxyEditorKit?.hasDraft?.() ?? false,
@@ -412,13 +400,7 @@
     load: loadCookieAccounts,
     refreshCookies,
     testCookieAccount,
-    init: () => {
-      // The kit may have finished loading after this module. Bind the existing
-      // account closures in either order; init is idempotent across retries.
-      window.proxyEditorKit.mount(proxyDependencies);
-      window.proxyEditorKit.init();
-    },
-    open: (scope, index, view) => window.proxyEditorKit.open(scope, index, view),
+    init: () => window.proxyEditorKit.init(),
     sync: () => window.proxyEditorKit?.sync?.()
   };
   // 注意：refreshCookies 不在此处导出到 window——console-bootstrap.js 的

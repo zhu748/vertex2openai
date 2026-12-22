@@ -20,6 +20,7 @@ from routes import credentials_api, proxy_api, system_api
 def pool(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime_state, "STATE_FILE", str(tmp_path / "web_state.json"))
     state = runtime_state.AppState()
+    state.initialize_proxy_pool()
     for mod in (
         runtime_state,
         credential_manager,
@@ -112,7 +113,7 @@ def test_persist_reload_rotate_reorder_then_delete_only_reassigns_affected(
     state.set_cookie_accounts(list(reversed(state.get_cookie_accounts())))
     change(client, text="socks5://extra.invalid:1080")
     change(client, "/api/proxies/" + ids[0], "PATCH", name="rename")
-    change(client, method="PATCH", order=ids[::-1])
+    change(client, method="PATCH", order=read(client)["order"][::-1])
     change(client, "/api/proxy-bindings", "PATCH", refs=refs, mode="random")
     change(client, "/api/proxies/preview", refs=refs, status=400)
     assert mapping(read(client)) == before
@@ -126,7 +127,7 @@ def test_persist_reload_rotate_reorder_then_delete_only_reassigns_affected(
     for ref, node in before.items():
         assert after[ref] == (ids[0] if node == ids[1] else node)
     assert mapping(ProxyPool(runtime_state.AppState()).snapshot()) == after
-    assert len(runtime_state.get_effective_proxy_urls()) == 2
+    assert len(runtime_state.get_effective_proxy_urls()) == 3
 
 
 def test_last_node_never_becomes_direct_even_with_global_fallback(pool):
@@ -134,7 +135,7 @@ def test_last_node_never_becomes_direct_even_with_global_fallback(pool):
     data = add(client, 1)
     key = data["nodes"][0]["id"]
     refs = list(mapping(data))
-    state.update_settings({"proxy_urls": ["http://global.invalid:8080", "direct"]})
+    change(client, method="PATCH", order=[key, "direct"])
     assign(client, refs=refs)
     for enabled in (False, True):
         result = change(client, "/api/proxies/" + key, "PATCH", enabled=enabled)
@@ -158,7 +159,7 @@ def test_last_node_never_becomes_direct_even_with_global_fallback(pool):
     assert set(mapping(assign(client, refs=refs)).values()) == {new}
 
 
-def test_manual_direct_and_custom_bindings_survive_legacy_saves(pool):
+def test_fixed_and_direct_survive_credential_edits(pool):
     client, state = pool
     data = add(client)
     key = data["nodes"][0]["id"]
@@ -166,56 +167,38 @@ def test_manual_direct_and_custom_bindings_survive_legacy_saves(pool):
     ref = account_ref(row)
     change(client, "/api/proxy-bindings", "PATCH", refs=[ref], mode="fixed", node=key)
     change(client, "/api/proxies/preview", delete_id=key, status=400)
-    state.set_express_keys(
-        [{"key": row["key"], "proxies": ["http://custom.invalid:90"]}]
-    )
+    change(client, "/api/express-keys", keys=[dict(row, proxy="http://stale.invalid:90")], status=409)
+    state.set_express_keys([dict(row, note="changed")])
     assert mapping(read(client))[ref] == key
     changed = dict(state.get_express_keys()[0], key="edited")
     state.set_express_keys([changed])
     assert mapping(read(client))[ref] == key
-    state.update_settings({"proxy_urls": ["http://global.invalid:90"]})
-    for mode, expected in (
-        ("direct", ["direct"]),
-        ("global", ["http://global.invalid:90"]),
-        ("custom", ["http://custom.invalid:90", "http://global.invalid:90"]),
-    ):
+    for mode, expected in (("direct", ["direct"]), ("pool", runtime_state.get_effective_proxy_urls())):
         change(client, "/api/proxy-bindings", "PATCH", refs=[ref], mode=mode)
         assert runtime_state.get_effective_proxy_uris_for_account(changed) == expected
     state.set_express_keys([])
     assert ref not in state.committed_state["proxy_bindings"]
 
 
-def test_auto_assign_only_new_accounts_and_keep_draft_choices(pool):
+def test_new_credentials_default_to_pool_and_accept_draft_choices(pool):
     client, state = pool
-    data = add(client)
-    key = data["nodes"][0]["id"]
-    change(client, method="PATCH", auto_assign=True)
-    keys = state.get_express_keys()
-    cookies = state.get_cookie_accounts()
-    state.set_express_keys(
-        [
-            *keys,
-            {"key": "new"},
-            {"key": "direct", "proxy_choice": "direct"},
-            {"key": "custom", "proxies": ["http://legacy.invalid:90"]},
-        ]
-    )
-    state.set_cookie_accounts(
-        [
-            *cookies,
-            {"cookie": "SID=B; SAPISID=A", "proxy_choice": "fixed", "proxy_node": key},
-            {"cookie": "SID=C; SAPISID=B"},
-        ]
-    )
+    key = add(client)["order"][0]
+    state.set_express_keys([
+        {"key": "new"},
+        {"key": "direct", "proxy_choice": "direct"},
+        {"key": "legacy", "proxies": ["http://legacy.invalid:90"]},
+        {"key": "once", "proxy_choice": "random"},
+    ])
+    state.set_cookie_accounts([
+        {"cookie": "SID=B; SAPISID=A", "proxy_choice": "fixed", "proxy_node": key},
+        {"cookie": "SID=C; SAPISID=B"},
+    ])
     accounts = read(client)["accounts"]
-    assert [a["mode"] for a in accounts] == ["global"] * 5 + [
-        "random",
-        "direct",
-        "custom",
-    ] + ["global"] * 5 + ["fixed", "random"]
-    assert accounts[-2]["node"] == key
-    assert accounts[-1]["node"] and accounts[5]["node"]
-    assert account_ref(state.get_express_keys()[0]) == account_ref(keys[0])
+    assert [a["mode"] for a in accounts] == ["pool", "direct", "fixed", "random", "fixed", "pool"]
+    assert accounts[4]["node"] == key
+    assert accounts[2]["node"] == read(client)["order"][-1]
+    assert accounts[3]["node"]
+    assert ProxyChain(state.get_express_keys()[2]).candidates == ("http://legacy.invalid:90",)
 
 
 def test_preview_conflicts_failed_writes_and_atomic_retry(pool, monkeypatch):
@@ -274,30 +257,27 @@ def test_redaction_auth_and_saved_probe(pool):
     assert state.get_express_keys()[0]["key"] == "test-secret-0"
 
 
-def test_linked_global_order_edits_and_legacy_import(pool):
+def test_order_edit_enable_delete_and_no_implicit_direct(pool):
     client, state = pool
-    state.update_settings({"proxy_urls": ["http://old.invalid:8000", "direct"]})
-    old = change(client, source="global")
-    assert len(old["nodes"]) == 1
-    change(client, text="http://old.invalid:8000#same", status=400)
-    data = add(client, 2)
-    first, second = [n["id"] for n in data["nodes"][1:]]
-    link = change(client, method="PATCH", order=[first, second])
-    reorder = change(client, method="PATCH", order=[second, first])
+    first, second = add(client, 2)["order"]
+    change(client, text="http://user:test-secret@proxy0.invalid:8888#same", status=400)
+    link = change(client, method="PATCH", order=[first, second, "direct"])
+    reorder = change(client, method="PATCH", order=[second, first, "direct"])
     assert link["revision"] != reorder["revision"]
-    assert link["global_version"] != reorder["global_version"]
-    change(client, method="PATCH", order=[], revision=link["revision"], status=409)
-    state.update_settings(
-        {"proxy_urls": [*runtime_state.get_effective_proxy_urls(), "direct"]}
-    )
+    change(client, method="PATCH", order=[first, second], revision=link["revision"], status=409)
+    change(client, method="PATCH", order=[first], status=400)
     change(client, "/api/proxies/" + second, "PATCH", text="http://new.invalid:8123")
     assert runtime_state.get_effective_proxy_urls()[0] == "http://new.invalid:8123"
-    change(client, "/api/proxies/" + second, "PATCH", enabled=False, status=400)
-    preview = change(client, "/api/proxies/preview", delete_id=second)
-    assert preview["global_removed"]
-    assign(client, delete_id=second)
+    change(client, "/api/proxies/" + second, "PATCH", enabled=False)
     assert runtime_state.get_effective_proxy_urls()[-1] == "direct"
-    assert len(runtime_state.get_effective_proxy_urls()) == 2
+    assign(client, delete_id=second)
+    change(client, method="PATCH", order=[first])
+    change(client, "/api/proxies/" + first, "PATCH", enabled=False)
+    with pytest.raises(ProxyResolveError):
+        ProxyChain()
+    assert system_api._healthz_payload()["proxy"]["blocked"]
+    assert not main.app.state.express_key_manager.get_records()
+    assert not state.get_cookie_dispatch_account("id-0")
 
 
 def test_saved_proxy_probe_hits_only_bound_server_and_never_sends_google_credentials(
@@ -326,7 +306,7 @@ def test_saved_proxy_probe_hits_only_bound_server_and_never_sends_google_credent
                 system_api, "PROXY_TEST_TARGET", "http://fixture.invalid/check"
             )
             state.update_settings(
-                {"proxy_test_allow_private": True, "proxy_urls": ["direct"]}
+                {"proxy_test_allow_private": True}
             )
             data = change(client, text=f"http://127.0.0.1:{server.server_port}")
             ref = data["accounts"][0]["ref"]

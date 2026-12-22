@@ -1,7 +1,7 @@
 /* Shared by the standalone window and the main dashboard. */
 .pm-window { min-height: 100dvh; background: transparent; padding: clamp(14px, 3vw, 38px); }
 #proxy-manager { container-type: inline-size; max-width: 1320px; margin-inline: auto; }
-.pm-toolbar, .pm-tools, .pm-top, .pm-line, .pm-quick, .pm-check, .pm-option {
+.pm-toolbar, .pm-tools, .pm-top, .pm-line, .pm-quick, .pm-option {
   display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
 }
 .pm-top, .pm-toolbar, .pm-line { justify-content: space-between; gap: 14px; }
@@ -31,7 +31,7 @@
 .pm-measure { display: grid; gap: 5px; font-size: 13px; font-variant-numeric: tabular-nums; }
 .pm-measure .pm-muted { min-width: 48px; display: inline-block; }
 .pm-measure small { line-height: 1.45; }
-.pm-node small, .pm-line small, .pm-option small, .pm-muted, .pm-hint { color: var(--text-muted); font-size: 12px; }
+.pm-node small, .pm-line small, .pm-option small, .pm-muted { color: var(--text-muted); font-size: 12px; }
 .pm-node small, .pm-line small, .pm-option small { display: block; font-weight: 450; margin-top: 3px; }
 .pm-ok, .pm-error { font-size: 12px; font-weight: 600; }
 .pm-ok { color: var(--success-text); }
@@ -51,8 +51,8 @@
 .pm-quick { margin: 9px 0; font-size: 13px; }
 .pm-route { border-radius: var(--radius-sm); background: var(--primary-soft); color: var(--primary-text); padding: 5px 10px; font-weight: 600; }
 .pm-quick .pm-btn { font-size: 12px; min-height: 31px; padding: 5px 10px; }
-.pm-check, .pm-option { font-size: 13px; cursor: pointer; }
-.pm-check input, .pm-option input { width: 16px; height: 16px; accent-color: var(--primary); flex-shrink: 0; }
+.pm-option { font-size: 13px; cursor: pointer; }
+.pm-option input { width: 16px; height: 16px; accent-color: var(--primary); flex-shrink: 0; }
 .pm-dialog { width: min(540px, calc(100vw - 24px)); max-height: 92dvh; padding: 0; background: var(--surface-strong); color: var(--text); border: 1px solid var(--border-strong); border-radius: var(--radius-xl); box-shadow: var(--shadow-float); backdrop-filter: var(--card-blur); -webkit-backdrop-filter: var(--card-blur); }
 .pm-dialog::backdrop { background: var(--overlay-bg); backdrop-filter: blur(4px); }
 .pm-dialog form { display: flex; flex-direction: column; max-height: 90dvh; }
@@ -89,6 +89,6 @@
   .pm-btn { padding: 6px 10px; }
 }
 @media (pointer:coarse) {
-  .pm-btn, .pm-quick .pm-btn, .pm-check { min-height: 40px; }
+  .pm-btn, .pm-quick .pm-btn { min-height: 40px; }
   .pm-dialog :is(input,textarea,select), #proxy-manager select { font-size: 16px; }
 }

@@ -265,10 +265,11 @@ def _fetch_remote_attachment(url: str, timeout: float, *, images_only: bool) -> 
 
     usage = current_proxy_usage.get()
     chain = getattr(usage, "route", None) if usage else None
-    if chain is None:
-        chain = ProxyChain(candidates=get_effective_proxy_urls())
     deadline = time.monotonic() + min(timeout, check_media_budget())
     try:
+        if chain is None:
+            chain = ProxyChain(candidates=get_effective_proxy_urls())
+
         def fetch(raw, resolved):
             if images_only:
                 return _fetch_remote_image_once(url, timeout, resolved, deadline=deadline)

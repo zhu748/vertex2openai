@@ -1,28 +1,12 @@
-/* 代理编辑器（QUA-P1-4：自 channel-config.js 拆出，约 1000 行）。
- *
- * 显式命名空间 window.proxyEditorKit（仿 credential-list.js 先例）：
- * channel-config.js 加载时经 mount(deps) 注入 Cookie 侧闭包
- * （isLoaded / collect / accounts / render）；dashboard.js 的共享基座
- * （$ / runAction / toast / esc / responseError / KEYS / proxyDraft /
- * GLOBAL_SETTINGS 等）沿用 classic script 全局，函数体内延迟解析。
- * HTML onclick 契约的全局函数名保持不变（文末 Object.assign(window)）。
- * 运行期状态：编辑器一次只开一个对话框；测试结果仅在内存（不落
- * localStorage）。 */
+/* Pool additions are staged locally. Only the pool endpoint persists addresses. */
 (() => {
-  if (
-    typeof window.proxyEditorKit?.mount === 'function' &&
-    typeof window.proxyEditorKit.init === 'function' &&
-    typeof window.proxyEditorKit.open === 'function'
-  )
-    return;
+  if (window.proxyEditorKit?.init && window.proxyEditorKit?.open) return;
   let proxyEditor = null;
   let proxyEditorInitialized = false;
-  let cookieDeps = null;
   // In-memory only: proxy credentials and test results never enter localStorage.
   const proxyResults = new Map();
 
-  /* Proxy editor stores a draft until Apply; account list/global Save persists it. */
-  // 可拆字段填写的原生代理协议；其余类型（sing-box 节点链接 / 直连）只走粘贴框。
+  // 分享链接只走粘贴框，其余协议可按字段填写。
   const BRIDGE_PROXY_TYPES = ['turn', 'turns', 'sstp'];
   const STRUCTURED_PROXY_TYPES = [
     'socks5',
@@ -33,63 +17,31 @@
     'socks4a',
     ...BRIDGE_PROXY_TYPES
   ];
-  function openProxyEditor(scope = 'global', index = 0, view = 'list') {
-    if (
-      (scope === 'key' && !keysLoaded) ||
-      (scope === 'cookie' && !cookieDeps.isLoaded()) ||
-      (scope === 'global' && !settingsLoaded)
-    ) {
-      toast('配置尚未加载，请先重新加载');
-      return;
-    }
-    if (scope === 'key') collectKeys();
-    if (scope === 'cookie') cookieDeps.collect();
-    const source =
-      scope === 'global'
-        ? proxyDraft($('proxy-input').value)
-        : (scope === 'key' ? KEYS[index] : cookieDeps.accounts()[index]).proxies;
+  function draftLimit() {
+    return Math.min(200, window.proxyPool.remaining);
+  }
+  function openProxyEditor(view = 'form') {
     if (proxyEditor) return;
+    const revision = window.proxyPool?.revision;
+    if (!revision) throw Error('代理池尚未加载，请刷新后重试。');
     proxyEditor = {
-      scope,
-      index,
-      proxies: [...source],
-      initial: [...source],
-      // A dialog can outlive a page-settings reload. Keep the comparison from
-      // when the user began editing, for both direct Save and Apply-to-page.
-      origin:
-        scope === 'global'
-          ? window.consoleForms?.settingOrigin?.('proxy-input') || {
-              base: source.join('\n'),
-              expected: settingsExpectation(GLOBAL_SETTINGS, ['proxy_urls']).proxy_urls
-            }
-          : null,
+      revision,
+      proxies: [],
+      initial: [],
       editing: null,
       opener: document.activeElement,
       view,
       batch: null,
       job: null
     };
-    $('proxy-dialog-title').textContent =
-      scope === 'global'
-        ? '全局代理列表'
-        : (scope === 'key' ? 'Key ' : 'Cookie ') + (index + 1) + ' · 专属代理';
-    $('proxy-dialog-hint').textContent =
-      '从第一条开始，连接失败时按顺序切换。' +
-      (scope === 'global'
-        ? '保存后立即生效。'
-        : '应用到账号草稿后，请点击「' +
-          (scope === 'key' ? '保存 Key 列表' : '保存 Cookie 列表') +
-          '」生效。');
-    $('proxy-test-target').value = scope === 'cookie' ? 'cookie' : 'vertex';
+    $('proxy-dialog-title').textContent = '添加代理';
+    $('proxy-dialog-hint').textContent = '按顺序追加到代理池，已有节点自动跳过。';
+    $('proxy-test-target').value = 'vertex';
     $('proxy-import-text').value = '';
     $('proxy-import-type').value = 'socks5';
     $('proxy-import-tested').checked = true;
     $('proxy-import-source').open = true;
     $('proxy-close-prompt').classList.add('hidden');
-    $('proxy-dialog-save').classList.toggle('hidden', scope !== 'global');
-    $('proxy-dialog-apply').textContent = scope === 'global' ? '应用到页面草稿' : '应用到账号草稿';
-    $('proxy-dialog-apply').classList.toggle('btn', scope !== 'global');
-    $('proxy-dialog-apply').classList.toggle('btn-ghost', scope === 'global');
     resetProxyForm();
     renderProxyEditor();
     renderProxyImport();
@@ -109,9 +61,7 @@
         'proxy-ca',
         'proxy-realm',
         'proxy-mtu'
-      ].some((id) => $(id).value.trim()) ||
-      $('proxy-type').value === 'direct' ||
-      $('proxy-insecure').checked
+      ].some((id) => $(id).value.trim()) || $('proxy-insecure').checked
     );
   }
   function closeProxyEditor(discard = false) {
@@ -227,9 +177,8 @@
       <button type="button" class="danger" onclick="deleteProxy(${index})" aria-label="删除第 ${index + 1} 条代理">删除</button></div>
     <div class="proxy-row-result" id="proxy-result-${index}" role="status"></div></div>`
         )
-        .join('') ||
-      '<p class="empty-state">尚无代理。填写表单添加，或粘贴多条地址批量导入。<br>清空专属列表后跟随全局；清空全局列表后直连。</p>';
-    $('proxy-editor-count').textContent = proxyEditor.proxies.length + ' / 32 条';
+        .join('') || '<p class="empty-state">尚无代理。填写表单添加，或粘贴多条地址批量导入。</p>';
+    $('proxy-editor-count').textContent = proxyEditor.proxies.length + ' / ' + draftLimit() + ' 条';
     $('proxy-form-add').textContent =
       proxyEditor.editing === null ? '加入列表' : '更新第 ' + (proxyEditor.editing + 1) + ' 条';
     $('proxy-tab-form').textContent = proxyEditor.editing === null ? '单条添加' : '编辑代理';
@@ -323,9 +272,9 @@
     return result.proxies;
   }
   function fillProxyFields(proxy) {
-    let type = proxy.url === 'direct' ? 'direct' : proxy.type;
+    let type = proxy.type;
     // 分享链接系（vless/vmess/trojan/ss/hysteria2/tuic 及未知协议）统一归入 sing-box 节点。
-    if (type !== 'direct' && !STRUCTURED_PROXY_TYPES.includes(type)) type = 'singbox';
+    if (!STRUCTURED_PROXY_TYPES.includes(type)) type = 'singbox';
     $('proxy-type').value = type;
     for (const field of ['host', 'port', 'username', 'password', 'name'])
       $('proxy-' + field).value = proxy[field] ?? '';
@@ -369,11 +318,11 @@
       if (proxyEditor !== editor || $('proxy-paste').value.trim() !== source) return;
       $('proxy-editor-error').textContent = '';
       if (proxies.length === 1) {
+        if (proxies[0].url === 'direct') throw Error('请在代理池中选择「添加直连步骤」。');
         fillProxyFields(proxies[0]);
         editor.recognizedSource = $('proxy-paste').value.trim();
         const t = proxies[0].type;
-        const identified =
-          proxies[0].url === 'direct' ? '强制直连' : t === 'share' ? '分享链接' : t.toUpperCase();
+        const identified = t === 'share' ? '分享链接' : t.toUpperCase();
         const missing = (proxies[0].missing_fields || []).map((field) =>
           field === 'username' ? '账号' : '密码'
         );
@@ -396,7 +345,8 @@
         const expanded = [...editor.proxies];
         expanded.splice(index, 1, ...proxies.map((proxy) => proxy.url));
         const merged = [...new Set(expanded)];
-        if (merged.length > 32) throw new Error('每个列表最多 32 条代理');
+        if (merged.length > draftLimit())
+          throw new Error('本次最多可添加 ' + draftLimit() + ' 条代理');
         editor.proxies = merged;
         resetProxyForm();
         renderProxyEditor();
@@ -445,7 +395,7 @@
             password: $('proxy-password').value,
             name: $('proxy-name').value.trim()
           }
-        : { text: type === 'direct' ? 'direct' : $('proxy-paste').value.trim() };
+        : { text: $('proxy-paste').value.trim() };
       if (BRIDGE_PROXY_TYPES.includes(type)) {
         payload.options = {};
         const fields =
@@ -478,7 +428,8 @@
         proxyEditor.proxies.splice(proxyEditor.editing, 1, proxies[0].url);
       } else {
         const merged = [...new Set([...proxyEditor.proxies, ...proxies.map((p) => p.url)])];
-        if (merged.length > 32) throw new Error('每个列表最多 32 条代理');
+        if (merged.length > draftLimit())
+          throw new Error('本次最多可添加 ' + draftLimit() + ' 条代理');
         proxyEditor.proxies = merged;
       }
       resetProxyForm({ keepType: true });
@@ -490,7 +441,7 @@
       return false;
     }
   }
-  async function applyProxyEditor(persist = false) {
+  async function applyProxyEditor() {
     const editor = proxyEditor;
     if (!editor || editor.saving) return false;
     if (editor.job) {
@@ -503,8 +454,7 @@
         ['host', 'port', 'username', 'password', 'name'].some((field) =>
           $('proxy-' + field).value.trim()
         )) ||
-      $('proxy-paste').value.trim() ||
-      $('proxy-type').value === 'direct'
+      $('proxy-paste').value.trim()
     ) {
       if (!(await addProxyDraft())) return false;
     }
@@ -520,61 +470,21 @@
             proxyMissingFields(editor.proxies[pending]).join(' / ') +
             '，请编辑后再应用。'
         );
-      const normalized = editor.proxies.length
-        ? (await parseProxyInput({ text: JSON.stringify(editor.proxies) })).map((p) => p.url)
-        : [];
-      if (proxyEditor !== editor) return;
-      if (editor.scope === 'global') {
-        if (persist) {
-          const response = await fetch('/api/settings', {
-            method: 'POST',
-            signal: AbortSignal.timeout(30000),
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              proxy_urls: normalized,
-              _expected: { proxy_urls: editor.origin.expected }
-            })
-          });
-          const saved = await response.json();
-          if (!response.ok) throw new Error(await responseError(response, '保存失败', saved));
-          if (proxyEditor !== editor) return false;
-          GLOBAL_SETTINGS.proxy_urls = saved.proxy_urls;
-          GLOBAL_SETTINGS.proxy_url = saved.proxy_url;
-          protectSettingsReads(['proxy_urls']);
-          updateProxyPill(saved.proxy_urls.length);
-        }
-        if (!persist && window.consoleForms?.restoreSetting) {
-          window.consoleForms.restoreSetting('proxy-input', normalized.join('\n'), editor.origin);
-        } else $('proxy-input').value = normalized.join('\n');
-        updateProxyDraft();
-        if (persist) {
-          window.consoleForms?.saved('proxy');
-          window.proxyPool?.changed();
-        } else window.consoleForms?.refresh();
-      } else {
-        const record = (editor.scope === 'key' ? KEYS : cookieDeps.accounts())[editor.index];
-        record.proxies = normalized;
-        record.proxy = normalized[0] || '';
-        if (editor.scope === 'key') renderKeys();
-        else cookieDeps.render();
-      }
+      if (!editor.proxies.length) throw Error('请先添加代理。');
+      if (editor.proxies.includes('direct')) throw Error('请在代理池中选择「添加直连步骤」。');
+      await window.proxyPool.add(editor.proxies, editor.revision);
       editor.saving = false;
       closeProxyEditor(true);
-      toast(
-        persist && editor.scope === 'global'
-          ? '代理列表已保存并生效'
-          : '代理列表已应用，请保存' +
-              (editor.scope === 'global'
-                ? '代理'
-                : editor.scope === 'key'
-                  ? ' Key 列表'
-                  : ' Cookie 列表') +
-              '后生效'
-      );
       return true;
     } catch (error) {
-      if (proxyEditor === editor)
+      if (proxyEditor === editor) {
+        if (window.proxyPool.revision !== editor.revision) {
+          editor.revision = window.proxyPool.revision;
+          renderProxyEditor();
+          renderProxyImport();
+        }
         $('proxy-editor-error').textContent = '保存未完成，草稿已保留：' + error.message;
+      }
       return false;
     } finally {
       editor.saving = false;
@@ -638,15 +548,13 @@
       'proxy-test-all',
       'proxy-form-test-add',
       'proxy-dialog-save',
-      'proxy-dialog-apply',
       'proxy-import-preview',
       'proxy-import-tested',
       'proxy-import-type'
     ])
       $(id).disabled = !!job || saving;
     for (const id of ['proxy-dialog-close', 'proxy-dialog-cancel']) $(id).disabled = saving;
-    $('proxy-dialog-save').classList.toggle('hidden', proxyEditor.scope !== 'global' || importing);
-    $('proxy-dialog-apply').classList.toggle('hidden', importing);
+    $('proxy-dialog-save').classList.toggle('hidden', importing);
     $('proxy-import-text').readOnly = !!job;
     document
       .querySelectorAll('[data-proxy-test]')
@@ -656,9 +564,7 @@
       );
     $('proxy-save-hint').textContent = importing
       ? '按原顺序追加，仅导入勾选项'
-      : proxyEditor.scope === 'global'
-        ? '保存后生效；也可先应用到页面草稿'
-        : '专属代理修改后，还需保存对应账号列表';
+      : '仅修改待加入的节点，保存后按顺序追加';
     updateProxyImportSelection();
   }
   function proxyTargetChanged() {
@@ -905,7 +811,7 @@
     if (!proxyEditor) return;
     const selected =
       proxyEditor.batch?.items.filter((row) => row.selected && canImportProxy(row)).length || 0;
-    const capacity = Math.max(0, 32 - proxyEditor.proxies.length);
+    const capacity = Math.max(0, draftLimit() - proxyEditor.proxies.length);
     $('proxy-import-select').textContent = '按剩余容量选择';
     $('proxy-import-select').disabled = !!proxyEditor.job || capacity === 0;
     $('proxy-import-selection').textContent =
@@ -917,8 +823,7 @@
       (selected > capacity ? '，请减少选择' : '');
     for (const id of ['proxy-import-add', 'proxy-import-commit'])
       $(id).disabled = !!proxyEditor.job || !selected || selected > capacity;
-    $('proxy-import-commit').textContent =
-      '导入 ' + selected + ' 条' + (proxyEditor.scope === 'global' ? '并保存' : '到账号草稿');
+    $('proxy-import-commit').textContent = '导入 ' + selected + ' 条到代理池';
   }
   function toggleProxyImport(id, checked) {
     if (!proxyEditor?.batch || proxyEditor.job) return;
@@ -928,7 +833,7 @@
   }
   function selectProxyImport(selected = true) {
     if (!proxyEditor?.batch || proxyEditor.job) return;
-    let available = Math.max(0, 32 - proxyEditor.proxies.length);
+    let available = Math.max(0, draftLimit() - proxyEditor.proxies.length);
     for (const row of proxyEditor.batch.items)
       row.selected = selected && canImportProxy(row) && available-- > 0;
     renderProxyImport();
@@ -972,13 +877,13 @@
       if (preview.items.some((row) => row.status === 'invalid'))
         throw new Error('选中的代理存在格式错误，请重新识别');
       const additions = preview.items.filter((row) => row.status === 'ready').map((row) => row.url);
-      if (editor.proxies.length + additions.length > 32)
-        throw new Error('导入后超过 32 条，请减少选择');
+      if (editor.proxies.length + additions.length > draftLimit())
+        throw new Error('导入后超过可用容量，请减少选择');
       const previous = [...editor.proxies];
       editor.proxies.push(...additions);
       renderProxyEditor();
       if (commit) {
-        const applied = await applyProxyEditor(editor.scope === 'global');
+        const applied = await applyProxyEditor();
         if (!applied && proxyEditor === editor) {
           editor.proxies = previous;
           renderProxyEditor();
@@ -1063,9 +968,6 @@
   }
 
   window.proxyEditorKit = {
-    mount(deps) {
-      cookieDeps = deps;
-    },
     init: initProxyEditor,
     open: openProxyEditor,
     hasDraft: () =>

@@ -30,7 +30,7 @@ Vertex2OpenAI 是一个 **OpenAI API 兼容代理**。它对外提供 OpenAI 风
 - **管理控制台（浅色风格，本地静态资源，免前端构建）**
   - **仅密码登录**：打开根路径 `/`，输入 `ADMIN_PASSWORD`（未设置时使用 `API_KEY`）即可，无需账号。
   - 标准模式 / Cookie 直连 / Key + Cookie 混合模式在线切换；每个账号可独立启停。
-  - 全局与账号专属代理均支持有序列表，失败后依次切换；每个账号可关闭向全局代理回退。代理弹窗支持类型与字段填写、智能粘贴识别、排序与逐条测试。
+  - 所有节点在「代理管理」统一维护。未绑定的账号按池顺序失败切换，Key 和 Cookie 可直接选定固定节点，保存后新请求立即使用。
   - 在线热更新并保存 Google Cookie 与 Project ID；智能解析 `Cookie-Editor` 导出的 JSON / Header String；自动从整条控制台 URL 提取 Project ID。
   - **模型参数面板**：按所选模型显示其支持能力，并在线调整思考强度、生图分辨率与比例、采样默认值、输入图压缩、重试、假流式/轮询/安全分显示、预填充兼容模式（详见下文）。
   - **实时监控**：运行日志推流、健康度图表（成功/错误/拥堵重试）、Express 通道 Token 消耗统计（包含思考 Token；Cookie 私有接口通常不返回可靠用量）。成功计数不依赖上游是否返回 Token 用量。
@@ -510,8 +510,8 @@ TCP+TLS 握手（每次约省 100~300ms 与相应 CPU）；429 重试场景收�
 | `ALLOWED_ORIGINS` | 否 | 空（同源） | 默认不安装 CORS（仅同源可读，对 SDK/服务端调用零影响）。需要浏览器跨源直连 API 时填逗号分隔来源（如 `https://a.com,https://b.com`），或 `*` 恢复旧的任意来源行为。 |
 | `IMAGE_URL_TTL_SECONDS` | 否 | `86400` | 生图下载 URL 有效期（秒），默认 24 小时，可调 60 – 604800（7 天上限）。链接不绑定请求者，缩短可降低转发泄漏窗口。 |
 | `DISABLE_PROXY_TEST` | 否 | 空 | 设 `true` 禁用控制台的代理连通性测试端点（多租户/共享运维场景建议开启）。 |
-| `VERTEX_EXPRESS_API_KEY` | 否 | 空 | Gemini Express Key，支持逗号 / 换行分隔或 JSON 数组；也支持 `key,代理` 简写为单个 Key 指定专属代理（见「出站代理与多协议支持」）。首次启动导入，之后以控制台列表为准。 |
-| `VERTEX_EXPRESS_API_KEYS` | 否 | 空 | 多 Key 配置，优先于单数变量。支持字符串数组，或带 `key`、`project_id`、`proxies`、`proxy_fallback`、`enabled`、`note` 的对象数组；字符串项（含逗号 / 换行分隔形态）同样支持 `key,代理` 简写。 |
+| `VERTEX_EXPRESS_API_KEY` | 否 | 空 | Gemini Express Key，支持逗号 / 换行分隔或 JSON 数组；也支持 `key,代理` 简写为单个 Key 固定代理池节点（见「出站代理与多协议支持」）。首次启动导入，之后以控制台列表为准。 |
+| `VERTEX_EXPRESS_API_KEYS` | 否 | 空 | 多 Key 配置，优先于单数变量。支持字符串数组，或带 `key`、`project_id`、`proxies`、`enabled`、`note` 的对象数组；字符串项（含逗号 / 换行分隔形态）同样支持 `key,代理` 简写。 |
 | `UPSTREAM_MODE` | 否 | 自动 | `api_key`（仅 Key）、`web_proxy`（仅 Cookie）、`mixed`（混合）。首次启动同时配置两类凭证时自动使用混合模式；已有控制台通道选择继续保留。 |
 | `ROUNDROBIN` | 否 | `false` | Key / Cookie 账号轮询(`true`)或随机(`false`)；混合模式下两类账号共同参与。可在控制台热改。 |
 | `FAKE_STREAMING` | 否 | `false` | 先非流式取回再模拟流式；生图模型始终强制启用。可在控制台热改。 |
@@ -521,14 +521,14 @@ TCP+TLS 握手（每次约省 100~300ms 与相应 CPU）；429 重试场景收�
 | `MODELS_CONFIG_URL` | 否 | `zhu748/vertex2openai` 的 `main` 分支 `vertexModels.json` | 远程模型列表地址；改远程文件即可刷新，无需重部署。已有环境变量会覆盖内置默认地址。 |
 | `GEMINI_STRICT_THOUGHT_SIGNATURES` | 否 | `false` | 设为 `true` 并重启服务后，当前 Gemini 工具回合中找不到必需的原始思考签名时会报错，不发送跳过哨兵。适用于优先保证签名保真的 Claude Code 或 OpenAI harness；不能恢复已丢失的签名，也不替代 Gemini 对客户端所带签名的校验。默认保留历史兼容行为。 |
 | `SAFETY_SCORE` | 否 | `false` | 是否把 Gemini safety ratings 附加到输出。可在控制台热改。 |
-| `PROXY_URL` | 否 | 空 | 全局出站代理（仅作初始值，控制台保存后以控制台为准）。支持 HTTP / SOCKS 原生代理、sing-box 分享链接，以及 `turn://` / `turns://` / `sstp://` 节点；镜像内置两种转换组件。保存时自动校验格式。 |
-| `PROXY_URLS` | 否 | 空 | 有序全局代理列表，JSON 字符串数组或每行一条；优先于 `PROXY_URL`。每次请求先尝试第一条，失败再尝试后续条目。 |
+| `PROXY_URL` | 否 | 空 | 代理池初始节点（首次导入后以控制台为准）。支持 HTTP / SOCKS 原生代理、sing-box 分享链接，以及 `turn://` / `turns://` / `sstp://` 节点；镜像内置两种转换组件。保存时自动校验格式。 |
+| `PROXY_URLS` | 否 | 空 | 代理池初始顺序，JSON 字符串数组或每行一条；优先于 `PROXY_URL`。每次请求先尝试第一条，失败再尝试后续条目。 |
 | `PROXY_BRIDGE_BIN` | 否 | 自动探测 | TURN / SSTP 转换器路径；Docker 镜像内置，本地部署需编译 `proxybridge/`。 |
 | `PROXY_BRIDGE_IDLE_MINUTES` | 否 | 30 | TURN / SSTP 空闲实例回收时间，`0` 关闭空闲回收；在用实例保留，退出进程仍清理。 |
 | `SSL_CERT_FILE` | 否 | 空 | 自定义证书路径。 |
 | `VERTEX_BASE_URL` | 否 | 空 | **高级**：覆盖标准模式的上游 `base_url`，正常无需设置。要钉定区域请用控制台的「标准模式 location」（详见下方「标准模式的 location」）。 |
 | `GOOGLE_COOKIE` | 否 | 空 | 一个完整 Cookie 头，或每行一个账号的完整 Cookie；分号属于 Cookie 字段分隔符，不用于拆账号。兼容 Cookie-Editor JSON。 |
-| `GOOGLE_COOKIES` | 否 | 空 | 优先于单数变量。JSON 字符串数组或带 `cookie`、`project_id`、`proxies`、`proxy_fallback`、`enabled`、`note` 的对象数组；也支持每行一个完整 Cookie，行尾可用 `cookie,代理` 简写为该账号指定专属代理。首次导入后以面板列表为准。 |
+| `GOOGLE_COOKIES` | 否 | 空 | 优先于单数变量。JSON 字符串数组或带 `cookie`、`project_id`、`proxies`、`enabled`、`note` 的对象数组；也支持每行一个完整 Cookie，行尾可用 `cookie,代理` 简写为该账号固定代理池节点。首次导入后以面板列表为准。 |
 | `GOOGLE_PROJECT_IDS` | 否 | 空 | Cookie 使用字符串列表时，可按相同顺序填写项目列表（JSON 数组或逗号 / 换行分隔），数量须一致。对象内的 `project_id` 优先；未填时使用 `GOOGLE_PROJECT_ID`。 |
 | `GOOGLE_PROJECT_ID` | 否 | 空 | Cookie 直连模式的 Project ID（初始值，后续可在控制台更新）。 |
 | `EXPERIMENT_FLAGS` | 否 | 空 | 可选：batchGraphql 的 `experimentFlagsBinary`，一般无需设置。 |
@@ -614,19 +614,19 @@ Render 未挂持久磁盘时，文件会随实例重建或重新部署丢失，�
 API_KEY=change-me
 UPSTREAM_MODE=mixed
 ROUNDROBIN=true
-VERTEX_EXPRESS_API_KEYS='[{"key":"key-a","project_id":"key-project-a","proxies":["socks5://user:pass@proxy-a:1080","http://backup-a:8080"],"proxy_fallback":true},{"key":"key-b","project_id":"key-project-b"}]'
-GOOGLE_COOKIES='[{"cookie":"SAPISID=cookie-a; SID=sid-a","project_id":"cookie-project-a","proxies":["socks5://proxy-b:1080"],"proxy_fallback":false},{"cookie":"SAPISID=cookie-b; SID=sid-b","project_id":"cookie-project-b"}]'
+VERTEX_EXPRESS_API_KEYS='[{"key":"key-a","project_id":"key-project-a","proxies":["socks5://user:pass@proxy-a:1080","http://backup-a:8080"]},{"key":"key-b","project_id":"key-project-b"}]'
+GOOGLE_COOKIES='[{"cookie":"SAPISID=cookie-a; SID=sid-a","project_id":"cookie-project-a","proxies":["socks5://proxy-b:1080"]},{"cookie":"SAPISID=cookie-b; SID=sid-b","project_id":"cookie-project-b"}]'
 PROXY_URLS='["socks5://global-first:1080","http://global-second:8080"]'
 ```
 
 简单配置也可以使用 `VERTEX_EXPRESS_API_KEY=key-a,key-b`；多个 Cookie 可在 `GOOGLE_COOKIES` 中填写字符串 JSON 数组，并通过 `GOOGLE_PROJECT_IDS` 指定对应项目。
 
-不需要完整 JSON 时，还可以用 **`key,代理` / `cookie,代理` 的内联简写**直接给单个凭证指定专属代理：逗号后跟代理地址（支持上文全部协议与 `direct` 直连哨兵），多个代理依次往后写，即等价于给该账号填了专属代理列表。例如：
+也可用 **`key,代理` / `cookie,代理`** 简写。首次启动会把地址加入代理池并固定该凭证。旧配置有多个地址时，全部代理入池，凭证固定第一项。首项为 `direct` 时该凭证强制直连。
 
 ```dotenv
 VERTEX_EXPRESS_API_KEY=key-a,socks5://user:pass@proxy-a:1080,http://backup-a:8080
-GOOGLE_COOKIES=SAPISID=cookie-a; SID=sid-a,socks5://proxy-b:1080,direct
-SAPISID=cookie-b; SID=sid-b
+GOOGLE_COOKIES='SAPISID=cookie-a; SID=sid-a,socks5://proxy-b:1080
+SAPISID=cookie-b; SID=sid-b,direct'
 ```
 
 识别规则：只有带受支持协议前缀（`http://`、`socks5://`、`vless://` 等）的片段或 `direct` 哨兵会被当作代理，其余片段仍按普通 Key / 账号拆分，因此 Cookie 值里的普通逗号不受影响；`GOOGLE_PROJECT_IDS` 的按序对齐也不变。无协议的 `host:port:user:pass` 形式无法与凭证本身区分，请改用 JSON 对象的 `proxies` 字段。
@@ -637,30 +637,32 @@ SAPISID=cookie-b; SID=sid-b
 
 在控制台打开「代理管理」，或从「通道与凭证」点击「独立窗口打开代理」。独立页面地址为 `/proxies`，使用同一控制台登录会话。如果浏览器拦截弹窗，仍可在主页面操作。
 
-1. **建立代理池**。点「添加 / 批量导入」，粘贴地址或选择全局列表、某个账号的专属列表。导入的是副本，按完整连接配置去重。一次最多 200 条，池内最多 512 条。全局顺序单独管理，加入池内的节点不会自动变成全局出口。
+1. **建立代理池**。使用「添加代理」「快速粘贴」或「批量导入」。池内最多 512 个节点，按完整连接配置去重。使用「上移」「下移」调整默认顺序，停用保留位置。
 2. **测速**。可选择 Vertex、Cookie 或双通道，支持单条、全部、停止和重测失败节点。显示从部署服务器到目标站的 HTTPS 延迟，协议转换的准备时间单独显示。密钥和 Cookie 行的「测速」只检查该账号当前保存的首选出口。要验证凭证权限，请使用「连通实测」。
-3. **固定绑定**。从凭证行点「切换代理」，或在节点旁点「绑定账号」。已保存的账号可单独切换，不会提交其他凭证草稿。新增账号的选择随列表保存。也可选择「跟随全局」「强制直连」或恢复「自定义顺序」中的原专属列表。
-4. **随机固定**。选择「随机固定分配」，勾选账号，核对预览后确认。每个账号从启用的节点中独立随机选一条，允许共用。再次批量分配只处理跟随全局和等待分配的账号。打开「新增账号自动随机固定」后，未指定其他策略、没有专属代理的新账号在保存时分配。
+3. **固定绑定**。从凭证行点「切换代理」，选择具体节点、「跟随代理池」或「强制直连」。节点旁的「绑定账号」可批量操作。已保存账号切换后新请求立即生效，在途请求继续原路线。新增账号的选择随列表保存。
+4. **随机固定**。点击「随机固定分配」选择账号，核对预览后保存。只处理跟随代理池和等待分配的账号。新增账号默认跟随池顺序。
 
 绑定存入 `STATE_DIR/web_state.json`。**重启服务、重排列表、添加代理、修改备注、Cookie 续期和测速失败都不会重新抽取节点**。重建容器时请保留状态卷。节点固定无法阻止代理供应商自行轮换出口 IP。
 
-固定账号不使用全局回退。临时停用节点会暂停使用相关账号，启用后恢复。删除节点时，手动固定的账号需先换绑，随机固定的账号只调整绑定到该节点的部分。没有其他启用节点时，这些账号进入「等待分配」并暂停使用，补充节点后可再次批量分配。删除预览会提示关联的全局顺序和独立地址副本。
+固定账号只尝试绑定节点。停用该节点会暂停相关账号，重新启用后恢复。删除前需先解除或更换手动绑定。随机固定的账号只在对应节点被删除时重新分配，没有其他启用节点时进入「等待分配」并暂停使用。
+
+**升级提示**　首次升级会自动合并旧全局列表、已有池节点和凭证代理，保留已保存的显式绑定。原专属多地址列表固定第一项，旧 `proxy_fallback` 不再生效。所有启用节点都可由未绑定账号使用，包括以前单独配置的节点。旧状态备份、预览和回滚见[迁移说明](docs/proxy-management-plan.md)。
 
 ### 出站代理与多协议支持
 
-全局和自定义代理列表按保存顺序尝试，每次新请求从第一条开始。账号有专属代理时，顺序为 **账号代理 1 → 账号代理 2 → 全局代理 1 → 全局代理 2**；取消该账号的「专属代理全部失效后，使用全局代理」，则在专属列表耗尽后返回错误。账号未设置专属列表时直接继承全局列表。环境变量里也可以用 **`key,代理` / `cookie,代理`** 的内联简写直接为单个凭证指定专属代理列表（写法见上方 `.env` 示例），等价于在面板里给该账号填专属代理；控制台保存过列表后仍以控制台为准。
+每次未绑定请求从代理池第一个启用节点开始，失败后按顺序继续尝试。固定绑定只约束当前凭证，外层凭证重试仍可按原策略选择其他账号。
 
-- 连接异常、网络超时、代理协议转换失败，以及 HTTP 407 / 502 / 503 / 504 会触发下一条代理；400 / 401 / 403 / 404 / 429 等参数、鉴权和配额问题沿用模型重试策略。代理切换独立于 `retry_max`，即使模型重试设为 0 也会尝试后续代理。
+- 连接异常、网络超时、代理协议转换失败，以及 HTTP 407 / 502 / 503 / 504 会触发下一条代理；400 / 401 / 403 / 404 / 429 等参数、鉴权和配额问题沿用模型重试策略。上游明确要求等待时会遵守 `Retry-After`。代理切换独立于 `retry_max`，即使模型重试设为 0 也会尝试后续代理。
 - 同一次模型尝试中的多个代理出口共用首回复期限，切换出口不会重新获得完整等待窗口。整轮请求仍受 `request_timeout_seconds` 限制。已经交付流式内容后不会通过切换代理重发同一段内容。
-- 全局列表为空表示直连；配置了代理并全部失败时，不会额外降级直连。账号单独填写 `direct` 可强制直连。也可在有序列表中显式加入 `direct`，自行选择直连顺位。
+- 空池默认直连。全停用或全部失败时不会隐式直连。如需显式回退，可「添加直连步骤」后按需移动顺位。
 - **原生协议**：HTTP / HTTPS / SOCKS5 / SOCKS5H。**分享链接**：VLESS、VMess、Trojan、SS、SOCKS4 / SOCKS4A、Hysteria2、TUIC，由内置 sing-box 转成本地 SOCKS5；非 Docker 环境需安装 sing-box 或设置 `SINGBOX_BIN`。
 - **TURN / TURNS / SSTP**：可直接粘贴节点链接或使用面板字段填写，由内置转换器转为本地 SOCKS5。TURN 需要 RFC 6062 TCP allocation；SSTP 支持 MS-CHAPv2 和 IPv4，不修改系统路由。目标域名在本机解析，详见 [TURN 与 SSTP 接入说明](docs/proxy-turn-sstp.md)。
 - **转换边界**：支持 TCP / WS / HTTPUpgrade / gRPC / HTTP / QUIC 映射；KCP、XHTTP、TCP 伪装头、额外 QUIC 加密等无法等价转换的要求会明确报错。各协议的实际转发结果、配置校验结果与未验证范围见 [代理协议验证](docs/proxy-protocol-validation.md)。
 - **格式兼容**：支持 `socks5://user:pass@host:1080`、`socks5://host:1080@user:pass`、`socks5://host:1080:user:pass`、`socks5://user:pass:host:1080`；省略协议时按 SOCKS5 识别。HTTP 同样支持这些账号位置形式。IPv6 主机可使用 `[::1]`，账号密码中的特殊字符可通过弹窗字段填写，自动编码。
-- **面板操作**：「管理 / 添加代理」中分为代理列表、单条添加和批量导入。单条地址可自动识别并拆分字段，也可选择「测试并加入」。列表支持设为首选、上下移动、编辑、删除、逐条测试和测试全部；排序保留当前会话的测试结果。全局列表可直接「保存并生效」，或先应用到页面草稿。账号专属代理应用到账号草稿后，仍需保存对应的 Key / Cookie 列表。
-- **批量筛选**：每次最多预览 **200 条候选 / 256 KiB**，每个保存列表最多 **32 条**。支持每行一条、完整链接逗号分隔、JSON 数组及 ICE 配置；无协议的地址按选择的类型解析。默认「先测试，仅导入通过项」，也可取消勾选后导入未测试节点。格式错误、重复项及 STUN 逐条提示，其他节点继续处理；识别后折叠原始输入，直接查看测试结果。导入时追加到末尾并保留原顺序，超过容量时可用「按剩余容量选择」勾选前面的合格节点，再按需调整。全部失败不会清空现有代理。
+- **面板操作**。代理管理页支持自动拆分字段、「测试并加入」、批量筛选、排序、编辑、删除及测速。独立窗口支持快速粘贴和管理已有节点。
+- **批量筛选**：每次最多预览 **200 条候选 / 256 KiB**，池内最多 **512 个节点**。支持每行一条、完整链接逗号分隔、JSON 数组及 ICE 配置；无协议的地址按选择的类型解析。默认「先测试，仅导入通过项」，也可取消勾选后导入未测试节点。格式错误、重复项及 STUN 逐条提示，其他节点继续处理；识别后折叠原始输入，直接查看测试结果。导入时追加到末尾并保留原顺序，超过容量时可用「按剩余容量选择」勾选前面的合格节点，再按需调整。全部失败不会清空现有代理。
 - **测试与结果**：从部署服务器探测所选代理，可选择 Google Vertex 或 Cookie 通道目标；不会失败后换用其他代理或直连。前端最多同时测试 3 条，服务端每个进程最多接收 4 个探测，单条总期限 55 秒；支持停止测试、重试失败或未完成项。HTTP 403 / 404 可以证明目标链路可达，**连通通过不代表账号授权或模型调用成功**。显示的 HTTPS 耗时与协议转换准备耗时分开；测试结果只保留在当前页面会话内，修改连接配置或切换目标后按对应配置显示。
-- SDK、Cookie（httpx / curl）、Gemini 原生 REST、Key 探测和图片抓取均按对应账号的代理链执行；远程模型列表刷新使用全局列表。连接池按实际出口复用，切换不关闭其他请求正在使用的连接。
+- SDK、Cookie（httpx / curl）、Gemini 原生 REST、Key 探测和图片抓取均按对应账号的代理链执行；远程模型列表刷新使用代理池默认顺序。连接池按实际出口复用，切换不关闭其他请求正在使用的连接。
 - `PROXY_URLS` 优先于 `PROXY_URL`；单数变量也支持换行列表和逗号分隔的完整 URL。控制台保存过代理列表后（含清空保存），以控制台为准。
 
 > 提示：`ROUNDROBIN`、`FAKE_STREAMING(_INTERVAL)`、`SAFETY_SCORE` 等环境变量仅作为**初始值**，运行时以控制台设置为准。
@@ -1184,7 +1186,7 @@ Gemini 原生 Express 非流式响应仅在诊断观察到有效模型输出时�
 交付与上游诊断可展开查看。日志支持内容搜索、错误 / 警告筛选、自动滚动开关与连接状态提示。
 
 模型参数与全局运行设置分别保存，模型保存栏随对应分区滚动；思维链守卫位于模型行为区，可按模型覆盖。
-加载失败时可重新加载配置，未成功加载的配置禁止保存；项目探测会保留尚未保存的 Key、Project ID 与代理编辑。
+加载失败时可重新加载配置，未成功加载的配置禁止保存；项目探测会保留尚未保存的 Key、Project ID 与备注草稿。
 切换模型会保留当前页面内各模型与全局默认的独立草稿，并标记“未保存”；刷新页面后草稿清空。保存或探测期间，
 对应分区暂时禁止编辑，避免回包覆盖新输入；不同分区可分别保存，返回的数据只合并对应字段。参数错误会标记并定位到具体输入框，
 采样说明同步反映当前选择。分区链接支持直接打开与刷新定位；手动关闭日志自动滚动后，滚动到底部不会自动重启该开关。

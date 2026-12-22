@@ -504,10 +504,6 @@
   .field-heading { display: flex; gap: 10px; align-items: center; justify-content: space-between; margin-bottom: 6px; }
   .field-heading label { margin-bottom: 0; }
   .field-heading .btn-ghost { font-size: 12px; padding: 4px 10px; min-height: 30px; white-space: nowrap; }
-  .fallback-option { display: flex !important; align-items: flex-start; gap: 7px; margin: 8px 0 0 !important; font-size: 12px; line-height: 1.5; color: var(--text-secondary); }
-  .fallback-option input { margin-top: 3px; flex-shrink: 0; }
-  .account-proxy-field { min-width: 0; }
-  .account-proxy-field textarea, #proxy-input { overflow-wrap: anywhere; word-break: break-all; }
 
   .field-source {
     display: flex;

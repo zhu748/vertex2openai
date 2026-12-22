@@ -167,3 +167,6 @@ proxybridge/proxybridge
 # Console history SQLite files
 metrics.db
 metrics.db-*
+
+# Protected rollback snapshots from proxy-pool upgrades
+web_state.json.pre-pool-*

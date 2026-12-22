@@ -40,11 +40,10 @@ class AppSettings(BaseSettings):
     ROUNDROBIN: bool = False
     SAFETY_SCORE: bool = False
     GEMINI_STRICT_THOUGHT_SIGNATURES: bool = False
-    # 出站代理（全局默认）：支持 http:// https:// socks5:// socks5h:// 原生协议，
+    # 出站代理池（初始化）：支持 http:// https:// socks5:// socks5h:// 原生协议，
     # 以及 vless:// vmess:// trojan:// ss:// socks4:// hysteria2:// tuic:// 等分享链接
     # （经内置 sing-box 转成本地 socks5，见 app/proxy_resolver.py）。
-    # 环境变量是全局初始值，控制台保存后以控制台为准；每个 Key / Cookie 还可
-    # 单独设置有序代理列表，按需关闭向全局回退；填 direct 则强制直连。
+    # 凭证内联地址自动入池并固定首项。首次导入后以控制台保存的节点和绑定为准。
     # sing-box 可执行文件可用环境变量 SINGBOX_BIN 指定；空闲实例回收间隔
     # 用 SINGBOX_IDLE_MINUTES（默认 30，0 = 不回收）。
     PROXY_URL: Optional[str] = None
@@ -313,12 +312,7 @@ DEFAULT_SETTINGS = {
     "express_location": "global",
     "express_location_fallback_enabled": False,
     "express_location_fallbacks": [],
-    # ===== 出站代理（网络出口，控制台「通道与凭证」页可热改）=====
-    # 初始值取环境变量 PROXY_URL；此后以控制台保存的值为准（持久化到 web_state.json）。
-    # 支持：标准 URL（http://user:pass@host:port / socks5://host:port 等），
-    # 以及 vless:// vmess:// trojan:// ss:// socks4:// hysteria2:// tuic:// 分享链接
-    # （经 sing-box 转本地 socks5，详见 app/proxy_resolver.py）。
-    # 清空 = 直连上游。两条通道共用有序全局列表，每个账号可另设专属列表。
+    # 仅供旧状态读取。迁移后设置接口移除这两个字段，代理池统一维护出口顺序。
     "proxy_url": INITIAL_PROXY_URLS[0] if INITIAL_PROXY_URLS else "",  # legacy first-entry alias
     "proxy_urls": INITIAL_PROXY_URLS,
     # ===== Cookie 通道 TLS/浏览器指纹伪装（curl_cffi，热开关）=====

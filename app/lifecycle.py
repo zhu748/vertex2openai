@@ -14,7 +14,7 @@ from config import DEFAULT_API_KEY
 from image_processing import reset_image_clients
 from keepalive import keepalive_service
 from model_loader import close_models_refresh, get_models_config, schedule_models_refresh
-from proxy_resolver import (bridge_manager, find_bridge_binary, singbox_available,
+from proxy_resolver import (ProxyResolveError, bridge_manager, find_bridge_binary, singbox_available,
                             singbox_manager, singbox_version)
 from resumable import resumable_store
 from runtime_state import app_state, get_effective_proxy_url, mask_proxy_url
@@ -107,10 +107,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     enforce_strong_api_key()
     express_key_manager = app.state.express_key_manager
 
-    # 多账号 Express Key：环境变量只做**一次性**初始导入，之后以控制台保存的列表为准。
-    # （用户在控制台把列表清空并保存后，这里不会再把环境变量里的 Key 复种回来。）
-    app_state.import_env_express_keys_once(config.ENV_EXPRESS_KEYS)
-    app_state.import_env_cookie_accounts_once()
+    # Initialize credentials, pool order and bindings in one durable transaction.
+    app_state.initialize_proxy_pool()
     app_state.initialize_channel_mode_once()
     await _report_startup_state(express_key_manager)
     from console_history import history
@@ -147,16 +145,12 @@ async def _report_startup_state(express_key_manager: Any) -> None:
     await get_models_config()
     schedule_models_refresh()
 
-    # 网络出口状态：让“代理到底启没启用”一眼可见（控制台「通道与凭证」页可热改）。
-    proxy_now = get_effective_proxy_url()
-    if proxy_now:
-        print(
-            f"🌐 [网络] 出站代理已启用：{mask_proxy_url(proxy_now)}（控制台「通道与凭证」页可热改，保存后无需重启）。"
-        )
-    else:
-        print(
-            "🌐 [网络] 未配置出站代理，直连 Google 上游（控制台「通道与凭证」页可配置，或设环境变量 PROXY_URL）。"
-        )
+    try:
+        proxy_now = get_effective_proxy_url()
+        first = mask_proxy_url(proxy_now) if proxy_now and proxy_now != "direct" else "直连"
+        print(f"🌐 [网络] 跟随代理池的请求首选：{first}（代理管理中可热切换）。")
+    except ProxyResolveError as exc:
+        print(f"🌐 [网络] {exc}")
 
     # 多协议代理支持（socks4/vless/vmess/trojan/ss/hysteria2/tuic → 本地 sing-box 转换）：
     # 提前报告 sing-box 可用性，用户填 vless:// 链接而环境缺 sing-box 时

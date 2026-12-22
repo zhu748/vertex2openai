@@ -20,7 +20,7 @@ from model_settings import (
     model_override_lookup_keys as model_override_lookup_keys,
 )
 from proxy_config import parse_proxy_list
-from proxy_pool import route as bound_proxy_route
+from proxy_pool import migration_draft, pool_urls, route as bound_proxy_route, validate_order
 from state_channel_mode import ChannelModeMixin
 from state_credentials import CredentialsMixin
 from state_settings import (
@@ -82,6 +82,35 @@ class AppState(ChannelModeMixin, CredentialsMixin, SettingsMixin, ModelOverrides
         self._model_settings_revision = ModelSettingsRevision()
         # QUA-P2-6：凭证 CRUD 委托给仓库（存储/持久化仍归本类）。
         self._credentials = CredentialsRepository(self)
+
+    def initialize_proxy_pool(self, *, preview=False):
+        """Upgrade the entire routing graph before any background jobs can start."""
+        with self.write_transaction() as commit:
+            state = self.live_state
+            if state.get("proxy_schema_version") == 1:
+                validate_order(state["proxy_pool"], state["proxy_order"])
+                return None
+            if "proxy_schema_version" in state:
+                raise ValueError("不支持的代理配置版本，未改动状态文件。")
+            draft, summary = migration_draft(state, self._credentials)
+            if preview:
+                return summary
+            if state and os.path.isfile(STATE_FILE):
+                # Preserve the original graph for rollback, including when a
+                # previously plaintext installation just enabled encryption.
+                backup = STATE_FILE + ".pre-pool-" + str(time.time_ns())
+                payload = state_crypto.encrypt_state_json(state)
+                with open(backup, "x", encoding="utf-8",
+                          opener=lambda path, flags: os.open(path, flags, 0o600)) as handle:
+                    json.dump(payload, handle, ensure_ascii=False)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            self._state = draft
+            commit()
+        log.info(f"[代理池] 沿用 {summary['existing']} 个节点，新增 {summary['added']} 个，"
+                 f"专属代理转固定 {summary['fixed']} 个，新增共享节点 {summary['shared']} 个，"
+                 f"{summary['following']} 个账号跟随池顺序。")
+        return summary
 
     def _apply_failed_body_setting(self) -> None:
         self.failed_request_bodies.set_enabled(
@@ -386,11 +415,7 @@ app_state = AppState()
 # 出站代理统一读取口（热改支持）。新调用使用账号候选列表 + ProxyChain；
 # 两个单值 getter 保留给客户端池构造和旧调用方读取第一条。
 # ============================================================
-# 全局代理解析缓存（2026-11 O-3）：parse_proxy_list 的正则分段在每请求
-# 路径上花 0.3~2ms 事件循环 CPU，而输入只在控制台保存设置时变化。按
-# 「输入原值」（存储值或环境值）为键做单槽缓存——值相同直接复用，保存
-# 动作或运行期改写 config.PROXY_URL/PROXY_URLS（测试口子）自然换键失效。
-# 返回副本防调用方改写。
+# 仅为启动迁移前的独立调用缓存旧配置。运行时直接读取已提交的节点顺序。
 _PROXY_PARSE_CACHE: tuple[str | tuple[str, ...] | None, tuple[str, ...]] = (None, ())
 
 
@@ -413,13 +438,17 @@ def _cached_parse_proxy_list(stored) -> list:
 
 
 def get_effective_proxy_url() -> str:
-    """Legacy first-entry view of the global list; saved empty means direct."""
+    """Preferred exit for callers that accept a single proxy."""
     proxies = get_effective_proxy_urls()
     return proxies[0] if proxies else ""
 
 
 def get_effective_proxy_urls() -> list[str]:
-    """Ordered global candidates; a saved empty list explicitly restores direct access."""
+    """Enabled pool entries in order. Only an empty pool defaults to direct access."""
+    state = getattr(app_state, "committed_state", {})
+    if "proxy_order" in state:
+        return pool_urls(state)
+    # Read legacy state only before the startup migration.
     stored = app_state.get_raw_stored_setting("proxy_urls", fallback_key="proxy_url")
     if stored is None:
         stored = app_config.PROXY_URLS if app_config.PROXY_URLS is not None else app_config.PROXY_URL
@@ -427,15 +456,12 @@ def get_effective_proxy_urls() -> list[str]:
 
 
 def get_effective_proxy_uris_for_account(record=None) -> list[str]:
-    """Account candidates precede globals. Never add an implicit direct fallback.
-
-    An account with no proxies inherits globals. A sole direct sentinel retains
-    the old force-direct meaning, regardless of the fallback checkbox.
-    """
+    """Use a single published pool snapshot for the lifetime of a chain."""
+    state = getattr(app_state, "committed_state", {})
+    if "proxy_order" in state:
+        return bound_proxy_route(state, record)
+    # Pre-migration compatibility for standalone callers reading old state.
     if isinstance(record, dict):
-        selected = bound_proxy_route(getattr(app_state, "committed_state", {}), record)
-        if selected is not None:
-            return selected or get_effective_proxy_urls() or [""]
         own = parse_proxy_list(record.get("proxies") if "proxies" in record else record.get("proxy", ""))
         if own:
             if own == ["direct"] or not record.get("proxy_fallback", True):
@@ -445,15 +471,7 @@ def get_effective_proxy_uris_for_account(record=None) -> list[str]:
 
 
 def get_effective_proxy_uri_for_key(key_record=None) -> str:
-    """某次请求实际使用的出站代理原始 URI（Key 级优先，全局兑底）。
-
-    优先级：
-      ① Key 记录里的 proxy 字段（http/socks5/vless/vmess/trojan/ss/… 任一 URI）；
-      ② 填 direct/none/直连 → 强制直连（返回空串，全局代理不生效）；
-      ③ 留空 / 无记录 → 跟随全局 get_effective_proxy_url()。
-    返回的仍是原始 URI（未做 sing-box 转换），消费方再交给
-    proxy_resolver.resolve_proxy_uri() 拿到 httpx 可用的 URL。
-    """
+    """首选出口，显式直连用空字符串表示。"""
     value = get_effective_proxy_uris_for_account(key_record)[0]
     return "" if value == "direct" else value
 
