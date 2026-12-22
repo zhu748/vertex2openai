@@ -358,17 +358,56 @@ async function main() {
     );
     const mainPage = await context.newPage();
     await mainPage.goto('/#channel');
+    const picker = mainPage.locator('.pm-dialog[open]');
+    const fixedNode = data.nodes[0].id;
     for (const selector of ['#keys-list', '#cookies-list']) {
       const first = mainPage.locator(selector + ' .pm-quick').first();
-      await first.locator('[data-pm-action=pick]').click();
-      await mainPage.locator('.pm-dialog input[value="' + data.nodes[0].id + '"]').check();
-      await submit(mainPage);
-      await settled(mainPage);
-      await first.getByText(/手动固定/).waitFor();
+      for (const [choice, label] of [
+        ['pool', '默认分配'],
+        ['direct', '强制直连'],
+        [fixedNode, '手动固定']
+      ]) {
+        await first.getByRole('button', { name: '切换代理' }).click();
+        await picker.getByRole('heading', { name: '指定代理' }).waitFor();
+        assert.deepEqual(
+          (
+            await picker.getByRole('radio').evaluateAll((options) => options.map((o) => o.value))
+          ).slice(0, 2),
+          ['pool', 'direct']
+        );
+        await picker.locator('input[value="' + choice + '"]').check();
+        await submit(mainPage);
+        await settled(mainPage);
+        await first.locator('.pm-route').filter({ hasText: label }).waitFor();
+      }
     }
     await mainPage.click('#tab-proxies');
     await mainPage.locator('#panel-proxies .pm-node').first().waitFor();
     await image(mainPage, 'pool-in-console');
+    const fixedRow = mainPage.locator('[data-node="' + fixedNode + '"]');
+    mainPage.once('dialog', (confirmation) => confirmation.accept());
+    await fixedRow.getByRole('button', { name: '停用', exact: true }).click();
+    const resume = fixedRow.getByRole('button', { name: '启用', exact: true });
+    await resume.waitFor();
+    const disabled = await snapshot();
+    assert.equal(disabled.nodes[0].enabled, false);
+    for (const index of [0, 10]) assert.equal(disabled.accounts[index].node, fixedNode);
+    const probePath = '**/api/proxy/test';
+    const probeDisabled = (route) => {
+      assert.equal(route.request().postDataJSON().node_id, fixedNode);
+      return route.fulfill({ json: { ok: true, latency_ms: 42 } });
+    };
+    await context.route(probePath, probeDisabled);
+    try {
+      await mainPage.locator('#pm-target').selectOption('vertex');
+      await fixedRow.getByRole('button', { name: '测速', exact: true }).click();
+      await fixedRow.locator('.pm-measure .pm-ok').filter({ hasText: '42 ms' }).waitFor();
+    } finally {
+      await context.unroute(probePath, probeDisabled);
+    }
+    await resume.click();
+    await fixedRow.getByRole('button', { name: '停用', exact: true }).waitFor();
+    assert.deepEqual(map(await snapshot()), map(disabled));
     await act(mainPage, 'bind').click();
     await mainPage.locator('.pm-dialog .pm-line').first().waitFor();
     await act(mainPage, 'close').click();
@@ -411,7 +450,7 @@ async function main() {
     for (const [ref, id] of Object.entries(switched)) assert.equal(map(saved)[ref], id);
     assert.deepEqual(errors, []);
     console.log(
-      'Dual windows, drafts, switching, deletion guard, probe retry/cancel and mobile layout passed.'
+      'Dual windows, default/direct/fixed choices, disable/probe/enable, drafts and mobile layout passed.'
     );
   } catch (error) {
     console.error(log, errors);

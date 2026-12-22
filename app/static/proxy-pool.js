@@ -17,7 +17,7 @@
   const modes = {
     fixed: '手动固定',
     random: '随机固定',
-    pool: '跟随代理池',
+    pool: '默认分配',
     direct: '强制直连'
   };
   const byRow = new WeakMap();
@@ -86,8 +86,8 @@
   }
   function locationLabel(a) {
     if (!a) return '等待同步';
-    if (a.mode === 'pool') return '跟随代理池 · ' + preferred();
-    if (a.mode === 'direct') return '强制直连';
+    if (a.mode === 'pool') return modes.pool + ' · 首选 ' + preferred();
+    if (a.mode === 'direct') return modes.direct;
     const n = node(a.node);
     return n
       ? modes[a.mode] + ' · ' + n.name + (n.enabled ? '' : ' · 已停用')
@@ -214,7 +214,7 @@
         ? locationLabel(a)
         : rec.proxy_choice
           ? modes[rec.proxy_choice] + ' ' + (node(rec.proxy_node)?.name || '') + ' · 待保存'
-          : '跟随代理池 · 待保存';
+          : modes.pool + ' · 待保存';
       el.innerHTML = `<span class="pm-route">${esc(text)}</span>${key ? resultHTML(key) : ''}<div class="pm-tools">${button('quick-test', '测速', ref, '', !!job || !canUse(a))}${button('pick', '切换代理', ref, '', !state || (!!ref && !a))}</div>`;
     }
   }
@@ -289,7 +289,7 @@
               })
               .join('')
           : '<div class="pm-empty"><h2>尚未添加代理</h2><p>代理池为空，未绑定的账号将直连。</p></div>'
-      }</div><p class="pm-muted">测速只检查目标站连通性。停用节点会暂停绑定账号。</p>`;
+      }</div><p class="pm-muted">停用的节点仍可测速。默认分配会跳过该节点，固定绑定的账号暂停使用，重新启用后恢复。</p>`;
   }
 
   function show(title, content, action, confirmText = '保存') {
@@ -344,21 +344,23 @@
         );
       })
       .join('');
-    const special =
-      radio(
-        'random',
-        '随机固定',
-        mode === 'random' && current
-          ? '保持 ' + (node(current)?.name || '原绑定')
-          : '分配一次，重启保持不变',
-        mode === 'random' && enabled.length > 0,
-        !enabled.length
-      ) +
-      radio('pool', '跟随代理池', '按顺序切换，首选 ' + preferred(), mode === 'pool') +
-      radio('direct', '强制直连', '此账号不使用代理', mode === 'direct');
+    const defaults =
+      radio('pool', modes.pool, '跟随代理池顺序，首选 ' + preferred(), mode === 'pool') +
+      radio('direct', modes.direct, '此账号不使用代理', mode === 'direct');
+    const random = radio(
+      'random',
+      modes.random,
+      mode === 'random' && current
+        ? '保持 ' + (node(current)?.name || '原绑定')
+        : '分配一次，重启保持不变',
+      mode === 'random' && enabled.length > 0,
+      !enabled.length
+    );
     show(
       a ? '切换代理 · ' + label(a) : '新账号代理策略',
-      `<p>${a ? '当前使用 ' + esc(locationLabel(a)) : '随账号列表一起保存'}</p>${options || '<p>代理池中没有已启用节点。</p>'}${special}`,
+      `<p>${a ? '当前使用 ' + esc(locationLabel(a)) : '随账号列表一起保存'}</p>
+      ${defaults}${random}
+      <h3>指定代理</h3>${options || '<p>代理池中还没有节点。</p>'}`,
       async (fields) => {
         const choice = fields.get('mode');
         const value = Object.hasOwn(modes, choice) ? choice : 'fixed';
