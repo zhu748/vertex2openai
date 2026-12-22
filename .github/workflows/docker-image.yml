@@ -43,9 +43,12 @@ jobs:
       - name: Dependency vulnerability audit (app requirements)
         # SEC-P3-7：对应用直传依赖做 pip-audit（含传递依赖）。
         # 出现已知 CVE 即红——这正是目的：把「带洞发版」拦在合并前。
+        # 临时豁免 CVE-2026-137940（Pillow 13.0.0 的 PIL.ImageMath INT32_MIN / -1
+        # 整数溢出，Medium）：仓库未使用 ImageMath，且 PyPI 尚无 13.1.0 修复版；
+        # 待 Pillow 13.1.0+ 发布后升级 app/requirements.txt 并移除本参数。
         run: |
           pip install pip-audit
-          pip-audit -r app/requirements.txt
+          pip-audit -r app/requirements.txt --ignore-vuln CVE-2026-137940
       - name: Offline regression and project checks
         run: python scripts/check_project.py
 
