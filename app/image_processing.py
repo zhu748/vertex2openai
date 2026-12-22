@@ -274,7 +274,7 @@ def _fetch_remote_attachment(url: str, timeout: float, *, images_only: bool) -> 
             if images_only:
                 return _fetch_remote_image_once(url, timeout, resolved, deadline=deadline)
             return _fetch_remote_image_once(url, timeout, resolved, deadline=deadline, images_only=False)
-        return chain.run_sync(fetch)
+        return chain.run_sync(fetch, auto_disable=False)
     except Exception as exc:
         log.warn(f"[媒体处理] 获取远程附件失败：{type(exc).__name__}")
         return None

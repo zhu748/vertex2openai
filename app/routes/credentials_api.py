@@ -113,15 +113,10 @@ async def save_express_keys(body: ExpressKeysBody, request: Request, _auth: bool
         if (isinstance(detected, bool) or not isinstance(detected, (int, float))
                 or detected < 0 or (isinstance(detected, float) and not math.isfinite(detected))):
             return JSONResponse(status_code=400, content={"error": f"第 {idx + 1} 个 Key 的 detected_at 必须是有限的非负时间戳。"})
-        err = _validate_account_proxies(item, f"第 {idx + 1} 个 Key")
+        masked = express_key_probe.mask_key(str(item.get("key", "") or ""))
+        err = _validate_account_proxies(item, f"第 {idx + 1} 个 Key（{masked}）")
         if err:
-            masked = express_key_probe.mask_key(str(item.get("key", "") or ""))
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "error": f"第 {idx + 1} 个 Key（{masked}）的专属代理格式不合法：{err}",
-                },
-            )
+            return JSONResponse(status_code=400, content={"error": err})
     try:
         receipt = await asyncio.to_thread(app_state.set_express_keys, body.keys,
                                           expected_revision=body.revision, with_revision=True)

@@ -282,7 +282,7 @@
                 if (id === 'direct')
                   return `<article class="pm-node"><h2>${i + 1}. 直连</h2><small>按顺序直接连接，不绑定账号</small><div class="pm-tools">${moveButtons(i)}${button('remove-direct', '移除', i, 'pm-danger')}</div></article>`;
                 return `<article class="pm-node" data-node="${esc(n.id)}">
-          <div><div class="pm-tools"><h2>${i + 1}. ${esc(n.name)}</h2><span class="${n.enabled ? 'pm-ok' : 'pm-error'}">${n.enabled ? '启用' : '停用'}</span></div><small>${esc(n.address)}</small></div>
+          <div><div class="pm-tools"><h2>${i + 1}. ${esc(n.name)}</h2><span class="${n.enabled ? 'pm-ok' : 'pm-error'}">${n.enabled ? '启用' : n.auto_disabled ? '自动停用' : '停用'}</span></div><small>${esc(n.address)}${!n.enabled && n.auto_disabled && n.disabled_reason ? ' · ' + esc(n.disabled_reason) : ''}</small></div>
           <div class="pm-measure">${measurements(n)}</div>
           <div class="pm-tools">${moveButtons(i)}${button('test', '测速', n.id, '', !!job)}${button('bind', '绑定账号 · ' + (n.bound || 0), n.id, 'pm-selected')}${button('edit', '编辑', n.id)}${button('enable', n.enabled ? '停用' : '启用', n.id)}${button('delete', '删除', n.id, 'pm-danger')}</div>
           </article>`;
@@ -350,9 +350,11 @@
     const random = radio(
       'random',
       modes.random,
-      mode === 'random' && current
-        ? '保持 ' + (node(current)?.name || '原绑定')
-        : '分配一次，重启保持不变',
+      mode === 'random' && current && node(current)?.enabled
+        ? '保持 ' + node(current).name
+        : mode === 'random' && current
+          ? '原节点已停用，保存后将重新随机分配'
+          : '分配一次，重启保持不变',
       mode === 'random' && enabled.length > 0,
       !enabled.length
     );

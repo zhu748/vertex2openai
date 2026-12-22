@@ -24,9 +24,10 @@ class ProxyResolveError(Exception):
 
     code = 502
 
-    def __init__(self, message, *, retry_new_port=True):
+    def __init__(self, message, *, retry_new_port=True, node_failure=True):
         super().__init__(message)
         self.retry_new_port = retry_new_port
+        self.node_failure = node_failure
 
 
 # ============================================================

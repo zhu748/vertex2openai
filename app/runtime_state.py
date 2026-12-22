@@ -20,7 +20,7 @@ from model_settings import (
     model_override_lookup_keys as model_override_lookup_keys,
 )
 from proxy_config import parse_proxy_list
-from proxy_pool import migration_draft, pool_urls, route as bound_proxy_route, validate_order
+from proxy_pool import migration_draft, pool_urls, route as bound_proxy_route, route_snapshot, validate_order
 from state_channel_mode import ChannelModeMixin
 from state_credentials import CredentialsMixin
 from state_settings import (
@@ -453,6 +453,15 @@ def get_effective_proxy_urls() -> list[str]:
     if stored is None:
         stored = app_config.PROXY_URLS if app_config.PROXY_URLS is not None else app_config.PROXY_URL
     return _cached_parse_proxy_list(stored)
+
+
+def get_effective_proxy_route_for_account(record=None) -> tuple[list[dict], dict | None]:
+    """Return (entries, binding_info) from one immutable published pool snapshot."""
+    state = getattr(app_state, "committed_state", {})
+    if "proxy_order" in state:
+        return route_snapshot(state, record)
+    uris = get_effective_proxy_uris_for_account(record)
+    return [{"uri": uri, "node_id": "", "version": ""} for uri in uris], None
 
 
 def get_effective_proxy_uris_for_account(record=None) -> list[str]:

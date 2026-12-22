@@ -630,16 +630,25 @@ async def _count_exact_input_tokens(request_obj, fastapi_request: Request,
             ProxyChain(record).bind_to_generation(),
             lambda raw, resolved: get_pooled_express_client(record["key"], raw),
         ).prepare()
-        sdk_client = getattr(client_wrapper, "client", None)
-        count_tokens_call = getattr(getattr(sdk_client, "aio", None), "models", None)
-        count_tokens_call = getattr(count_tokens_call, "count_tokens", None)
-        if not callable(count_tokens_call):
-            return None
         config = types.CountTokensConfig(
             system_instruction=system_instruction(request_obj) or None,
             tools=function_tools(request_obj) or None,
         )
-        response = await count_tokens_call(model=model_path, contents=contents, config=config)
+
+        async def call_count(sdk_client):
+            count_tokens_call = getattr(getattr(sdk_client, "aio", None), "models", None)
+            count_tokens_call = getattr(count_tokens_call, "count_tokens", None)
+            if not callable(count_tokens_call):
+                return None
+            return await count_tokens_call(model=model_path, contents=contents, config=config)
+
+        chain = getattr(client_wrapper, "chain", None)
+        if chain is not None:
+            response = await chain.run(lambda raw, _resolved: call_count(get_pooled_express_client(record["key"], raw)))
+        else:
+            response = await call_count(getattr(client_wrapper, "client", None))
+        if response is None:
+            return None
         total = getattr(response, "total_tokens", None)
         if isinstance(total, bool) or not isinstance(total, int) or total < 0:
             return None

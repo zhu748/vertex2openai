@@ -221,8 +221,9 @@ class ExpressSDKUpstream(BaseUpstream):
             )
             if record is None:
                 return None
-            if any(record.get(k) != key_record.get(k) for k in
-                   ("key", "project_id", "proxy_ref")):
+            if (any(record.get(k) != key_record.get(k) for k in
+                    ("key", "project_id", "proxy_ref"))
+                    or client_to_use.chain.stale_for(record)):
                 client_to_use = await client_for(record)
             key_record = record
             express_api_key = record["key"]

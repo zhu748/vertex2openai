@@ -1,16 +1,20 @@
 """Shared proxy nodes and durable per-credential routing decisions.
 
 All mutations run inside the host's state transaction. Reads and dispatch never
-sample a proxy. Only creation of a random binding or a deletion plan may do so.
+sample a proxy. Random sampling runs only when creating a random binding,
+building a deletion plan, or migrating a manually fixed binding whose node
+failed at runtime and was auto-disabled in the pool.
 """
 import copy
 import hashlib
 import json
 import secrets
+import time
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 import config
+from logger import log
 from proxies.protocols import ProxyResolveError, mask_proxy_uri, validate_proxy_uri
 from proxy_config import parse_proxy_list
 from proxy_import import proxy_identity
@@ -48,28 +52,54 @@ def available(host, record):
     return not order or any(key == "direct" or nodes[key]["enabled"] for key in order)
 
 
-def pool_urls(state):
-    """An empty pool allows direct access. A disabled pool does not."""
+def _node_entry(node_id, node):
+    return {"uri": node["uri"], "node_id": node_id, "version": node["version"]}
+
+
+def pool_entries(state):
+    """Enabled pool entries with node identity. An empty pool allows direct access."""
     nodes = state["proxy_pool"]
     order = state["proxy_order"]
-    urls = ["direct" if key == "direct" else nodes[key]["uri"] for key in order
-            if key == "direct" or nodes[key]["enabled"]]
-    if order and not urls:
-        raise ProxyResolveError("代理池没有启用的节点，请在代理管理中启用节点。", retry_new_port=False)
-    return urls
+    entries = [
+        {"uri": "direct", "node_id": "direct", "version": ""}
+        if key == "direct"
+        else _node_entry(key, nodes[key])
+        for key in order
+        if key == "direct" or nodes[key]["enabled"]
+    ]
+    if order and not entries:
+        raise ProxyResolveError(
+            "代理池没有启用的节点，请在代理管理中启用节点。", retry_new_port=False, node_failure=False
+        )
+    return entries
+
+
+def pool_urls(state):
+    """An empty pool allows direct access. A disabled pool does not."""
+    return [entry["uri"] for entry in pool_entries(state)]
+
+
+def route_snapshot(state, record=None):
+    """Resolve one immutable committed snapshot into (entries, binding_info)."""
+    binding = binding_for(state, record) if record else None
+    ref = account_ref(record) if record else ""
+    if not binding or binding["mode"] in ("pool", "global"):
+        entries = pool_entries(state) or [{"uri": "direct", "node_id": "direct", "version": ""}]
+        return entries, ({"ref": ref, "mode": "pool", "node": ""} if record else None)
+    if binding["mode"] == "direct":
+        return [{"uri": "direct", "node_id": "direct", "version": ""}], {"ref": ref, "mode": "direct", "node": ""}
+    node = state["proxy_pool"].get(binding["node"])
+    if not node or not node["enabled"]:
+        raise ProxyResolveError(
+            "账号固定代理已停用或等待分配，请先检查代理管理。", retry_new_port=False, node_failure=False
+        )
+    return [_node_entry(binding["node"], node)], {"ref": ref, "mode": binding["mode"], "node": binding["node"]}
 
 
 def route(state, record=None):
     """Resolve one immutable committed snapshot, including its node order."""
-    binding = binding_for(state, record) if record else None
-    if not binding or binding["mode"] in ("pool", "global"):
-        return pool_urls(state) or ["direct"]
-    if binding["mode"] == "direct":
-        return ["direct"]
-    node = state["proxy_pool"].get(binding["node"])
-    if not node or not node["enabled"]:
-        raise ProxyResolveError("账号固定代理已停用或等待分配，请先检查代理管理。", retry_new_port=False)
-    return [node["uri"]]
+    entries, _ = route_snapshot(state, record)
+    return [entry["uri"] for entry in entries]
 
 
 def _candidates(nodes, exclude=""):
@@ -84,7 +114,7 @@ def _choose(nodes, current, mode, node_id=""):
     if mode == "fixed" and nodes.get(node_id, {}).get("enabled"):
         return {"mode": mode, "node": node_id}
     if mode == "random":
-        if current and current["mode"] == "random" and current["node"]:
+        if current and current["mode"] == "random" and nodes.get(current["node"], {}).get("enabled"):
             return current
         choices = _candidates(nodes)
         if choices:
@@ -276,6 +306,36 @@ def _validated(uri):
     return uri
 
 
+def _clear_auto_disabled(node):
+    node.pop("auto_disabled", None)
+    node.pop("disabled_reason", None)
+    node.pop("disabled_at", None)
+
+
+def _binding_snapshot(state, ref):
+    if not ref:
+        return None
+    cur = state.get("proxy_bindings", {}).get(ref)
+    return {"ref": ref, "mode": cur["mode"], "node": cur["node"]} if cur else {"ref": ref, "mode": "pool", "node": ""}
+
+
+def _next_entries_safe(state, ref):
+    if not ref:
+        return []
+    binding = state.get("proxy_bindings", {}).get(ref)
+    if not binding or binding["mode"] in ("pool", "global"):
+        try:
+            return pool_entries(state)
+        except ProxyResolveError:
+            return []
+    if binding["mode"] == "direct":
+        return [{"uri": "direct", "node_id": "direct", "version": ""}]
+    node = state.get("proxy_pool", {}).get(binding["node"])
+    if not node or not node["enabled"]:
+        return []
+    return [_node_entry(binding["node"], node)]
+
+
 class ProxyPool:
     def __init__(self, host):
         self.host = host
@@ -302,9 +362,20 @@ class ProxyPool:
             accounts.append({"ref": ref, "note": row["note"], "enabled": row["enabled"],
                              "mode": binding["mode"], "node": binding["node"]})
         return {"revision": self._revision(state, records), "order": order,
-                "nodes": [{"id": key, "name": n["name"], "enabled": n["enabled"],
-                           "version": n["version"], "address": mask_proxy_uri(n["uri"])}
-                          for key in order if key != "direct" for n in (nodes[key],)],
+                "nodes": [
+                    {
+                        "id": key,
+                        "name": n["name"],
+                        "enabled": n["enabled"],
+                        "version": n["version"],
+                        "address": mask_proxy_uri(n["uri"]),
+                        **({"auto_disabled": True,
+                            "disabled_reason": n.get("disabled_reason", ""),
+                            "disabled_at": n.get("disabled_at", 0)}
+                           if n.get("auto_disabled") and not n["enabled"] else {}),
+                    }
+                    for key in order if key != "direct" for n in (nodes[key],)
+                ],
                 "accounts": accounts}
 
     def test_uri(self, node_id, ref, revision):
@@ -319,6 +390,98 @@ class ProxyPool:
         if ref not in records:
             raise ValueError("凭证已删除。")
         return route(state, records[ref])[0]
+
+    def disable_failed(self, node_id, expected_version, *, ref="", expected_binding=None, reason=""):
+        """Auto-disable a runtime-unavailable node and migrate bindings bound to it.
+
+        - fixed -> node_id  becomes random -> random enabled node (or "" if none left)
+        - random -> node_id becomes pool (removed from proxy_bindings, follows proxy_order)
+        """
+        unchanged = {"changed": False, "disabled": False, "transitions": [], "next_entries": []}
+        if not node_id or node_id == "direct":
+            return unchanged
+        sanitized_reason = str(reason or "unavailable")[:120]
+        saved = []
+        with self.host.write_transaction(on_saved=saved.append) as commit:
+            current = self.host.live_state
+            if "proxy_order" not in current:
+                return unchanged
+            nodes_now = current.get("proxy_pool", {})
+            node_now = nodes_now.get(node_id)
+            if not node_now:
+                return unchanged
+            if not node_now.get("enabled"):
+                if (
+                    node_now.get("auto_disabled")
+                    and ref
+                    and expected_binding
+                    and expected_binding.get("node") == node_id
+                ):
+                    cur_binding = current.get("proxy_bindings", {}).get(ref)
+                    old_mode = expected_binding.get("mode")
+                    migrated_fixed = (
+                        old_mode == "fixed"
+                        and (not cur_binding or (cur_binding["mode"] == "random" and cur_binding["node"] != node_id))
+                    )
+                    migrated_random = old_mode == "random" and not cur_binding
+                    if migrated_fixed or migrated_random:
+                        return {
+                            "changed": False,
+                            "disabled": False,
+                            "transitions": [],
+                            "next_entries": _next_entries_safe(current, ref),
+                            "next_binding": _binding_snapshot(current, ref),
+                        }
+                return unchanged
+            if not expected_version or node_now.get("version") != expected_version:
+                return unchanged
+            draft = dict(current)
+            nodes = draft["proxy_pool"] = copy.deepcopy(nodes_now)
+            bindings = draft["proxy_bindings"] = dict(current.get("proxy_bindings", {}))
+            node = nodes[node_id]
+            node.update(
+                enabled=False,
+                version=uuid4().hex,
+                auto_disabled=True,
+                disabled_reason=sanitized_reason,
+                disabled_at=int(time.time()),
+            )
+            choices = _candidates(nodes, node_id)
+            transitions = []
+            for acct_ref, binding in list(bindings.items()):
+                if binding.get("node") != node_id:
+                    continue
+                if binding["mode"] == "fixed":
+                    chosen = secrets.choice(choices) if choices else ""
+                    bindings[acct_ref] = {"mode": "random", "node": chosen}
+                    transitions.append((acct_ref, "fixed", "random", chosen))
+                elif binding["mode"] == "random":
+                    bindings.pop(acct_ref, None)
+                    transitions.append((acct_ref, "random", "pool", ""))
+            masked = mask_proxy_uri(node["uri"])
+            current.update(draft)
+            commit()
+        persisted = saved[0] if saved else draft
+        migrated_ref = bool(ref) and any(acct_ref == ref for acct_ref, _, _, _ in transitions)
+        next_entries = _next_entries_safe(persisted, ref) if migrated_ref else []
+        next_binding = _binding_snapshot(persisted, ref) if migrated_ref else None
+        fixed_count = sum(1 for _, old, _, _ in transitions if old == "fixed")
+        random_count = sum(1 for _, old, _, _ in transitions if old == "random")
+        extra = []
+        if fixed_count:
+            suffix = "" if choices else "（无可用节点，已暂停等待分配）"
+            extra.append(f"{fixed_count} 个固定绑定凭证切为随机分配{suffix}")
+        if random_count:
+            extra.append(f"{random_count} 个随机绑定凭证切为跟随代理池顺序")
+        detail = f"；{'，'.join(extra)}" if extra else ""
+        log.warn(f"[代理池] 运行时检测到代理 {masked} 不可用（{sanitized_reason}），已自动停用{detail}。")
+        return {
+            "changed": True,
+            "disabled": True,
+            "transitions": transitions,
+            "next_entries": next_entries,
+            "next_binding": next_binding,
+        }
 
     def change(self, op, body, node_id=""):
         saved = []
@@ -353,6 +516,7 @@ class ProxyPool:
                     node["name"] = body.name.strip()
                 if body.enabled is not None and node["enabled"] != body.enabled:
                     node.update(enabled=body.enabled, version=uuid4().hex)
+                    _clear_auto_disabled(node)
                 if body.text:
                     uris = parse_proxy_list(body.text)
                     if len(uris) != 1:
@@ -362,6 +526,7 @@ class ProxyPool:
                            for key, n in nodes.items() if key != node_id):
                         raise ValueError("此代理已存在。")
                     node.update(uri=uri, version=uuid4().hex)
+                    _clear_auto_disabled(node)
             elif op == "settings":
                 validate_order(nodes, body.order)
                 draft["proxy_order"] = list(body.order)

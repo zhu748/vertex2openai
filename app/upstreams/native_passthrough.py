@@ -539,7 +539,7 @@ async def passthrough_request_impl(fastapi_request: Request, model: str, action:
             # prefetch has exposed any output. Try the same account's next
             # proxy before consuming model retry budget or selecting a Key.
             prefetch_hint = response_retry_after(upstream) if isinstance(e, NativeStreamError) else None
-            if proxy_chain.advance(e, retry_after=prefetch_hint):
+            if await proxy_chain.advance_async(e, retry_after=prefetch_hint):
                 continue
             last_error_status, last_error_body, last_error_headers = _classify_attempt_error(e, upstream)
             if _budget_spent(deadline):

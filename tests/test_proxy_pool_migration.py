@@ -145,16 +145,33 @@ def test_environment_binding_real_requests_hot_switch_and_restart(disk, monkeypa
             assert hits == expected
 
         send(ProxyChain(second), ["A", "B"])
-        send(ProxyChain(second), ["A", "B"])
-        send(ProxyChain(first), ["A"], 502)
+        # 502 auto-disables A and migrates fixed bindings (first, multi) to random(B).
+        snap = pool.snapshot()
+        node_a = next(n for n in snap["nodes"] if n["id"] == a_id)
+        assert not node_a["enabled"] and node_a["auto_disabled"]
+        assert node_a["disabled_reason"] == "HTTP 502"
+        by_ref = {a["ref"]: a for a in snap["accounts"]}
+        assert by_ref[account_ref(first)]["mode"] == "random"
+        assert by_ref[account_ref(first)]["node"] == b_id
+        assert by_ref[account_ref(multi)]["mode"] == "random"
+        assert by_ref[account_ref(multi)]["node"] == b_id
+        send(ProxyChain(second), ["B"])
+        # Re-enabling A clears auto-disable metadata and lets manual bind test snapshot isolation.
+        pool.change("edit", EditNode(revision=pool.snapshot()["revision"], enabled=True), a_id)
+        node_a = next(n for n in pool.snapshot()["nodes"] if n["id"] == a_id)
+        assert node_a["enabled"] and "auto_disabled" not in node_a
+        pool.change("bind", Binding(revision=pool.snapshot()["revision"], refs=[account_ref(first)],
+                                    mode="fixed", node=a_id))
         active = ProxyChain(first)
         pool.change("bind", Binding(revision=pool.snapshot()["revision"], refs=[account_ref(first)],
                                     mode="fixed", node=b_id))
+        # active still holds A (v2), while first was manually rebound to B (not migrated).
         send(active, ["A"], 502)
         send(ProxyChain(first), ["B"])
         state = boot(monkeypatch)
         pool = ProxyPool(state)
         send(ProxyChain(state.get_express_keys()[0]), ["B"])
+        pool.change("edit", EditNode(revision=pool.snapshot()["revision"], enabled=True), a_id)
         pool.change("settings", PoolSettings(revision=pool.snapshot()["revision"], order=[b_id, a_id]))
         send(ProxyChain(second), ["B"])
         pool.change("bind", Binding(revision=pool.snapshot()["revision"], refs=[account_ref(first)],

@@ -351,7 +351,7 @@ class ProxyProcessManager:
             usage.include(self, uri)
         if self._startup_cancelled(uri):
             raise ProxyResolveError(
-                "请求已结束或服务正在退出，已取消代理启动。", retry_new_port=False
+                "请求已结束或服务正在退出，已取消代理启动。", retry_new_port=False, node_failure=False
             )
         cached = self._cached_local_socks5(uri)
         if cached is not None:
@@ -360,7 +360,7 @@ class ProxyProcessManager:
         with self._uri_lock(uri):  # 按 URI 串行：不同代理的启动互不阻塞
             if self._startup_cancelled(uri):
                 raise ProxyResolveError(
-                    "请求已结束或服务正在退出，已取消代理启动。", retry_new_port=False
+                    "请求已结束或服务正在退出，已取消代理启动。", retry_new_port=False, node_failure=False
                 )
             cached = self._cached_local_socks5(uri)
             if cached is not None:
@@ -395,7 +395,7 @@ class ProxyProcessManager:
             if closed:  # Do not hold the shared lock while waiting for a process.
                 self._terminate(inst)
                 raise ProxyResolveError(
-                    "请求已结束或服务正在退出，已取消代理启动。", retry_new_port=False
+                    "请求已结束或服务正在退出，已取消代理启动。", retry_new_port=False, node_failure=False
                 )
             return f"socks5://127.0.0.1:{inst.port}"
 
@@ -404,7 +404,7 @@ class ProxyProcessManager:
         # could hand out a socket whose process the reaper had already removed.
         with self._lock:
             if self._closed:
-                raise ProxyResolveError(f"进程正在退出，{self.engine_name} 已停。")
+                raise ProxyResolveError(f"进程正在退出，{self.engine_name} 已停。", node_failure=False)
             inst = self._instances.get(uri)
             if inst is not None and inst.alive():
                 inst.last_used = time.time()
@@ -649,7 +649,7 @@ class SingboxManager(ProxyProcessManager):
             self._terminate(inst)
             if self._startup_cancelled(uri):
                 raise ProxyResolveError(
-                    "请求已结束或服务正在退出，已取消代理启动。", retry_new_port=False
+                    "请求已结束或服务正在退出，已取消代理启动。", retry_new_port=False, node_failure=False
                 )
             if not alive:
                 detail = f"sing-box 启动后即退出（配置或节点参数大概率有误）。日志尾部：{tail or '（无输出）'}"
@@ -851,6 +851,7 @@ class ProxyBridgeManager(ProxyProcessManager):
                     raise ProxyResolveError(
                         "请求已结束或服务正在退出，已取消代理启动。",
                         retry_new_port=False,
+                        node_failure=False,
                     )
                 # Never forward arbitrary child-process output: custom helpers or
                 # malformed peers could echo credentials in an error message.
@@ -1053,7 +1054,7 @@ async def resolve_proxy_uri_async(uri: Optional[str]) -> str:
         usage.include(manager, value)
     if manager._startup_cancelled(value):
         raise ProxyResolveError(
-            "请求已结束或服务正在退出，已取消代理启动。", retry_new_port=False
+            "请求已结束或服务正在退出，已取消代理启动。", retry_new_port=False, node_failure=False
         )
     cached = manager._cached_local_socks5(value)
     if cached is not None:

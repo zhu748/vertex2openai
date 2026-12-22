@@ -329,6 +329,7 @@ async def fetch_and_parse_models_config() -> ModelCatalog | None:
         client_args["verify"] = app_config.SSL_CERT_FILE
     try:
         chain = ProxyChain()
+        chain.auto_disable = False
     except ProxyResolveError as exc:
         log.warn(f"[模型配置] {exc} 保留当前模型缓存。")
         return None

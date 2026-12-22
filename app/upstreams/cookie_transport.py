@@ -352,11 +352,13 @@ async def cookie_retry_backoff_heartbeats(request: Request, *, retry_after: Opti
 class StreamRequestError(str):
     """保持错误字符串兼容性，并把 HTTP 退避信息带到流式重试层。"""
 
-    def __new__(cls, message: str, retry_after: Optional[str]=None, status_code: Optional[int]=None, *, cause: Optional[BaseException]=None):
+    def __new__(cls, message: str, retry_after: Optional[str]=None, status_code: Optional[int]=None,
+                *, cause: Optional[BaseException]=None, http_status_error: bool=False) -> "StreamRequestError":
         value = super().__new__(cls, message)
         value.retry_after = retry_after
         value.status_code = status_code
         value.cause = cause
+        value.http_status_error = http_status_error
         return value
 
 
@@ -374,19 +376,23 @@ async def _status_error_event(response: Any) -> tuple[str, StreamRequestError]:
     error_msg = error_text[:4000].decode("utf-8", errors="replace")[:1000]
     hint_value = response_retry_after(response)
     if response.status_code == 400 and is_query_signature_error(error_text):
-        return "fatal_error", StreamRequestError(QUERY_SIGNATURE_ERROR, hint_value, 400)
+        return "fatal_error", StreamRequestError(QUERY_SIGNATURE_ERROR, hint_value, 400, http_status_error=True)
     if is_native_tool_error_response(response.status_code, error_text):
-        return "native_tool_unsupported", StreamRequestError(error_msg, hint_value, response.status_code)
+        return "native_tool_unsupported", StreamRequestError(
+            error_msg, hint_value, response.status_code, http_status_error=True
+        )
     if (
         response.status_code in (401, 403)
         or is_cookie_expired_error(error_msg)
         or is_project_error(error_msg)
     ):
         hint = PROJECT_ERROR_HINT if is_project_error(error_msg) else COOKIE_REFRESH_HINT
-        return "cookie_error", StreamRequestError(error_msg + hint, hint_value, response.status_code)
+        return "cookie_error", StreamRequestError(
+            error_msg + hint, hint_value, response.status_code, http_status_error=True
+        )
     is_retryable = is_retryable_status(response.status_code)
     return "retryable_error" if is_retryable else "fatal_error", StreamRequestError(
-        error_msg, hint_value, response.status_code,
+        error_msg, hint_value, response.status_code, http_status_error=True,
     )
 
 
@@ -649,9 +655,12 @@ async def stream_events(
                         # Preserve exception identity. A local parser's 502 is
                         # not an HTTP 502 returned by the selected proxy.
                         cause = getattr(data, "cause", None)
-                        switch_proxy = chain.advance(cause,
+                        switch_proxy = await chain.advance_async(
+                            cause,
                             status=getattr(data, "status_code", None) if cause is None else None,
-                            retry_after=getattr(data, "retry_after", None))
+                            retry_after=getattr(data, "retry_after", None),
+                            disable_on_status=getattr(data, "http_status_error", False),
+                        )
                         if switch_proxy:
                             break
                     # 错误前已缓冲的元数据（finish/usage/safety）先冲刷再报错，
@@ -683,7 +692,7 @@ async def stream_events(
                     yield prefix
                 return
         except FirstReplyTimeout as exc:
-            switch_proxy = not guard.ready and chain is not None and chain.advance(exc)
+            switch_proxy = not guard.ready and chain is not None and await chain.advance_async(exc)
             if not switch_proxy:
                 yield "retryable_error", StreamRequestError(str(exc), status_code=504)
                 return
