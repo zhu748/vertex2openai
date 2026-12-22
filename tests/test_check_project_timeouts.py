@@ -12,7 +12,7 @@ CANARY = ["-m", "pytest", "-q", "tests/test_security_hardening_round.py::Securit
 FULL_SUITE = ["-m", "pytest", "tests/", "-q"]
 
 
-@pytest.mark.parametrize(("timed_out", "seconds"), [(None, None), (CANARY, 10), (FULL_SUITE, 360),
+@pytest.mark.parametrize(("timed_out", "seconds"), [(None, None), (CANARY, 10), (FULL_SUITE, 600),
                                                      (["-m", "ruff"], 120)])
 def test_timeouts_remain_failures_with_diagnostics_and_checks_continue(
     monkeypatch, capsys, timed_out, seconds,
@@ -39,7 +39,7 @@ def test_timeouts_remain_failures_with_diagnostics_and_checks_continue(
     assert calls[0] == (CANARY, 10)
     assert calls[-1] == (["scripts/probe_sdk_channel_profiles.py"], 120)
     assert [(args, limit) for args, limit in calls if limit != 120] == [
-        (CANARY, 10), (FULL_SUITE, 360)
+        (CANARY, 10), (FULL_SUITE, 600)
     ]
     captured = capsys.readouterr()
     if timed_out:
