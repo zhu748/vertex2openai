@@ -334,7 +334,7 @@
       (rec, i) => `
     <div class="key-card" data-i="${i}">
       <div class="key-head">
-        <div class="key-title"><span class="pill pill-accent">Key ${i + 1}</span>${keySrcPill(rec)}${keyProxyPill(rec)}${credentialLabActions(rec.lab_target)}</div>
+        <div class="key-title"><span class="pill pill-accent">Key ${i + 1}</span>${keySrcPill(rec)}${window.proxyPool ? '' : keyProxyPill(rec)}${credentialLabActions(rec.lab_target)}</div>
         <div class="key-actions">
           <label><input type="checkbox" class="k-enabled" ${rec.enabled === false ? '' : 'checked'} aria-label="启用 Key ${i + 1}">启用</label>
           <button type="button" onclick="runAction(this,()=>probeOneKey(${i}))">探测项目</button>
@@ -351,6 +351,7 @@
       ${rec._msg ? `<div class="key-meta ${rec._msg_ok === false ? 'error-message' : ''}" role="status">${esc(rec._msg)}</div>` : ''}
     </div>`
     ).join('');
+    window.proxyPool?.attach(box, KEYS, 'key');
     window.consoleForms?.accounts('key');
     window.renderCredentialUsage?.();
     $('keys-count').textContent = KEYS.length + ' 个';
@@ -442,6 +443,7 @@
         !row.project_id &&
         !row.note &&
         !row.proxies.length &&
+        !row.proxy_choice &&
         row.enabled &&
         row.proxy_fallback
       )
@@ -665,6 +667,7 @@
       updateProxyPill(saved.proxy_urls.length);
       updateProxyDraft();
       window.consoleForms?.saved('proxy');
+      window.proxyPool?.changed();
       toast(
         proxies.length
           ? '✅ 已保存 ' + saved.proxy_urls.length + ' 条代理（按顺序故障切换）'

@@ -1,3 +1,4 @@
+import re
 from typing import Optional
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from credential_config import parse_cookie_records, parse_key_records
@@ -14,6 +15,12 @@ MAX_TIMEOUT_SECONDS = 7200.0
 
 # Valid settings values; checking a label must not initialize the SDK or runtime state.
 EXPRESS_UA_PROFILES = ("sdk", "node", "gcloud", "custom")
+MAX_EXPRESS_BACKUP_LOCATIONS = 8
+_EXPRESS_REGION = re.compile(r"(?:global|[a-z]+(?:-[a-z]+)+[0-9]+)", re.ASCII)
+
+
+def express_location_is_valid(value) -> bool:
+    return isinstance(value, str) and len(value) <= 48 and _EXPRESS_REGION.fullmatch(value) is not None
 
 
 class AppSettings(BaseSettings):
@@ -304,6 +311,8 @@ DEFAULT_SETTINGS = {
     # 钉定失败（项目不匹配/该区域无此模型）会自动退回裸模型名重试一次，见
     # express_endpoint.is_location_pin_failure —— 所以这个默认值不会把任何人变糟。
     "express_location": "global",
+    "express_location_fallback_enabled": False,
+    "express_location_fallbacks": [],
     # ===== 出站代理（网络出口，控制台「通道与凭证」页可热改）=====
     # 初始值取环境变量 PROXY_URL；此后以控制台保存的值为准（持久化到 web_state.json）。
     # 支持：标准 URL（http://user:pass@host:port / socks5://host:port 等），

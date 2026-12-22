@@ -470,8 +470,10 @@ class NativeStatsRetryTests(unittest.TestCase):
         state.update_settings({"express_location": "us-central1"})
         original_settings = runtime_state.app_state.get_committed_settings
 
+        pin_keys = ("express_location", "express_location_fallback_enabled", "express_location_fallbacks")
+
         def committed(*keys):
-            if keys == ("express_location",):
+            if keys == pin_keys:
                 return state.get_committed_settings(*keys)
             return original_settings(*keys)
 
@@ -502,7 +504,7 @@ class NativeStatsRetryTests(unittest.TestCase):
                 release.set()
             first = pending.result(5)
             next_request = self.post(action, **request)
-        self.assertEqual(sum(call.args == ("express_location",) for call in snapshot.call_args_list), 2)
+        self.assertEqual(sum(call.args == pin_keys for call in snapshot.call_args_list), 2)
         self.assertEqual([r.url.path for r in self.requests], [
             f"/v1beta1/projects/{project}/locations/{location}/publishers/google/models/gemini-test:streamGenerateContent"
             for project, location in (("project-0", "us-central1"), ("project-2", "us-central1"),

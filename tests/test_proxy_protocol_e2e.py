@@ -212,7 +212,9 @@ class RealProxyProtocolTests(unittest.IsolatedAsyncioTestCase):
                         if legacy else encode("aes-128-gcm:"+password)+f"@127.0.0.1:{port}"))
         await self.run_case("hy2-userpass", {"type": "hysteria2", "users": [{"password": "alice:p:ss"}], "tls": self.tls},
             lambda port: f"hy2://alice:p%3Ass@127.0.0.1:{port}?insecure=1")
-        await self.run_case("tuic", {"type": "tuic", "users": [{"uuid": uid, "password": "p:ss"}], "tls": self.tls},
+        # The TUIC client defaults to h3. The loopback server must advertise it too.
+        await self.run_case("tuic", {"type": "tuic", "users": [{"uuid": uid, "password": "p:ss"}],
+                                     "tls": {**self.tls, "alpn": ["h3"]}},
             lambda port: f"tuic://{uid}:p%3Ass@127.0.0.1:{port}?insecure=1&congestion_control=bbr")
 
 

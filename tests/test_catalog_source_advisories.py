@@ -76,19 +76,19 @@ class CatalogSourceAdvisories(IsolatedAsyncioTestCase):
             await asyncio.wait_for(loader._refresh_task, 2)
         return response.json()["models"]
 
-    async def test_healthy_mirror_keeps_hourly_cadence_without_spending_primary_wait(self):
+    async def test_healthy_mirror_keeps_refresh_cadence_without_spending_primary_wait(self):
         def respond(url, _):
             if url == PRIMARY and self.now < 7200:
                 return httpx.Response(429, headers={"Retry-After": "7200"})
             return good("gemini-primary" if url == PRIMARY else f"gemini-mirror-{self.now:g}")
         self.reply = respond
         self.assertEqual(await self.read_at(0, refresh=True), CACHED)
-        self.assertEqual(await self.read_at(3599, refresh=False), ["gemini-mirror-0"])
-        self.assertEqual(await self.read_at(3600, refresh=True), ["gemini-mirror-0"])
-        self.assertEqual(await self.read_at(7199, refresh=False), ["gemini-mirror-3600"])
+        self.assertEqual(await self.read_at(59, refresh=False), ["gemini-mirror-0"])
+        self.assertEqual(await self.read_at(7140, refresh=True), ["gemini-mirror-0"])
+        self.assertEqual(await self.read_at(7199, refresh=False), ["gemini-mirror-7140"])
         await self.read_at(7200, refresh=True)
         self.assertEqual((await loader.get_models_config())["models"], ["gemini-primary"])
-        self.assertEqual(self.calls, [(0, PRIMARY, A), (0, MIRROR, A), (3600, MIRROR, A), (7200, PRIMARY, A)])
+        self.assertEqual(self.calls, [(0, PRIMARY, A), (0, MIRROR, A), (7140, MIRROR, A), (7200, PRIMARY, A)])
 
     async def test_all_sources_deferred_keep_stale_reads_single_flight_then_retry_first_due(self):
         entered, release = asyncio.Event(), asyncio.Event()
@@ -127,9 +127,9 @@ class CatalogSourceAdvisories(IsolatedAsyncioTestCase):
         self.assertIsNone(await loader.fetch_and_parse_models_config())  # explicit fetch also skips held sources
         await loader.refresh_models_config_cache()
         self.assertEqual(await self.read_at(900, refresh=True), CACHED)
-        await self.read_at(1199, refresh=False)
-        await self.read_at(1200, refresh=True)
-        self.assertEqual(self.calls, [(0, PRIMARY, A), (0, MIRROR, A), (900, MIRROR, A), (1200, MIRROR, A)])
+        await self.read_at(914, refresh=False)
+        await self.read_at(915, refresh=True)
+        self.assertEqual(self.calls, [(0, PRIMARY, A), (0, MIRROR, A), (900, MIRROR, A), (915, MIRROR, A)])
         self.assertEqual((await loader.get_models_config())["models"], ["gemini-recovered"])
 
     async def test_custom_queries_and_sources_do_not_inherit_each_others_wait(self):
@@ -139,18 +139,18 @@ class CatalogSourceAdvisories(IsolatedAsyncioTestCase):
         loader.app_config.MODELS_CONFIG_URL = CUSTOM
         await self.read_at(0, refresh=True)
         loader.app_config.MODELS_CONFIG_URL = second
-        await self.read_at(299, refresh=False)  # changing sources never shortens the normal cooldown
-        await self.read_at(300, refresh=True)
+        await self.read_at(14, refresh=False)  # changing sources never shortens the normal cooldown
+        await self.read_at(15, refresh=True)
         loader.app_config.MODELS_CONFIG_URL = CUSTOM.replace("operator.invalid", "OPERATOR.INVALID:443") + "#part"
-        await self.read_at(600, refresh=False)
+        await self.read_at(30, refresh=False)
         loader.app_config.MODELS_CONFIG_URL = other
-        await self.read_at(600, refresh=True)
-        self.assertEqual(self.calls, [(0, CUSTOM, A), (300, second, A), (600, other, A)])
+        await self.read_at(30, refresh=True)
+        self.assertEqual(self.calls, [(0, CUSTOM, A), (15, second, A), (30, other, A)])
         self.assertEqual((await loader.get_models_config())["models"], ["gemini-new"])
         await loader.close_models_refresh()
         loader.app_config.MODELS_CONFIG_URL = CUSTOM
-        await self.read_at(600, refresh=True)  # an explicit stop clears even an indefinite advisory
-        self.assertEqual(self.calls[-1], (600, CUSTOM, A))
+        await self.read_at(30, refresh=True)  # an explicit stop clears even an indefinite advisory
+        self.assertEqual(self.calls[-1], (30, CUSTOM, A))
 
     async def test_advised_headers_beat_cleanup_error_without_rotating_exit_or_reading_body(self):
         closing, release = asyncio.Event(), asyncio.Event()
@@ -189,9 +189,9 @@ class CatalogSourceAdvisories(IsolatedAsyncioTestCase):
                 self.reply = lambda *_, code=status, advice=hint: httpx.Response(
                     code, headers={"Retry-After": advice} if advice else {})
                 await self.read_at(0, refresh=True)
-                await self.read_at(299, refresh=False)
-                await self.read_at(300, refresh=True)
-                self.assertEqual(self.calls, [(t, CUSTOM, exit) for t in (0, 300) for exit in exits])
+                await self.read_at(14, refresh=False)
+                await self.read_at(15, refresh=True)
+                self.assertEqual(self.calls, [(t, CUSTOM, exit) for t in (0, 15) for exit in exits])
 
     async def test_short_wait_cannot_shorten_normal_cadence_and_200_hint_cannot_extend_it(self):
         def respond(*_):
@@ -202,11 +202,11 @@ class CatalogSourceAdvisories(IsolatedAsyncioTestCase):
         self.reply = respond
         await self.read_at(0, refresh=True)
         await self.read_at(1, refresh=False)
-        await self.read_at(299, refresh=False)
-        await self.read_at(300, refresh=True)
-        self.assertEqual(await self.read_at(3899, refresh=False), ["gemini-ready"])
-        await self.read_at(3900, refresh=True)
-        self.assertEqual(self.calls, [(0, CUSTOM, A), (300, CUSTOM, A), (3900, CUSTOM, A)])
+        await self.read_at(14, refresh=False)
+        await self.read_at(15, refresh=True)
+        self.assertEqual(await self.read_at(74, refresh=False), ["gemini-ready"])
+        await self.read_at(75, refresh=True)
+        self.assertEqual(self.calls, [(0, CUSTOM, A), (15, CUSTOM, A), (75, CUSTOM, A)])
 
     async def test_shutdown_while_cleanup_replaces_cancellation_does_not_contact_a_mirror(self):
         closing = asyncio.Event()

@@ -19,7 +19,7 @@ import config as app_config
 import model_capabilities as mc
 from anti_truncation import TextTransport, buffered_sse, supports_argument_stream
 from anti_truncation_tag_stop import STOP_USAGE_WAIT_SECONDS
-from express_endpoint import is_location_pin_failure
+from express_endpoint import available_express_model_path, is_location_pin_failure
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from first_reply import (
     FirstReplyGuard,
@@ -84,6 +84,7 @@ from tool_stream import ToolStreamAssembler
 from streaming import DONE_FRAME, HEARTBEAT_FRAME, MAX_ERROR_MESSAGE_CHARS
 from streaming import disconnected as _request_disconnected
 from upstream_errors import (
+    adapt_thinking_config,
     create_openai_error_response,
     error_status,
     extract_upstream_error,
@@ -236,6 +237,7 @@ async def _select_sdk_retry_target(
     fallback_model: Optional[str],
     failed_pin_paths: set,
     pin_route_identity: Optional[Callable[[], object]] = None,
+    backup_locations: tuple[str, ...] = (),
 ) -> tuple[Any, str, str | None] | None:
     """Select another route and skip a pin that already failed for that credential."""
     target = _call_retry_factory(retry_target_factory, last_error)
@@ -246,12 +248,11 @@ async def _select_sdk_retry_target(
     new_client, new_model, new_fallback = target
     if pin_route_identity is None and new_client is client and model == fallback_model == new_fallback:
         new_model = model
-    if (
-        new_fallback
-        and new_model != new_fallback
-        and _failed_pin_key(new_model, pin_route_identity) in failed_pin_paths
-    ):
-        new_model = new_fallback
+    if new_fallback:
+        new_model = available_express_model_path(
+            new_model, new_fallback, backup_locations,
+            lambda path: _failed_pin_key(path, pin_route_identity) in failed_pin_paths,
+        )
     return new_client, new_model, new_fallback
 
 
@@ -641,6 +642,7 @@ class SDKGeneration:
     credential_describer: Optional[Callable[[], str]]
     signature_replay: Optional[SDKSignatureReplay] = None
     pin_route_identity: Optional[Callable[[], object]] = None
+    backup_locations: tuple[str, ...] = ()
     warned_credentials: set = field(default_factory=set)
     # Different keys may share a project; each key can also have a new SDK facade.
     failed_pin_paths: set = field(default_factory=set)
@@ -720,7 +722,7 @@ class SDKGeneration:
             return True
         target = await _select_sdk_retry_target(
             self.retry_target_factory, error, self.current_client, self.model_to_call, self.fallback_model,
-            self.failed_pin_paths, self.pin_route_identity,
+            self.failed_pin_paths, self.pin_route_identity, self.backup_locations,
         )
         if target is None:
             return False
@@ -732,7 +734,29 @@ class SDKGeneration:
         if not fallback or self.model_to_call == fallback or not _can_immediately_unpin(error):
             return False
         self.failed_pin_paths.add(_failed_pin_key(self.model_to_call, self.pin_route_identity))
-        self.model_to_call, self.current_client = _pin_failure_fallback(fallback, error, self.fallback_client)
+        # Billing and permission failures retain the existing bare-path fallback.
+        backups = self.backup_locations if error_status(error) == 404 else ()
+        next_path = available_express_model_path(
+            self.model_to_call, fallback, backups,
+            lambda path: _failed_pin_key(path, self.pin_route_identity) in self.failed_pin_paths,
+        )
+        if next_path != fallback:
+            self.model_to_call = next_path
+            log.info(f"[上游端点] 模型在当前区域不可用，改用 {next_path} 重试。")
+        else:
+            self.model_to_call, self.current_client = _pin_failure_fallback(fallback, error, self.fallback_client)
+        return True
+
+    def retry_with_supported_thinking(self, error: Exception) -> bool:
+        if response_requests_delay(getattr(error, "response", None)):
+            return False
+        updated = adapt_thinking_config(self.gen_config_dict, error_status(error), str(error))
+        if updated is None:
+            return False
+        self.gen_config_dict = updated
+        thinking = updated.get("thinking_config") or {}
+        track_configure(thinking_level=thinking.get("thinking_level"), include_thoughts=thinking.get("include_thoughts"))
+        log.info("[上游思考] Express 拒绝当前思考配置，调整该请求后重试。")
         return True
 
     async def _fake_stream_frames(self) -> AsyncIterator[str]:
@@ -741,8 +765,6 @@ class SDKGeneration:
         )
         fake_stream_started = time.monotonic()
         warned_credentials: set = set()
-        # Remember only pins rejected for this selected route within this request.
-        failed_pin_paths: set = set()
 
         # P1-6：不再使用 tenacity 的硬编码 20 次，改为与真流式/非流式一致的手写退避，
         # 读取控制台的 retry_max / retry_backoff_seconds / retry_jitter_seconds
@@ -775,7 +797,7 @@ class SDKGeneration:
                     if self.retry_target_factory:
                         target = await _select_sdk_retry_target(
                             self.retry_target_factory, last_error, self.current_client, self.model_to_call,
-                            self.fallback_model, failed_pin_paths, self.pin_route_identity,
+                            self.fallback_model, self.failed_pin_paths, self.pin_route_identity, self.backup_locations,
                         )
                         if target is None:
                             raise last_error or RuntimeError("没有可用的 Express API Key。")
@@ -820,20 +842,7 @@ class SDKGeneration:
                     raise
                 except Exception as e_call:
                     last_error = e_call
-                    if (
-                        self.fallback_model
-                        and self.model_to_call != self.fallback_model
-                        and _can_immediately_unpin(e_call)
-                    ):
-                        # REQ-P1-1：记录失败路径，重选到同一把 Key 时上方
-                        # retry_pending 分支会直接改用裸模型名，避免重复白烧。
-                        failed_pin_paths.add(_failed_pin_key(self.model_to_call, self.pin_route_identity))
-                        self.model_to_call = self.fallback_model
-                        if self.fallback_client_factory:
-                            self.current_client = self.fallback_client_factory()
-                        print(
-                            f"↩️ [上游端点] 假流式钉定失败，退回裸模型名 {self.fallback_model} 重试。"
-                        )
+                    if self.retry_with_supported_thinking(e_call) or self.retry_without_pin(e_call):
                         continue
                     # 坏凭证（鉴权失效/欠费）：告警 + 隔离 + 立即切换下一把 Key，
                     # 同一把凭证重试只会得到相同结果（对齐上游坏凭证隔离体系）。
@@ -1026,7 +1035,8 @@ class SDKGeneration:
                 # location 钉定路径不对 → 退回裸模型名再试一次（仅在还没输出内容时）。
                 # REQ-P1-1：记录失败路径；重选到同一把 Key 时 select_retry_target
                 # 会直接用裸模型名，不会再次走到这里。
-                if not has_yielded and self.retry_without_pin(e_stream_call):
+                if not has_yielded and (self.retry_with_supported_thinking(e_stream_call)
+                                        or self.retry_without_pin(e_stream_call)):
                     continue
 
                 # 关键修复：只有在“尚未向客户端输出任何内容”时才重试；
@@ -1509,7 +1519,7 @@ class SDKGeneration:
                     400, str(exc), "invalid_request_error"))
             except Exception as e_call:
                 last_error = e_call
-                if self.retry_without_pin(e_call):
+                if self.retry_with_supported_thinking(e_call) or self.retry_without_pin(e_call):
                     continue
                 # 坏凭证（鉴权失效/欠费）：告警 + 隔离 + 立即切换下一把 Key
                 bad_credential = _warn_bad_credential(
@@ -1669,6 +1679,7 @@ async def execute_gemini_call(
     bind_signature_replay: bool = False,
     *,
     pin_route_identity: Optional[Callable[[], object]] = None,
+    backup_locations: tuple[str, ...] = (),
 ) -> Response:
     """Prepare the prompt once, then delegate delivery to a request-local context."""
     replay = SDKSignatureReplay() if bind_signature_replay else None
@@ -1705,5 +1716,6 @@ async def execute_gemini_call(
         credential_describer=credential_describer,
         signature_replay=replay,
         pin_route_identity=pin_route_identity,
+        backup_locations=backup_locations,
     )
     return await generation.response()

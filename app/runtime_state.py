@@ -20,6 +20,7 @@ from model_settings import (
     model_override_lookup_keys as model_override_lookup_keys,
 )
 from proxy_config import parse_proxy_list
+from proxy_pool import route as bound_proxy_route
 from state_channel_mode import ChannelModeMixin
 from state_credentials import CredentialsMixin
 from state_settings import (
@@ -432,6 +433,9 @@ def get_effective_proxy_uris_for_account(record=None) -> list[str]:
     the old force-direct meaning, regardless of the fallback checkbox.
     """
     if isinstance(record, dict):
+        selected = bound_proxy_route(getattr(app_state, "committed_state", {}), record)
+        if selected is not None:
+            return selected or get_effective_proxy_urls() or [""]
         own = parse_proxy_list(record.get("proxies") if "proxies" in record else record.get("proxy", ""))
         if own:
             if own == ["direct"] or not record.get("proxy_fallback", True):

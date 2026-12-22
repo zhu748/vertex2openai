@@ -85,8 +85,10 @@ from upstreams.cookie_response import (
 from upstreams.cookie_transport import (
     QUERY_SIGNATURE_ERROR,
     api_error_details,
+    cookie_body_with_supported_thinking,
     cookie_retry_backoff,
     cookie_retry_backoff_heartbeats,
+    copy_cookie_thinking_config,
     is_native_tool_error_response,
     is_native_tool_rejection,
     is_query_signature_error,
@@ -1470,6 +1472,7 @@ async def _collect_with_tool_fallback(
     Successful model data is parsed exactly once. A retry without tools requires
     an actual provider rejection before any output, never words in user/tool data.
     """
+    thinking_adjusted = False
     while True:
         response = await _post_whole_response(gen.base_model_name, gen.client_kwargs, headers, body)
         if response.status_code == 200:
@@ -1485,13 +1488,24 @@ async def _collect_with_tool_fallback(
             del text
             if st.api_error is not None:
                 st.api_error_hint = hint
-            if (fallback_body is None or not st.tool_rejection or retry_after_seconds(st.api_error_hint) or st.part_order
-                    or st.partial_response_call or st.partial_projection or st.got_thought or st.message_extra or st.finish_raw or st.blocked_msg):
+            has_output = (st.part_order or st.partial_response_call or st.partial_projection or st.got_thought
+                          or st.message_extra or st.finish_raw or st.blocked_msg or st.full_text)
+            if not has_output and st.api_error and (adjusted := cookie_body_with_supported_thinking(
+                    body, st.api_error_status, st.api_error, hint)):
+                body, thinking_adjusted = adjusted, True
+                continue
+            if (fallback_body is None or not st.tool_rejection or retry_after_seconds(st.api_error_hint)
+                    or has_output):
                 return None, st, decoder
+        elif response.status_code == 400 and (adjusted := cookie_body_with_supported_thinking(
+                body, response.status_code, response.text[:4000], response_retry_after(response))):
+            body, thinking_adjusted = adjusted, True
+            continue
         elif (fallback_body is None or response_requests_delay(response)
               or not is_native_tool_error_response(response.status_code, response.text)):
             return response, None, None
-        body = await fallback_body()
+        fallback = await fallback_body()
+        body = copy_cookie_thinking_config(fallback, body) if thinking_adjusted else fallback
         fallback_body = None  # the cache also latches this shape for transient retries
         log.warn("[Studio] 当前模型/协议拒绝原生函数 Schema；本次及后续重试固定降级为文本工具观测。")
 

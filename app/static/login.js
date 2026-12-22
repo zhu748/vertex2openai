@@ -58,7 +58,7 @@
         d = await r.json();
       } catch (e) {}
       if (r.ok && d.ok) {
-        location.href = '/';
+        location.href = location.pathname === '/proxies' ? '/proxies' : '/';
         return false;
       }
       err.textContent = d.error

@@ -69,6 +69,12 @@ def _check_setting_value(key: str, v) -> str | None:
     """校验单个设置值；返回错误消息或 None（合法）。"""
     if isinstance(v, float) and not math.isfinite(v):
         return f"{key} 必须是有限数字。"
+    if key == "express_location_fallbacks":
+        limit = config.MAX_EXPRESS_BACKUP_LOCATIONS
+        if (not isinstance(v, list) or len(v) > limit
+                or not all(config.express_location_is_valid(value) for value in v) or len(set(v)) != len(v)):
+            return f"备用区域必须是最多 {limit} 个互不重复的有效区域名，例如 us-central1。"
+        return None
     enum = _SETTING_ENUMS.get(key)
     if enum is not None:
         if not (isinstance(v, str) and v in enum):

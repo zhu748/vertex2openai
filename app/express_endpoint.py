@@ -2,8 +2,31 @@
 
 from typing import Any
 
+from config import MAX_EXPRESS_BACKUP_LOCATIONS, express_location_is_valid
 from runtime_state import app_state
 from logger import log
+
+def express_backup_locations(settings: dict) -> tuple[str, ...]:
+    values = settings.get("express_location_fallbacks")
+    if not settings.get("express_location_fallback_enabled") or not isinstance(values, list):
+        return ()
+    return tuple(dict.fromkeys(value for value in values[:MAX_EXPRESS_BACKUP_LOCATIONS]
+                               if express_location_is_valid(value)))
+
+
+def available_express_model_path(path: str, bare: str, backups: tuple[str, ...], rejected) -> str:
+    """Choose the first untried path for the same project and credential."""
+    if path == bare or not rejected(path):
+        return path
+    before, marker, suffix = path.partition("/locations/")
+    _, slash, resource = suffix.partition("/")
+    if marker and slash:
+        for region in backups:
+            replacement = f"{before}{marker}{region}/{resource}"
+            if not rejected(replacement):
+                return replacement
+    return bare
+
 
 
 def resolve_express_model_path(base_model_name: str, settings: dict, key_project_id: str = "") -> str:

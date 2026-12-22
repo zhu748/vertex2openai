@@ -466,43 +466,54 @@ async function main() {
 
     const fixtureRecord = (id, model, group, finish_reason, code=200) =>
       ({id,model,group,finish_reason,code,trace_id:fakeTrace,total_time:1});
-    await page.route('**/api/records',route=>route.fulfill({json:{
-      version:99999, total:54, ok_count:52, err_count:1,
-      records:[
+    const recordPath = /\/api\/records\?/;
+    const fixtureRecords = [
         fixtureRecord(54,'fixture-success','ok','stop'),
         fixtureRecord(53,'fixture-trunc','ok','length'),
         fixtureRecord(52,'fixture-failure','err','',502),
         fixtureRecord(51,'fixture-cancel','cancel','',499),
         ...Array.from({length:50},(_,i)=>fixtureRecord(50-i,'other-'+i,'ok','stop'))
-      ]
-    }}));
+    ];
+    await page.route(recordPath,route=>{
+      const q = new URL(route.request().url()).searchParams;
+      const group = q.get('group');
+      const term = q.get('search') || '';
+      const model = q.get('model');
+      const filtered = fixtureRecords.filter(row =>
+        (!group || group === 'all' || row.group === group) &&
+        (!model || row.model === model) && `${row.model} ${row.trace_id}`.includes(term));
+      return route.fulfill({json:{
+        version:99999, total:54, ok_count:52, err_count:1, filtered_total:filtered.length,
+        records:filtered.slice(0,Number(q.get('limit'))), models:fixtureRecords.map(row=>row.model)
+      }});
+    });
     await openTab('logs');
     await page.click('#logsSubRecBtn');
     await page.waitForFunction(() => document.querySelectorAll('#recordList .record-item').length === 50);
     const record = (model) => page.locator('#recordList .record-item').filter({hasText:model});
-    assert.match(await record('fixture-success').locator('.pill.success').textContent(), /STOP/);
+    assert.match(await record('fixture-success').locator('.pill.success').textContent(), /成功/);
     assert.match(await record('fixture-trunc').locator('.pill.warning').textContent(), /截断/);
     assert.match(await record('fixture-failure').locator('.pill.danger').textContent(), /502/);
     assert.match(await record('fixture-cancel').textContent(), /已取消/);
     await page.click('#recordMore');
-    assert.equal(await page.locator('#recordList .record-item').count(), 54);
+    await page.waitForFunction(() => document.querySelectorAll('#recordList .record-item').length === 54);
     await page.fill('#recordSearch','fixture-success');
-    assert.equal(await page.locator('#recordList .record-item').count(), 1);
+    await page.waitForFunction(() => document.querySelectorAll('#recordList .record-item').length === 1);
     await record('fixture-success').locator('summary').click();
     assert.equal(await record('fixture-success').getByRole('button',{name:'打开请求诊断'}).getAttribute('data-request'),fakeTrace);
     await page.click('#fltRecErr');
     assert.equal(await page.inputValue('#recordSearch'), 'fixture-success');
-    assert.equal(await page.locator('#recordList .record-item').count(), 0);
+    await page.waitForFunction(() => document.querySelectorAll('#recordList .record-item').length === 0);
     const showAll = page.getByRole('button', {name:'显示全部记录'});
     await showAll.focus();
     await showAll.press('Enter');
     assert.equal(await page.inputValue('#recordSearch'), '');
     assert.equal(await page.getAttribute('#fltRecAll', 'aria-pressed'), 'true');
     assert.equal(await page.evaluate(() => document.activeElement.id), 'recordSearch');
-    assert.equal(await page.locator('#recordList .record-item').count(), 50);
+    await page.waitForFunction(() => document.querySelectorAll('#recordList .record-item').length === 50);
     await page.click('#recordMore');
-    assert.equal(await page.locator('#recordList .record-item').count(), 54);
-    await page.unroute('**/api/records');
+    await page.waitForFunction(() => document.querySelectorAll('#recordList .record-item').length === 54);
+    await page.unroute(recordPath);
     await openTab('overview');
     check('调用摘要兼容旧状态格式，支持分页加载、搜索与请求详情跳转');
 

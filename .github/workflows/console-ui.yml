@@ -65,6 +65,10 @@ jobs:
         run: npm run test:browser
         env:
           UI_SCREENSHOT_DIR: artifacts/console-ui
+      - name: Proxy bindings across restarts and windows
+        run: npm run test:proxy-pool
+        env:
+          UI_SCREENSHOT_DIR: artifacts/console-ui
       - name: Save screenshots
         if: always()
         uses: actions/upload-artifact@v4

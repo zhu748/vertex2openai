@@ -57,7 +57,7 @@ from json_stream import MAX_JSON_OBJECT_BYTES, JsonObjects
 from http_io import (MAX_UPSTREAM_ERROR_BYTES, buffer_upstream_response, close_httpx_response as _close_upstream,
                      read_upstream_bytes, send_owned_httpx)
 from runtime_state import app_state
-from express_endpoint import is_location_pin_failure
+from express_endpoint import available_express_model_path, express_backup_locations, is_location_pin_failure
 from express_fingerprint import build_direct_headers
 from client_pool import passthrough_client_pool
 from proxy_resolver import ProxyResolveError, resolve_proxy_uri
@@ -436,7 +436,9 @@ async def passthrough_request_impl(fastapi_request: Request, model: str, action:
     budget = _RetryBudget()
     # Pin the committed location once across retries. Path resolution uses
     # only this setting from the snapshot and still selects each Key's project.
-    base_settings = app_state.get_committed_settings("express_location")
+    base_settings = app_state.get_committed_settings(
+        "express_location", "express_location_fallback_enabled", "express_location_fallbacks")
+    backup_locations = express_backup_locations(base_settings)
     record = None
     previous_key = None
     pin_fallback_used = False
@@ -496,9 +498,8 @@ async def passthrough_request_impl(fastapi_request: Request, model: str, action:
                                                      settings=base_settings)
             # Rotation can revisit a rejected pin, or select the same Key with
             # a newly committed project. Only an exact match can skip the pin.
-            if (express_key, model_path) in failed_pins:
-                model_path = model
-                pin_fallback_used = True
+            model_path = available_express_model_path(
+                model_path, model, backup_locations, lambda path, key=express_key: (key, path) in failed_pins)
 
         # Count a retained key retry only after preparation and path resolution
         # are both done, at the check immediately before dispatch.
@@ -621,18 +622,15 @@ async def passthrough_request_impl(fastapi_request: Request, model: str, action:
             compatibility_payload = patched
             continue
 
-        # 钉定路径失败 → 退回裸模型名再试一次（不占 Key 轮换预算）
+        # 404 can move to a configured backup on the same key. Other pin
+        # failures go directly to the existing bare-path fallback.
         if (compatibility_payload is None and not pin_fallback_used and model_path != model
                 and _looks_like_pin_failure(status, body) and not response_requests_delay(upstream)):
             failed_pins.add((express_key, model_path))
-            pin_fallback_used = True
+            pin_fallback_used = status != 404 or not backup_locations
             last_error_status, last_error_body = status, body
             last_error_headers = headers
-            log.info(f"[Gemini 透传] 钉定路径调用失败（HTTP {status}："
-                  f"{body[:120].decode('utf-8', 'ignore')}），"
-                  f"已退回裸模型名 {model} 重试一次。如持续出现，请确认「通道与凭证」里"
-                  f"该 Key 的 Project ID 正确且已开启计费，或把「标准模式 location」"
-                  f"设为“默认（后端自选）”。")
+            log.info(f"[Gemini 透传] 钉定路径调用失败（HTTP {status}），将以备用区域或默认路由重试。")
             continue
 
         # 原样透传（保留上游真实状态码与 body）

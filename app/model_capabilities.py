@@ -210,14 +210,13 @@ def supports_transport(model: str) -> bool:
             and not re.search(r"audio|tts|live|embed|video|robotics", name, re.I))
 
 
+_THINK_SUFFIX = re.compile(r"-think-(minimal|low|medium|high|xhigh|off|none)$", re.I)
+
+
 def strip_known_suffixes(name: str) -> str:
     """去掉抗截断 / -search / 分辨率 / 思考档位别名，得到判断家族用的基础名。"""
     n, _ = split_model_alias(name.lower())
-    for suf in ("-search", "-1k", "-2k", "-4k", "-512"):
-        if n.endswith(suf):
-            n = n[: -len(suf)]
-    n = re.sub(r"-think-(minimal|low|medium|high|xhigh|off|none)$", "", n)
-    return n
+    return re.sub(r"(?:-search|-1k|-2k|-4k|-512|-think-(?:minimal|low|medium|high|xhigh|off|none))+$", "", n)
 
 
 def _temp_deprecated(name: str) -> bool:
@@ -496,7 +495,12 @@ def resolve_thinking(model_name: str, request: Any, settings: Dict[str, Any],
     suppress = bool(mode == "off" or (prefill_active and settings.get("prefill_suppress_thinking", True)))
     ignore_client = bool(suppress or mode == "console")
 
-    req_effort = None if ignore_client else _effort(request)
+    requested_model, _ = split_model_alias(getattr(request, "model", "") or model_name)
+    inline = _THINK_SUFFIX.search(re.sub(r"(?:-search|-1k|-2k|-4k|-512)+$", "", requested_model,
+                                         flags=re.I))
+    inline_effort = norm_effort(inline[1]) if inline else None
+    req_effort = None if ignore_client else (_effort(request) or inline_effort)
+    suppress = suppress or (not ignore_client and inline_effort == "off" and req_effort == "off")
     include_thoughts = not suppress and not getattr(request, "_claude_disable_thinking", False)
 
     if prof["thinking_kind"] == "level":
@@ -615,6 +619,9 @@ def strip_image_and_search_suffixes(name: str) -> tuple[str, bool]:
             name = name[: -len("-search")]
             is_search = True
             continue
+        if (thinking := _THINK_SUFFIX.search(name)) and thinking.start() > 0:
+            name = name[:thinking.start()]
+            continue
         stripped = image_resolution_suffix(name)[0]
         if stripped != name:
             name = stripped
@@ -624,8 +631,8 @@ def strip_image_and_search_suffixes(name: str) -> tuple[str, bool]:
 
 def translated_model_and_search(name: str) -> tuple[str, bool]:
     """Translated routes consume a literal final -search even when no model precedes it."""
-    base, search = strip_image_and_search_suffixes(name.removesuffix("-search"))
-    return base, search or name.endswith("-search")
+    base, search = strip_image_and_search_suffixes(name)
+    return ("", True) if name == "-search" else (base, search)
 
 
 # 档位阶梯（与 resolve_image_size 的回退阶梯同序）：目录变体按 512→4K 排列。

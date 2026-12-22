@@ -36,7 +36,7 @@ from retry_policy import (
     wait_for_retry,
 )
 from streaming import HEARTBEAT_FRAME
-from upstream_errors import extract_upstream_error
+from upstream_errors import adapt_thinking_config, extract_upstream_error
 from upstreams.cookie_response import (
     BODY_EVENT_TYPES,
     RawSampler,
@@ -529,6 +529,29 @@ async def _execute_stream_request_generator_once(
         )
 
 
+def cookie_body_with_supported_thinking(body: dict, status: int | None, detail: str,
+                                       retry_after: str | None = None) -> dict | None:
+    if status != 400 or retry_after_seconds(retry_after):
+        return None
+    variables = body.get("variables", {})
+    updated = adapt_thinking_config(variables.get("generationConfig", {}), status, detail,
+                                    config_key="thinkingConfig", level_key="thinkingLevel")
+    if updated is None:
+        return None
+    log.info("[上游思考] Studio 拒绝当前思考配置，调整该请求后重试。")
+    return {**body, "variables": {**variables, "generationConfig": updated}}
+
+
+def copy_cookie_thinking_config(target: dict, source: dict) -> dict:
+    variables = target["variables"]
+    config = dict(variables["generationConfig"])
+    adjusted = source["variables"]["generationConfig"]
+    config.pop("thinkingConfig", None)
+    if "thinkingConfig" in adjusted:
+        config["thinkingConfig"] = adjusted["thinkingConfig"]
+    return {**target, "variables": {**variables, "generationConfig": config}}
+
+
 async def _execute_stream_request_generator_raw(
     client: Any,
     headers: dict,
@@ -539,18 +562,28 @@ async def _execute_stream_request_generator_raw(
     preserve_parts: bool = False,
     strip_thoughts: bool = False,
 ) -> AsyncGenerator[tuple[str, Any], None]:
-    """Execute native tools, lazily degrading after one clear protocol rejection."""
+    """Only adjust a translated request when the provider rejects it before output."""
+    thinking_adjusted = False
     while True:
         events = _execute_stream_request_generator_once(
             client, headers, body, sampler, preserve_parts=preserve_parts, strip_thoughts=strip_thoughts
         )
+        replacement = None
+        emitted = False
         try:
             async for status, data in events:
+                if not preserve_parts and not emitted and status == "fatal_error":
+                    replacement = cookie_body_with_supported_thinking(
+                        body, getattr(data, "status_code", None), str(data), getattr(data, "retry_after", None))
+                    if replacement is not None:
+                        thinking_adjusted = True
+                        break
                 if status != "native_tool_unsupported":
+                    emitted = True
                     yield status, data
                     del data
                     continue
-                if fallback_body is None or retry_after_seconds(getattr(data, "retry_after", None)):
+                if emitted or fallback_body is None or retry_after_seconds(getattr(data, "retry_after", None)):
                     yield "fatal_error", data
                     return
                 break
@@ -558,27 +591,19 @@ async def _execute_stream_request_generator_raw(
                 return
         finally:
             await events.aclose()
-        break
-
-    # 先归还被拒请求的连接，再构造/启动替代请求。
-    # 降级状态由调用方提供的 fallback_body 回调锁定，传输层只执行替代请求。
-    await check_private_retry()
-    resolved_fallback = fallback_body() if callable(fallback_body) else fallback_body
-    if hasattr(resolved_fallback, "__await__"):
-        resolved_fallback = await resolved_fallback
+        # Release the rejected response before building or sending the next request.
         await check_private_retry()
-    log.warn(
-        "⚠️ [Studio] 当前模型/协议拒绝原生工具字段；本次及后续重试固定降级为文本工具观测，图片保留为视觉输入。"
-    )
-    events = _execute_stream_request_generator_once(
-        client, headers, resolved_fallback, sampler, preserve_parts=preserve_parts, strip_thoughts=strip_thoughts
-    )
-    try:
-        async for fallback_status, fallback_data in events:
-            yield ("fatal_error" if fallback_status == "native_tool_unsupported" else fallback_status), fallback_data
-            del fallback_data
-    finally:
-        await events.aclose()
+        if replacement is not None:
+            body = replacement
+            continue
+        fallback = fallback_body() if callable(fallback_body) else fallback_body
+        if hasattr(fallback, "__await__"):
+            fallback = await fallback
+            await check_private_retry()
+        if thinking_adjusted:
+            fallback = copy_cookie_thinking_config(fallback, body)
+        body, fallback_body = fallback, None
+        log.warn("[Studio] 当前模型拒绝原生工具字段，降级为文本工具观测。")
 
 
 async def stream_events(

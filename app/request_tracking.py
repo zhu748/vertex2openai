@@ -24,9 +24,12 @@ from usage import NATIVE_USAGE_COUNTERS, merge_usage_metadata
 
 # redact 在每条日志/每个 SSE 块上都会执行，必须用预编译 pattern。
 _RE_URL_CREDS = re.compile(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,31})://[^/\s@]+@")
-_RE_QUERY_KEY = re.compile(r"(?i)([?&](?:key|api_key|access_token)=)[^&\s'\"]+")
-_RE_BEARER = re.compile(r"(?i)(bearer[ \t]+)[^\s'\",;]+")
+_RE_QUERY_KEY = re.compile(r"(?i)([?&](?:key|api_key|apikey|token|access_token)=)[^&\s'\"]+")
+_RE_BEARER = re.compile(r"(?i)\b((?:bearer|sapisidhash|sapisid[13]phash)[ \t]+)[^\s'\",;]+")
 _RE_GOOGLE_KEY = re.compile(r"AIza[\w\-]{20,}")
+_RE_ACCESS_TOKEN = re.compile(r"\b(?:ya29\.[\w.-]{12,}|AQ\.[\w.-]{10,}|sk-[\w-]{16,})")
+_RE_AUTH_COOKIE = re.compile(
+    r"(?i)(\b(?:__Secure-[13]P(?:APISID|SID|SIDCC|PSID|SIDTS)|SAPISID|HSID|SSID|APISID|SID|SIDCC)=)[^;\s'\"<>]+")
 # 孤立代理字符清洗正则（公开导出）：tool_stream / anti_truncation 的文本
 # 净化共用同一份定义（2026-11 审查收敛：此前三处平行定义）。
 SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
@@ -44,6 +47,8 @@ def redact(text):
     text = _RE_URL_CREDS.sub(r"\1://***@", text)
     text = _RE_QUERY_KEY.sub(r"\1***", text)
     text = _RE_BEARER.sub(r"\1***", text)
+    text = _RE_AUTH_COOKIE.sub(r"\1***", text)
+    text = _RE_ACCESS_TOKEN.sub("***", text)
     text = _RE_GOOGLE_KEY.sub("***API_KEY***", text)
     return text
 
@@ -460,6 +465,13 @@ class RequestTrace:
             self._observe_sent(content, reasoning, tools, other_reply)
             return
         with self._lock:
+            if content:
+                if not self.data.get("content_fragments"):
+                    self.data["first_content_chars"] = content
+                self.data["content_fragments"] = self.data.get("content_fragments", 0) + 1
+                self.timings["last_content"] = {
+                    "at": time.time(), "elapsed_ms": round((time.monotonic() - self.started) * 1000),
+                }
             self.data["content_chars"] += content
             self.data["reasoning_chars"] += reasoning
             self.data["tool_deltas"] += tools

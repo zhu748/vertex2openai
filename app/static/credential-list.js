@@ -141,6 +141,7 @@
           // drafts when that reload already showed this very receipt).
           if (cfg.getRevision() === before) publishList(receipt);
           reads.confirmed();
+          window.proxyPool?.changed();
           toast('已保存 ' + receipt.rows.length + ' 个' + cfg.toastNoun + '（已热生效）');
         } else {
           const message = await responseError(r, '保存失败', d);

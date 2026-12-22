@@ -1,6 +1,6 @@
 import time
 from typing import Optional
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 from auth import extract_candidate_key, is_anthropic_client, validate_api_key
@@ -47,7 +47,8 @@ async def get_models_api_key(
 
 
 @router.get("/v1/models")
-async def list_models(fastapi_request: Request, api_key: str = Depends(get_models_api_key)):
+async def list_models(fastapi_request: Request, api_key: str = Depends(get_models_api_key),
+                      response: Response = None):
     express_key_manager_instance = fastapi_request.app.state.express_key_manager
 
     # Anthropic 客户端：返回 Anthropic List Models 格式（claude 别名 + Gemini 模型）
@@ -56,8 +57,10 @@ async def list_models(fastapi_request: Request, api_key: str = Depends(get_model
             page = await anthropic_models_data(express_key_manager_instance, page_query=fastapi_request.query_params)
         except CatalogPageError as exc:
             return claude_error(400, "invalid_request_error", str(exc))
-        return JSONResponse(content=page)
+        return JSONResponse(content=page, headers={"Cache-Control": "no-store"})
 
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
     return {"object": "list", "data": await openai_model_entries(express_key_manager_instance)}
 
 

@@ -71,6 +71,7 @@
         note: record.note || '',
         enabled: record.enabled !== false,
         proxies: proxyDraft(record.proxies ?? record.proxy),
+        proxy_choice: record.proxy_choice || '',
         proxy_fallback: record.proxy_fallback !== false
       }).map(([field, value]) => ({ id: `key-${index}-${field}`, value }))
     );
@@ -83,6 +84,7 @@
           note: row.querySelector('.k-note').value.trim(),
           enabled: row.querySelector('.k-enabled').checked,
           proxies: row.querySelector('.k-proxy').value,
+          proxy_choice: row.querySelector('.pm-choice')?.value || '',
           proxy_fallback: row.querySelector('.k-fallback').checked
         }))
       );

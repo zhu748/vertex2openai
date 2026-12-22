@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse, Response
 
 from models import OpenAIRequest
 from generation_config import create_generation_config
-from express_endpoint import resolve_express_model_path
+from express_endpoint import express_backup_locations, resolve_express_model_path
 from model_resource import parse_google_model_resource
 from upstream_errors import create_openai_error_response
 from anti_truncation import prepare_transport
@@ -277,6 +277,7 @@ class ExpressSDKUpstream(BaseUpstream):
             credential_describer=_describe_current_credential,
             bind_signature_replay=True,
             pin_route_identity=pin_route_identity,
+            backup_locations=express_backup_locations(_inj_settings),
         )
 
 
@@ -376,7 +377,7 @@ class ExpressSDKUpstream(BaseUpstream):
         _tools_disabled = (
             isinstance(request_obj.tool_choice, str) and request_obj.tool_choice.lower() == "none"
         )
-        if is_grounded_search and not _tools_disabled:
+        if is_grounded_search and profile["supports_search"] and not _tools_disabled:
             search_tool = {"google_search": {}}
             if "tools" in gen_config_dict and isinstance(gen_config_dict["tools"], list):
                 if search_tool not in gen_config_dict["tools"]:

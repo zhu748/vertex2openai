@@ -2,7 +2,7 @@
 
 import config as app_config
 import model_capabilities as mc
-from models import MAX_CANDIDATES, message_text, normalize_content_part, wants_json_output
+from models import ATTACHMENT_TYPES, MAX_CANDIDATES, attachment_fields, message_text, normalize_content_part, wants_json_output
 from signature_origin import origin_slot
 from thought_signatures import checked_public_signature, google_metadata, historical_literal_id, requires_signature
 from tool_history import current_signature_turn_start, first_wire_call_index, history_call_signature
@@ -89,6 +89,37 @@ def validate_openai_search(request):
             validate_builtin_search_options(tool, f"tools[{index}]")
 
 
+def _validate_content_parts(message, label):
+    for part_index, part in enumerate(message.content if isinstance(message.content, list) else ()):
+        part = normalize_content_part(part)
+        if not isinstance(part, dict):
+            continue
+        part_label = f"{label}.content[{part_index}]"
+        if isinstance(part.get("type"), str) and part["type"] in ATTACHMENT_TYPES:
+            # Tool result lists carry application-defined JSON. The
+            # attachment converter handles ordinary user turns only.
+            if message.role not in ("user", "tool", "function"):
+                raise SchemaValidationError(f"{part_label}: unsupported content type {part['type']!r}")
+            if message.role == "user":
+                _, inline, url = attachment_fields(part)
+                if not (inline or url):
+                    raise SchemaValidationError(f"{part_label}.{part['type']} requires inline data or a URL")
+        if part.get("type") == "text":
+            if part.get("text") is not None and not isinstance(part["text"], str):
+                raise SchemaValidationError(f"{part_label}.text must be a string or null")
+        elif part.get("type") == "refusal" and message.role in ("assistant", "model"):
+            if not isinstance(part.get("refusal"), str):
+                raise SchemaValidationError(f"{part_label}.refusal must be a string")
+        elif part.get("type") == "image_url":
+            image = part.get("image_url")
+            if image is None:
+                continue
+            if isinstance(image, str):
+                continue  # Legacy clients also send the URL directly.
+            if not isinstance(image, dict) or not isinstance(image.get("url", ""), str):
+                raise SchemaValidationError(f"{part_label}.image_url.url must be a string")
+
+
 def validate_openai_request(request, *, sdk_schema=False):
     """Keep unknown extensions, but reject shapes that cannot be converted safely.
 
@@ -172,31 +203,7 @@ def validate_openai_request(request, *, sdk_schema=False):
                 literal = historical_literal_id(call, origin_slot(message, call_index), message._claude_literal_tool_ids,
                                                 opaque_ids=message._opaque_tool_call_ids)
                 history_call_signature(message, call_index, True, (literal,) if literal is not None else (), first=True)
-        for part_index, part in enumerate(message.content if isinstance(message.content, list) else ()):
-            part = normalize_content_part(part)
-            if not isinstance(part, dict):
-                continue
-            part_label = f"{label}.content[{part_index}]"
-            # Unimplemented OpenAI content types carry user data, unlike
-            # optional extension metadata. Never silently drop them or turn an
-            # attachment-only request into the default user prompt. Tool results
-            # carry application-defined JSON and are not user content parts.
-            if message.role not in ("tool", "function") and part.get("type") in ("input_audio", "file"):
-                raise SchemaValidationError(f"{part_label}: unsupported content type {part['type']!r}")
-            if part.get("type") == "text":
-                if part.get("text") is not None and not isinstance(part["text"], str):
-                    raise SchemaValidationError(f"{part_label}.text must be a string or null")
-            elif part.get("type") == "refusal" and message.role in ("assistant", "model"):
-                if not isinstance(part.get("refusal"), str):
-                    raise SchemaValidationError(f"{part_label}.refusal must be a string")
-            elif part.get("type") == "image_url":
-                image = part.get("image_url")
-                if image is None:
-                    continue
-                if isinstance(image, str):
-                    continue  # Legacy clients also send the URL directly.
-                if not isinstance(image, dict) or not isinstance(image.get("url", ""), str):
-                    raise SchemaValidationError(f"{part_label}.image_url.url must be a string")
+        _validate_content_parts(message, label)
         # Exact replay metadata can otherwise override and silently erase a
         # standard refusal. Do not guess where to move signed native parts.
         replay = google_metadata(message).get("ordinary_parts")

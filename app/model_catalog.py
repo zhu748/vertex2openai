@@ -27,15 +27,11 @@ def listed_suffixes(model: str, settings: dict) -> tuple[str, ...]:
 
 
 def search_variant_available(model_id: str) -> bool:
-    """Search aliases are available for Gemini text models across all protocols.
-
-    Capability profiles also recognize image families without 'image' in their
-    names (for example nano-banana); checking a substring alone misses them.
-    """
+    """Advertise the Search alias only for Gemini models with that capability."""
     lowered = model_id_for_policy(model_id).lower()
     if "gemini" not in lowered or lowered.endswith("-search"):
         return False
-    return not get_profile(lowered)["is_image"]
+    return bool(get_profile(lowered)["supports_search"])
 
 
 def catalog_id_needs_settings(model_id: str) -> bool:

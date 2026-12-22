@@ -185,6 +185,7 @@
       ${rec._msg ? `<div class="key-meta ${rec._msg_ok === false ? 'error-message' : ''}" role="status">${esc(rec._msg)}</div>` : ''}
     </div>`
     ).join('');
+    window.proxyPool?.attach($('cookies-list'), COOKIE_ACCOUNTS, 'cookie');
     window.consoleForms?.accounts('cookie');
     [...$('cookies-list').children].forEach((row, index) =>
       cookieSecretControls(row, COOKIE_ACCOUNTS[index], index)

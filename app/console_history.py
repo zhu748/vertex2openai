@@ -53,9 +53,22 @@ class ConsoleHistory:
         first = trace_seconds(timings, "first_reply")
         thought = trace_seconds(timings, "first_reasoning")
         content = trace_seconds(timings, "first_content")
-        last = trace_seconds(timings, "last_upstream")
-        think_time = max(0, content - thought) if thought is not None and content is not None else 0
-        body_time = max(0, last - content) if content is not None and last is not None else 0
+        last = trace_seconds(timings, "last_content")
+        is_stream = data["mode"] == "stream"
+        body_time = max(0, last - content) if is_stream and content is not None and last is not None else 0
+        think_time = max(0, (content if content is not None else duration) - thought) if thought is not None else 0
+        # A unary response provides no measured duration for its hidden thinking.
+        # A streamed first reasoning part does separate it from the reply wait.
+        conn_time = first
+        first_chars = data.get("first_content_chars", 0)
+        chars = data["content_chars"]
+        post_first_ratio = (chars - first_chars) / chars if chars else 0
+        measured_speed = data.get("content_fragments", 0) >= 3 and body_time >= 0.35 and post_first_ratio >= 0.3
+        tps = None
+        if measured_speed and output:
+            tps = round(output * post_first_ratio / body_time, 1)
+        elif thoughts + output and duration >= 0.1:
+            tps = round((thoughts + output) / duration, 1)
         date = datetime.fromtimestamp(data["created_at"])
         entry = {
             "time": date.strftime("%H:%M:%S"), "full_time": date.isoformat(sep=" ", timespec="seconds"),
@@ -67,8 +80,9 @@ class ConsoleHistory:
             "out_chars": data["content_chars"], "has_usage": bool(measured_usage),
             "p_tk": prompt, "cached_tk": cache, "th_tk": thoughts, "out_tk": output,
             "cache_pct": 100 * cache / prompt if prompt else None,
-            "ttft": first, "conn_time": first, "think_time": think_time, "body_time": body_time,
-            "total_time": duration, "tps": output / body_time if body_time > 0 and output else None,
+            "ttft": content if is_stream else None, "conn_time": conn_time, "think_time": think_time,
+            "body_time": body_time, "total_time": duration, "tps": tps,
+            "tps_approx": tps is not None and not (measured_speed and output),
             "tool_calls": data["tool_deltas"],
             "detail": f"HTTP {data['error_code']}" if data.get("error_code") else "",
         }

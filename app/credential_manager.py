@@ -16,6 +16,7 @@ import time
 from channel_capabilities import CookieModelScopeError, cookie_scope_matches
 from model_resource import GoogleModelResource
 from runtime_state import app_state
+from proxy_pool import available as proxy_available
 
 _random = random.SystemRandom()
 
@@ -168,7 +169,7 @@ class CredentialManager:
         """
         if scope is not None and scope.location != "global":
             return False
-        return any(record["enabled"] and (not require_project or record["project_id"])
+        return any(record["enabled"] and proxy_available(app_state, record) and (not require_project or record["project_id"])
                    and (scope is None or cookie_scope_matches(scope, record["project_id"]))
                    for record in app_state.get_cookie_accounts(committed=True))
 
@@ -182,7 +183,8 @@ class CredentialManager:
         # 冷却是概率性优化，不是硬性准入）。
         now = time.time()
         with self._lock:
-            records = [dict(r, channel="cookie") for r in self._health_accounts_locked() if r["enabled"]]
+            records = [dict(r, channel="cookie") for r in self._health_accounts_locked()
+                       if r["enabled"] and proxy_available(app_state, r)]
             complete = [r for r in records if r["project_id"]]
             pool = complete or records
             if scope is not None:
@@ -207,7 +209,7 @@ class CredentialManager:
             now = time.time()
             next_ready = None
             for record in self._health_accounts_locked():
-                if not record["enabled"] or not record["project_id"]:
+                if not record["enabled"] or not record["project_id"] or not proxy_available(app_state, record):
                     continue
                 if scope is not None and not cookie_scope_matches(scope, record["project_id"]):
                     has_incompatible_cookie = True

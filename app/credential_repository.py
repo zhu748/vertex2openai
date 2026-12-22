@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import config as app_config
 from logger import log
 from proxy_config import parse_proxy_list
+from proxy_pool import account_ref, available, reconcile_accounts
 
 if TYPE_CHECKING:
     from runtime_state import AppState
@@ -68,6 +69,7 @@ class CredentialsRepository:
             detected = 0
         return {
             "key": key,
+            "proxy_ref": account_ref({"key": key, "proxy_ref": item.get("proxy_ref")}),
             "project_id": str(item.get("project_id", "") or "").strip(),
             "project_source": source,
             "detected_at": detected,
@@ -123,7 +125,9 @@ class CredentialsRepository:
         saved = []
         with self._host.write_transaction(on_saved=saved.append) as commit:
             self._check_credential_revision("keys", expected_revision)
-            self._host.live_state["express_keys"] = clean
+            state = self._host.live_state
+            reconcile_accounts(state, self._express_records(state), clean, records, express=True)
+            state["express_keys"] = clean
             self._host.live_state["express_keys_initialized"] = True
             commit()
         log.info(f"🔑 [状态管理器] 已保存 {len(clean)} 个 Express API Key。")
@@ -264,7 +268,7 @@ class CredentialsRepository:
                 # An edit of THIS account is pending. Neither its old nor provisional
                 # credentials should start new traffic, and we never wait on disk I/O.
                 return None
-            return saved
+            return saved if saved and available(self._host, saved) else None
 
     def _clean_cookie_accounts(self, records: list, *, reject_duplicates: bool = False) -> list:
         clean, ids, cookies = [], set(), set()
@@ -283,9 +287,11 @@ class CredentialsRepository:
             clean.append(rec)
         return clean
 
-    def _store_cookie_accounts(self, clean: list) -> None:
+    def _store_cookie_accounts(self, clean: list, submitted=None) -> None:
         """Replace records and their revision together inside a write transaction."""
-        self._host.live_state["cookie_accounts"] = clean
+        state = self._host.live_state
+        reconcile_accounts(state, self._cookie_records(state), clean, submitted or [])
+        state["cookie_accounts"] = clean
         epoch = self._host.live_state.get("cookie_accounts_revision", 0)
         self._host.live_state["cookie_accounts_revision"] = (epoch if isinstance(epoch, int) else 0) + 1
         self._host.live_state["cookie_accounts_initialized"] = True
@@ -350,7 +356,7 @@ class CredentialsRepository:
                         rec["cookie"] = current[rec["id"]]["cookie"]
                 if len({rec["cookie"] for rec in clean}) != len(clean):
                     raise CookieAccountConflictError("Cookie 凭证已更新并产生重复，请重新加载列表后再保存。")
-            self._store_cookie_accounts(clean)
+            self._store_cookie_accounts(clean, records)
             commit()
         return self._snapshot_from(saved[0], "cookies")
 

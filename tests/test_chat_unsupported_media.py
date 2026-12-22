@@ -14,7 +14,7 @@ class UnsupportedMediaTests(unittest.IsolatedAsyncioTestCase):
         manager = SimpleNamespace(get_total_keys=mock.Mock(return_value=0))
         http_request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(express_key_manager=manager)))
         for adapter in (express_sdk.ExpressSDKUpstream(), cookie_proxy.CookieProxyUpstream()):
-            for part in ({"type": "input_audio", "input_audio": {"data": "QUJD", "format": "wav"}},
+            for part in ({"type": "input_audio", "input_audio": {"format": "wav"}},
                          {"type": "file", "file": {"file_id": "demo"}}):
                 for prefix in ([], [{"type": "text", "text": "analyze this"}]):
                     with self.subTest(adapter=type(adapter).__name__, kind=part["type"], mixed=bool(prefix)):

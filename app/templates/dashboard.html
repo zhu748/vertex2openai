@@ -16,7 +16,7 @@
   <link rel="apple-touch-icon" href="/static/avatar.webp" />
   <script>
     (function () {
-      var valid = { "sky-day": "#dbf4ff", "paper-day": "#ece2d0", "pop-day": "#fff5cc", "star-night": "#060c18", "lacquer-night": "#0e080b", "vinyl-night": "#0f0d0b" };
+      var valid = { "sky-day": "#dff3ff", "paper-day": "#e6dfd0", "pop-day": "#fff5ce", "glass-day": "#eef2f7", "star-night": "#060c18", "lacquer-night": "#10090c", "vinyl-night": "#171411", "glass-night": "#0c0e12" };
       var migrate = { "sakura-day": "paper-day", "sky-night": "star-night", "sakura-night": "lacquer-night", "hud-night": "lacquer-night" };
       var saved = "";
       try { saved = localStorage.getItem("ap2a_theme") || ""; } catch (e) {}
@@ -42,6 +42,7 @@
   <meta name="console-settings" content=""/>
   <link rel="stylesheet" href="/static/dashboard.css" />
   <link rel="stylesheet" href="/static/console.css" />
+  <link rel="stylesheet" href="/static/proxy-pool.css" />
 </head>
 <body data-avatar-mood="idle">
   <a class="skip-link" href="#mainContent">跳至主内容</a>
@@ -122,20 +123,21 @@
 
       <nav class="nav-list" aria-label="主导航" role="tablist">
         <button type="button" class="nav-item active"  role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true" tabindex="0" data-tab="overview" aria-current="page">
-          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg>
+          <span class="nav-ico" data-theme-icon="nav-overview"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg></span>
           数据概览
         </button>
         <button type="button" class="nav-item"  role="tab" id="tab-channel" aria-controls="panel-channel" aria-selected="false" tabindex="-1" data-tab="channel">
-          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+          <span class="nav-ico" data-theme-icon="nav-channel"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg></span>
           通道与凭证
           <span class="nav-badge num" id="navKeyBadge">0</span>
         </button>
+        <button type="button" class="nav-item" role="tab" id="tab-proxies" aria-controls="panel-proxies" aria-selected="false" tabindex="-1" data-tab="proxies"><span class="nav-ico"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><rect x="8" y="2" width="8" height="6" rx="2"/><rect x="2" y="16" width="7" height="6" rx="2"/><rect x="15" y="16" width="7" height="6" rx="2"/><path d="M12 8v4M5.5 16v-4h13v4"/></svg></span>代理管理</button>
         <button type="button" class="nav-item"  role="tab" id="tab-params" aria-controls="panel-params" aria-selected="false" tabindex="-1" data-tab="params">
-          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+          <span class="nav-ico" data-theme-icon="nav-params"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg></span>
           模型参数
         </button>
         <button type="button" class="nav-item"  role="tab" id="tab-logs" aria-controls="panel-logs" aria-selected="false" tabindex="-1" data-tab="logs">
-          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          <span class="nav-ico" data-theme-icon="nav-logs"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></span>
           运行日志
           <span class="nav-badge num" id="navRecBadge">0</span>
         </button>
@@ -179,6 +181,7 @@
           <select class="field-select" id="mobile-nav" onchange="switchTab(this.value)">
             <option value="overview">数据概览</option>
             <option value="channel">通道与凭证</option>
+            <option value="proxies">代理管理</option>
             <option value="params">模型参数</option>
             <option value="runtime">运行设置</option>
             <option value="requests">请求监控</option>
@@ -194,9 +197,10 @@
              TAB 1: 数据概览 (OVERVIEW)
              ============================================================= -->
         <section class="tab-panel active" id="panel-overview" aria-labelledby="title-overview">
-          <div class="page-header">
+          <div class="page-header has-hero-stage">
+            <div class="page-hero-art" data-hero-tab="overview" aria-hidden="true"></div>
             <div class="page-title-wrap">
-              <h1 class="page-title" id="title-overview">数据概览</h1>
+              <h1 class="page-title" id="title-overview"><span class="title-ico" data-theme-icon="title-overview"></span>数据概览</h1>
               <p class="page-desc" id="overviewCoverage">已完成调用、用量和分模型趋势 · SQLite 历史统计</p>
             </div>
             <div class="header-controls">
@@ -372,9 +376,10 @@
              TAB 2: 通道与凭证 (CHANNEL — 凭证配置 | 连通实测)
              ============================================================= -->
         <section class="tab-panel" id="panel-channel" aria-labelledby="title-channel">
-          <div class="page-header">
+          <div class="page-header has-hero-stage">
+            <div class="page-hero-art" data-hero-tab="channel" aria-hidden="true"></div>
             <div class="page-title-wrap">
-              <h1 class="page-title" id="title-channel">通道与凭证</h1>
+              <h1 class="page-title" id="title-channel"><span class="title-ico" data-theme-icon="title-channel"></span>通道与凭证</h1>
               <p class="page-desc">管理上游通道、凭证和代理，并实测单个凭证或默认路由。</p>
             </div>
             <div class="segmented" role="tablist" aria-label="通道与实测切换">
@@ -386,6 +391,7 @@
           <!-- Sub-tab A: Credential Config -->
           <div id="channelSubConfig" role="tabpanel" aria-labelledby="subChanConfigBtn">
             <div class="console-controls view" id="view-channel">
+     <div class="pm-toolbar pm-shortcuts"><button type="button" class="btn btn-ghost" data-pm-action="page">代理管理</button><a class="btn btn-ghost" href="/proxies" target="v2-proxies" data-pm-action="window">独立窗口打开代理 ↗</a></div>
      <div class="inline-notice hidden" id="channel-load-error" role="alert">
       <span>
       </span>
@@ -794,10 +800,14 @@
         <!-- =============================================================
              TAB 3: 模型参数 (PARAMS)
              ============================================================= -->
+        <section class="tab-panel" id="panel-proxies" aria-labelledby="tab-proxies">
+          <div class="view hidden" id="view-proxies"><div id="proxy-manager"></div></div>
+        </section>
         <section class="tab-panel" id="panel-params" aria-labelledby="title-params">
-          <div class="page-header">
+          <div class="page-header has-hero-stage">
+            <div class="page-hero-art" data-hero-tab="params" aria-hidden="true"></div>
             <div class="page-title-wrap">
-              <h1 class="page-title" id="title-params">模型参数</h1>
+              <h1 class="page-title" id="title-params"><span class="title-ico" data-theme-icon="title-params"></span>模型参数</h1>
               <p class="page-desc">按模型精细控制思考强度、预填充与抗截断、生图参数及全局容灾；废弃采样参数由后端静默自动剥离。</p>
             </div>
             <div class="segmented" role="tablist" aria-label="参数分区切换">
@@ -1435,6 +1445,14 @@
           </optgroup>
          </select>
         </div>
+        <div class="flex items-center justify-between gap-3 mt-3">
+         <label for="express_location_fallback_enabled">启用备用区域</label>
+         <label class="switch"><input type="checkbox" id="express_location_fallback_enabled" /><span class="slider"></span></label>
+        </div>
+        <label for="express_location_fallbacks" class="block mt-3">备用区域（按逗号分隔）</label>
+        <input class="field-input" id="express_location_fallbacks" type="text" maxlength="400"
+          aria-describedby="express-region-fallback-help" placeholder="us-central1, europe-west4" />
+        <p class="muted-note" id="express-region-fallback-help">绑定项目的请求遇到区域模型 404 时按顺序尝试，最多 8 个；用尽后交由 Google 选择默认路由。</p>
         <div class="helpbox" id="h_loc">
          <b>
           作用
@@ -1918,9 +1936,10 @@
              TAB 4: 运行日志 (LOGS)
              ============================================================= -->
         <section class="tab-panel" id="panel-logs" aria-labelledby="title-logs">
-          <div class="page-header">
+          <div class="page-header has-hero-stage">
+            <div class="page-hero-art" data-hero-tab="logs" aria-hidden="true"></div>
             <div class="page-title-wrap">
-              <h1 class="page-title" id="title-logs">运行日志</h1>
+              <h1 class="page-title" id="title-logs"><span class="title-ico" data-theme-icon="title-logs"></span>运行日志</h1>
               <p class="page-desc">查看历史调用摘要、实时日志和请求诊断。</p>
             </div>
             <div class="segmented" role="tablist" aria-label="日志视图切换">
@@ -1980,7 +1999,12 @@
               </div>
             </div>
 
-            <label class="record-search">搜索调用<input type="search" class="field-input" id="recordSearch" placeholder="模型或请求 ID"></label>
+            <div class="record-search">
+              <label for="recModelFilter">模型</label>
+              <select class="field-select rec-model-select" id="recModelFilter"><option value="">全部模型</option></select>
+              <label for="recordSearch">搜索调用</label>
+              <input type="search" class="field-input" id="recordSearch" placeholder="模型或请求 ID" maxlength="512">
+            </div>
             <div class="record-list" id="recordList"></div>
             <button type="button" class="btn btn-ghost record-more is-hidden" id="recordMore">显示更多记录</button>
             </div>
@@ -2066,20 +2090,22 @@
 
   <!-- MOBILE 4-TAB BOTTOM NAV (<768px) -->
   <nav class="mobile-bottom-nav" aria-label="移动端主导航">
+    <span class="mob-nav-droplet" id="mobNavDroplet" aria-hidden="true"></span>
     <button type="button" class="mob-tab active" data-tab="overview" aria-current="page">
-      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg>
+      <span class="nav-ico" data-theme-icon="nav-overview"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg></span>
       <span class="mob-tab-label-row">概览<span class="mob-tab-live-wave is-hidden" id="mobLiveWave" aria-hidden="true"><i></i><i></i><i></i></span></span>
     </button>
     <button type="button" class="mob-tab" data-tab="channel">
-      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+      <span class="nav-ico" data-theme-icon="nav-channel"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg></span>
       <span class="mob-tab-label-row">通道<span class="mob-tab-quiet-num" id="mobKeyCount"></span></span>
     </button>
+    <button type="button" class="mob-tab" data-tab="proxies"><span class="nav-ico"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><rect x="8" y="2" width="8" height="6" rx="2"/><rect x="2" y="16" width="7" height="6" rx="2"/><rect x="15" y="16" width="7" height="6" rx="2"/><path d="M12 8v4M5.5 16v-4h13v4"/></svg></span><span class="mob-tab-label-row">代理</span></button>
     <button type="button" class="mob-tab" data-tab="params">
-      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+      <span class="nav-ico" data-theme-icon="nav-params"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg></span>
       <span class="mob-tab-label-row">参数</span>
     </button>
     <button type="button" class="mob-tab" data-tab="logs">
-      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+      <span class="nav-ico" data-theme-icon="nav-logs"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></span>
       <span class="mob-tab-label-row">日志</span>
     </button>
   </nav>
@@ -2182,6 +2208,7 @@
    </div>
   </dialog>
 </div>
+  <script src="/static/theme-icons.js"></script>
   <script src="/static/theme-fx.js"></script>
   <script data-cfasync="false" defer="" src="/static/credential-list.js"></script>
   <script data-cfasync="false" defer="" src="/static/dashboard.js"></script>
@@ -2192,6 +2219,7 @@
   <script data-cfasync="false" defer="" src="/static/channel-config.js"></script>
   <script data-cfasync="false" defer="" src="/static/console-forms.js"></script>
   <script data-cfasync="false" defer="" src="/static/request-monitor.js"></script>
+  <script data-cfasync="false" defer="" src="/static/proxy-pool.js"></script>
   <script data-cfasync="false" defer="" src="/static/console-bootstrap.js"></script>
   <script data-cfasync="false" defer src="/static/app.js"></script>
 </body>

@@ -1,13 +1,15 @@
 """Themed console dashboard data, backed by the existing request traces."""
 
-from typing import Literal
+from datetime import date, timedelta
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 
 from console_auth import require_auth
 from console_history import history, trace_seconds
 from logger import stats
+from metrics_store import MAX_CALL_RECORDS
 from request_tracking import console_request_actions, request_registry
 from resumable import resumable_store
 
@@ -27,24 +29,50 @@ def overview(range: Literal["today", "7d", "all"] = "today"):
 
 
 @router.get("/api/records")
-def records():
+def records(
+    limit: Annotated[int | None, Query(ge=1, le=MAX_CALL_RECORDS)] = None,
+    offset: Annotated[int, Query(ge=0, le=MAX_CALL_RECORDS)] = 0,
+    group: Literal["all", "ok", "err", "cancel"] = "all",
+    model: Annotated[str, Query(max_length=512)] = "",
+    search: Annotated[str, Query(max_length=512)] = "",
+):
     store = history.store
     version, rows = store.recent_records_snapshot() if store else (0, [])
     ok_count = err_count = 0
     for row in rows:
         # Legacy entries without a group were counted as successful by record_call.
-        group = row.setdefault("group", "ok")
-        ok_count += group == "ok"
-        err_count += group == "err"
+        outcome = row.setdefault("group", "ok")
+        ok_count += outcome == "ok"
+        err_count += outcome == "err"
 
     def mean(field):
         values = [row[field] for row in rows if isinstance(row.get(field), (int, float))]
         return sum(values) / len(values) if values else None
-    return JSONResponse({"records": rows, "version": version,
-                         "total": len(rows), "ok_count": ok_count,
-                         "err_count": err_count,
-                         "avg_ttft": mean("ttft"), "avg_tps": mean("tps"), "avg_cache_pct": mean("cache_pct")},
-                        headers=NO_STORE)
+    term = search.strip().lower()
+    matching = [row for row in rows
+                if (group == "all" or row["group"] == group) and (not model or row.get("model") == model)
+                and (not term or term in f"{row.get('model', '')} {row.get('trace_id', '')}".lower())]
+    models = sorted({name for row in rows if isinstance(name := row.get("model"), str) and name})
+    page_size = limit or MAX_CALL_RECORDS
+    payload = {"records": matching[offset:offset + page_size], "version": version,
+               "total": len(rows), "ok_count": ok_count, "err_count": err_count,
+               "avg_ttft": mean("ttft"), "avg_tps": mean("tps"), "avg_cache_pct": mean("cache_pct")}
+    if limit is not None or offset or group != "all" or model or term:
+        payload.update(filtered_total=len(matching), models=models, limit=page_size, offset=offset,
+                       has_more=offset + page_size < len(matching))
+    return JSONResponse(payload, headers=NO_STORE)
+
+
+@router.get("/api/stats/model/{model_name:path}")
+def model_stats(model_name: str, range: Literal["today", "7d", "all"] = "today"):
+    store = history.store
+    if not store or not store.available:
+        raise HTTPException(503, "历史记录存储暂不可用。")
+    payload = store.get_overview_stats(range, model=model_name)
+    earliest = (date.today() - timedelta(days=6 if range == "7d" else 0)).isoformat()
+    recent = [row for row in store.load_recent_records() if row.get("model") == model_name
+              and (range == "all" or str(row.get("full_time") or "")[:10] >= earliest)]
+    return JSONResponse({**payload, "recent": recent[:30]}, headers=NO_STORE)
 
 
 @router.post("/api/records/clear")

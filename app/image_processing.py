@@ -247,7 +247,15 @@ def _lease_image_client(proxy_url, remaining):
 
 
 def fetch_remote_image(url: str, timeout: float = 10.0) -> Optional[Tuple[bytes, str]]:
-    """Download a bounded public image using a pinned, validated destination.
+    return _fetch_remote_attachment(url, timeout, images_only=True)
+
+
+def fetch_remote_media(url: str, timeout: float = 10.0) -> Optional[Tuple[bytes, str]]:
+    return _fetch_remote_attachment(url, timeout, images_only=False)
+
+
+def _fetch_remote_attachment(url: str, timeout: float, *, images_only: bool) -> Optional[Tuple[bytes, str]]:
+    """Download bounded public media using a pinned, validated destination.
 
     Runs in a worker thread. Every redirect is validated, including when using
     a proxy; proxy conversion failure never causes an unexpected direct fetch.
@@ -261,13 +269,17 @@ def fetch_remote_image(url: str, timeout: float = 10.0) -> Optional[Tuple[bytes,
         chain = ProxyChain(candidates=get_effective_proxy_urls())
     deadline = time.monotonic() + min(timeout, check_media_budget())
     try:
-        return chain.run_sync(lambda raw, resolved: _fetch_remote_image_once(url, timeout, resolved, deadline=deadline))
+        def fetch(raw, resolved):
+            if images_only:
+                return _fetch_remote_image_once(url, timeout, resolved, deadline=deadline)
+            return _fetch_remote_image_once(url, timeout, resolved, deadline=deadline, images_only=False)
+        return chain.run_sync(fetch)
     except Exception as exc:
-        log.warn(f"[图片处理] 获取远程图片失败：{type(exc).__name__}")
+        log.warn(f"[媒体处理] 获取远程附件失败：{type(exc).__name__}")
         return None
 
 
-def _fetch_remote_image_once(url, timeout, proxy_url, *, deadline=None):
+def _fetch_remote_image_once(url, timeout, proxy_url, *, deadline=None, images_only=True):
     deadline = deadline if deadline is not None else time.monotonic() + timeout
 
     def remaining():
@@ -296,11 +308,13 @@ def _fetch_remote_image_once(url, timeout, proxy_url, *, deadline=None):
             # preserving Host and TLS SNI. DNS cannot change between the
             # safety check and the actual connection (DNS rebinding).
             pinned_url = original_url.copy_with(host=address)
-            image_headers = dict(_IMAGE_FETCH_HEADERS, Host=original_url.netloc.decode("ascii"))
+            headers = dict(_IMAGE_FETCH_HEADERS, Host=original_url.netloc.decode("ascii"))
+            if not images_only:
+                headers["accept"] = "*/*"
             with client.stream(
                 "GET",
                 pinned_url,
-                headers=image_headers,
+                headers=headers,
                 timeout=remaining(),
                 extensions={"sni_hostname": original_url.raw_host.decode("ascii")},
             ) as resp:
@@ -311,8 +325,9 @@ def _fetch_remote_image_once(url, timeout, proxy_url, *, deadline=None):
                     continue
 
                 resp.raise_for_status()
-                mime = resp.headers.get("content-type", "image/jpeg").split(";")[0].strip()
-                if mime and not mime.startswith("image/"):
+                default_mime = "image/jpeg" if images_only else "application/octet-stream"
+                mime = resp.headers.get("content-type", default_mime).split(";")[0].strip().lower()
+                if images_only and mime and not mime.startswith("image/"):
                     raise ValueError(f"响应不是图片（content-type={mime}）")
                 # getvalue() reuses the BytesIO backing storage on CPython; the
                 # subsequent close does not invalidate the immutable result.
@@ -323,5 +338,5 @@ def _fetch_remote_image_once(url, timeout, proxy_url, *, deadline=None):
                             raise ValueError(f"图片超过 {MAX_REMOTE_IMAGE_BYTES // (1024 * 1024)}MB 上限")
                         data.write(chunk)
                     remaining()
-                    return data.getvalue(), mime or "image/jpeg"
+                    return data.getvalue(), mime or default_mime
     raise ValueError("重定向次数过多")

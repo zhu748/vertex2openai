@@ -9,6 +9,7 @@ import math
 import config as app_config
 from model_settings import ModelOverlay, ModelSettingsBase, model_override_receipt
 from proxy_config import parse_proxy_list
+from proxy_pool import reconcile_order
 from logger import log
 
 
@@ -165,6 +166,7 @@ class SettingsMixin:
                     accepted.append(k)
             if "proxy_urls" in patch or "proxy_url" in patch:
                 proxies = parse_proxy_list(patch.get("proxy_urls") if "proxy_urls" in patch else patch["proxy_url"])
+                reconcile_order(self._state, proxies)
                 current["proxy_urls"] = proxies
                 current["proxy_url"] = proxies[0] if proxies else ""
             intended = {key: current[key] for key in accepted} if expected is not None else {}

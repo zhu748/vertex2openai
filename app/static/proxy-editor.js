@@ -547,8 +547,10 @@
           window.consoleForms.restoreSetting('proxy-input', normalized.join('\n'), editor.origin);
         } else $('proxy-input').value = normalized.join('\n');
         updateProxyDraft();
-        if (persist) window.consoleForms?.saved('proxy');
-        else window.consoleForms?.refresh();
+        if (persist) {
+          window.consoleForms?.saved('proxy');
+          window.proxyPool?.changed();
+        } else window.consoleForms?.refresh();
       } else {
         const record = (editor.scope === 'key' ? KEYS : cookieDeps.accounts())[editor.index];
         record.proxies = normalized;

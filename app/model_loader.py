@@ -1,7 +1,9 @@
 import httpx
 import asyncio
 import json
+import re
 import time
+from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, List, Optional, TypedDict, NotRequired
@@ -26,6 +28,7 @@ class ModelCatalog(TypedDict):
     models: list[str]
     categories: NotRequired[list[ModelCategory]]
     capability_overrides: NotRequired[dict[str, dict[str, Any]]]
+    default_capabilities: NotRequired[dict[str, Any]]
 
 
 _model_cache: Optional[ModelCatalog] = None
@@ -36,10 +39,15 @@ _refresh_task: Optional[asyncio.Task] = None
 # unrelated URLs, nor retain unbounded configuration history across source changes.
 _MAX_SOURCE_ADVISORIES = 32
 _source_retry_deadlines: dict[str, float] = {}
+_source_validators: OrderedDict[str, tuple[str, ModelCatalog]] = OrderedDict()
+MODELS_REFRESH_SECONDS = 60
+MODELS_FAILURE_REFRESH_SECONDS = 15
 MAX_MODELS_CONFIG_BYTES = 1024 * 1024
 MODELS_FETCH_TIMEOUT_SECONDS = 20.0
 DEFAULT_MODELS_CONFIG_URL = "https://raw.githubusercontent.com/zhu748/vertex2openai/main/vertexModels.json"
+GITHUB_MODELS_CONFIG_URL = "https://api.github.com/repos/zhu748/vertex2openai/contents/vertexModels.json?ref=main"
 FALLBACK_MODELS_CONFIG_URLS = [
+    GITHUB_MODELS_CONFIG_URL,
     "https://cdn.jsdelivr.net/gh/zhu748/vertex2openai@main/vertexModels.json",
 ]
 
@@ -146,11 +154,14 @@ def _normalize_models_config(data: object) -> ModelCatalog | None:
             if cleaned:
                 key = model.strip().lower()
                 capability_overrides[key] = _merge_capabilities(capability_overrides.get(key, {}), cleaned)
+    defaults = _clean_capabilities_dict(data.get("default_capabilities"))
     result: ModelCatalog = {"models": ordered_models}
     if categories:
         result["categories"] = categories
     if capability_overrides:
         result["capability_overrides"] = capability_overrides
+    if defaults:
+        result["default_capabilities"] = defaults
     return result
 
 
@@ -190,6 +201,9 @@ def _merge_models_config(remote: ModelCatalog, local: ModelCatalog) -> ModelCata
         merged["categories"] = merged_categories
     if overrides:
         merged["capability_overrides"] = overrides
+    defaults = _merge_capabilities(remote.get("default_capabilities", {}), local.get("default_capabilities", {}))
+    if defaults:
+        merged["default_capabilities"] = defaults
     return merged
 
 
@@ -264,12 +278,24 @@ class _SourceDeferred(Exception):
 
 async def _fetch_source(url, options, headers):
     advised = None
+    key = _source_key(url)
+    cached = _source_validators.get(key)
+    headers = dict(headers)
+    if url == GITHUB_MODELS_CONFIG_URL:
+        headers["accept"] = "application/vnd.github.raw+json"
+    if cached:
+        headers["if-none-match"] = cached[0]
     try:
         async with httpx.AsyncClient(**options) as client:
             # Resolution or another in-flight fetch may have installed a wait.
             if not _source_ready(url, time.monotonic()):
                 raise _SourceDeferred("上游仍要求等待")
             async with client.stream("GET", url, headers=headers) as response:
+                if response.status_code == 304 and cached:
+                    if _source_validators.get(key) is cached:
+                        _source_validators.move_to_end(key)
+                    log.info("[模型配置] 远程模型配置未变更（HTTP 304）。")
+                    return cached[1]
                 if response.status_code in (429, 503):
                     delay = retry_after_seconds(response.headers.get("retry-after"))
                     if delay:
@@ -278,7 +304,16 @@ async def _fetch_source(url, options, headers):
                         advised = _SourceDeferred(f"HTTP {response.status_code}，已按 Retry-After 暂停该来源")
                         raise advised
                 response.raise_for_status()
-                return json.loads(await read_limited_bytes(response, MAX_MODELS_CONFIG_BYTES))
+                data = json.loads(await read_limited_bytes(response, MAX_MODELS_CONFIG_BYTES))
+                catalog = _normalize_models_config(data)
+                etag = (response.headers or {}).get("etag")
+                if key is not None and catalog and catalog["models"]:
+                    _source_validators.pop(key, None)
+                    if etag:
+                        _source_validators[key] = (etag, catalog)
+                        if len(_source_validators) > _MAX_SOURCE_ADVISORIES:
+                            _source_validators.popitem(last=False)
+                return catalog
     except Exception as exc:
         if advised is not None and exc is not advised:
             # A teardown transport error must not turn an advised source into
@@ -304,7 +339,7 @@ async def fetch_and_parse_models_config() -> ModelCatalog | None:
                     options["proxy"] = build_httpx_proxy(resolved, verify=app_config.SSL_CERT_FILE or True)
                 return await _fetch_source(url, options, fp_headers)
             async with asyncio.timeout(MODELS_FETCH_TIMEOUT_SECONDS):
-                normalized = _normalize_models_config(await chain.run(fetch))
+                normalized = await chain.run(fetch)
             if normalized and normalized["models"]:
                 merged = _merge_models_config(normalized, _load_local_models_config())
                 category_count = len(merged.get("categories", []))
@@ -328,9 +363,18 @@ async def fetch_and_parse_models_config() -> ModelCatalog | None:
 
 def _current_capability_overrides() -> dict[str, dict[str, Any]]:
     """供 model_capabilities 取按模型能力覆盖：清单已装载读缓存，否则读本地清单。"""
-    catalog = _model_cache if _model_cache is not None else _load_local_models_config()
-    overrides = catalog.get("capability_overrides", {})
-    return overrides if isinstance(overrides, dict) else {}
+    catalog = _model_cache if _model_cache is not None else _with_default_capabilities(_load_local_models_config())
+    return catalog.get("capability_overrides", {})
+
+
+def _with_default_capabilities(catalog: ModelCatalog) -> ModelCatalog:
+    defaults = catalog.get("default_capabilities")
+    if not defaults:
+        return catalog
+    older_names = {"gemini-image", "gemini-live", "gemini-pro", "gemini-flash", "gemini-embedding"}
+    overrides = {key: defaults for model in catalog["models"]
+                 if re.fullmatch(r"gemini-[a-z]+", key := model.lower()) and key not in older_names}
+    return {**catalog, "capability_overrides": {**overrides, **catalog.get("capability_overrides", {})}}
 
 
 # 两个模块互不导入，经 capability_overrides 的来源登记衔接（避免循环依赖）。
@@ -344,7 +388,7 @@ async def get_models_config() -> ModelCatalog:
     async with _cache_lock:
         if _model_cache is None:
             log.info("[模型配置] 缓存为空，正在初始化模型列表。")
-            _model_cache = _load_local_models_config()
+            _model_cache = _with_default_capabilities(_load_local_models_config())
     return _model_cache
 
 
@@ -366,8 +410,10 @@ async def refresh_models_config_cache() -> bool:
             log.warn(f"[模型配置] 刷新失败，保留当前缓存：{type(exc).__name__}: {exc}")
             new_config = None
         ok = bool(new_config and new_config.get("models"))
-        _next_refresh_allowed = time.monotonic() + (3600 if ok else 300)
+        _next_refresh_allowed = time.monotonic() + (
+            MODELS_REFRESH_SECONDS if ok else MODELS_FAILURE_REFRESH_SECONDS)
         if ok:
+            new_config = _with_default_capabilities(new_config)
             if new_config != _model_cache:
                 _model_cache = new_config
                 from model_capabilities import clear_profile_cache
@@ -396,4 +442,5 @@ async def close_models_refresh() -> None:
         _refresh_task = None
     _next_refresh_allowed = 0.0
     _source_retry_deadlines.clear()
+    _source_validators.clear()
     _source_key.cache_clear()

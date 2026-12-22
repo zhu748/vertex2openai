@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="sky-day">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>代理管理 · agentplatform2api</title>
+  <link rel="icon" href="/static/avatar.webp">
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/proxy-pool.css">
+  <script>
+    try {
+      const theme = localStorage.getItem('ap2a_theme');
+      if (/^(sky|paper|pop|glass)-day$|^(star|lacquer|vinyl|glass)-night$/.test(theme))
+        document.documentElement.dataset.theme = theme;
+    } catch {}
+  </script>
+  <script defer src="/static/proxy-pool.js"></script>
+</head>
+<body class="pm-window">
+  <main id="proxy-manager" aria-label="代理管理">正在加载代理池…</main>
+</body>
+</html>

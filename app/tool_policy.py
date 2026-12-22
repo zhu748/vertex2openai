@@ -1,6 +1,6 @@
 """Shared search-tool recognition and explicit model-alias selection."""
 
-from model_capabilities import get_profile, split_model_alias
+from model_capabilities import get_profile, split_model_alias, translated_model_and_search
 from models import OpenAIRequest
 from schema_validation import SchemaValidationError
 
@@ -56,10 +56,7 @@ def validate_builtin_search_options(tool: dict, label: str) -> None:
 
 
 def has_search_suffix(model: str) -> bool:
-    # -search 后缀判定统一大小写不敏感（2026-11 C-9）：原生端点与
-    # model_capabilities / anti_truncation 均按 lower() 判，仅此处敏感，
-    # 造成跨通道行为分叉（大写变体经原生端点可用、OpenAI 通道报 404）。
-    return split_model_alias(model)[0].lower().endswith("-search")
+    return translated_model_and_search(split_model_alias(model)[0])[1]
 
 
 def search_suffix_has_priority(request) -> bool:

@@ -22,6 +22,7 @@ from request_connection import ClientConnection
 from request_tracking import configure as track_configure
 from request_tracking import current_trace, redact
 from runtime_state import app_state
+from proxy_pool import available as proxy_available
 from stream_cleanup import await_owned_close
 from streaming import HEARTBEAT_FRAME, SSE_NO_BUFFER_HEADERS, close_stream_response, is_event_stream, sse_frames
 from upstream_errors import extract_upstream_error
@@ -54,10 +55,10 @@ def _targets():
 def lab_targets(_auth: bool = Depends(require_auth)):
     targets = list(_targets())
     store = history.store
-    counts = store.credential_counts([target[0] for target in targets]) if store and store.available else None
+    usage = store.credential_stats([target[0] for target in targets]) if store and store.available else None
     return JSONResponse({"items": [
         {"id": id_, "label": label, "project_id": record.get("project_id", ""),
-         "calls": counts.get(id_, 0) if counts is not None else None}
+         **(usage.get(id_, {"calls": 0, "ok": 0, "err": 0}) if usage is not None else {"calls": None})}
         for id_, label, _, record in targets
     ]}, headers=NO_STORE)
 
@@ -67,6 +68,8 @@ def _prepare(body):
     if body.target != "auto" and target is None:
         raise HTTPException(400, "该凭证已不存在，请重新选择。")
     credential = (target[2], target[3]) if target else None
+    if credential and not proxy_available(app_state, credential[1]):
+        raise HTTPException(409, "该凭证的固定代理已停用或等待分配。")
     mode = app_state.get_channel_mode()
     channel = credential[0] if credential else {"api_key": "express", "web_proxy": "cookie", "mixed": "mixed"}[mode]
     project = credential[1].get("project_id") if credential else None

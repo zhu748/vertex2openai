@@ -128,7 +128,9 @@ class NativePinRetryMemoryTests(NativeSDKHarness):
             general_settings = runtime_state.app_state.get_committed_settings
 
             def committed(*keys):
-                return state.get_committed_settings(*keys) if keys == ("express_location",) else general_settings(*keys)
+                if keys == ("express_location", "express_location_fallback_enabled", "express_location_fallbacks"):
+                    return state.get_committed_settings(*keys)
+                return general_settings(*keys)
 
             first, first_owner = respond(404, MISSING)
             losing, losing_owner = respond(429, QUOTA, gated=True)

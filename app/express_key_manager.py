@@ -3,6 +3,7 @@ import threading
 from typing import List, Optional
 import config as app_config
 from runtime_state import app_state
+from proxy_pool import available as proxy_available
 from logger import log
 
 # Key 选择使用加密安全随机（random.shuffle 的 Mersenne Twister 可预测性
@@ -32,7 +33,7 @@ class ExpressKeyManager:
 
     def get_records(self) -> List[dict]:
         """当前启用且已提交的 Key 记录（从内存读取，不等待控制台写盘）。"""
-        return [r for r in app_state.get_express_keys() if r.get("enabled", True)]
+        return [r for r in app_state.get_express_keys() if r.get("enabled", True) and proxy_available(app_state, r)]
 
     def get_total_keys(self) -> int:
         return len(self.get_records())

@@ -19,6 +19,26 @@ class ContentPartText(BaseModel):
     type: Literal["text"]
     text: str
 
+
+ATTACHMENT_TYPES = frozenset({"file", "document", "input_audio"})
+
+
+def attachment_fields(part: dict) -> tuple[dict, str, str]:
+    """Find inline data or a source URL in supported OpenAI attachment shapes."""
+    kind = part["type"]
+    fields = part.get(kind)
+    if fields is None and kind == "document":
+        fields = part.get("file")
+    if not isinstance(fields, dict):
+        fields = {} if kind == "input_audio" else part
+    raw = next((fields[key].strip() for key in ("file_data", "data")
+                if isinstance(fields.get(key), str) and fields[key].strip()), "")
+    url = "" if kind == "input_audio" else next(
+        (fields[key].strip() for key in ("file_url", "file_uri", "fileUri", "url")
+         if isinstance(fields.get(key), str) and fields[key].strip()), "")
+    return fields, raw, url
+
+
 def normalize_content_part(part: Any) -> Any:
     """把 message.content 里的单个 part 归一成普通 dict。
 

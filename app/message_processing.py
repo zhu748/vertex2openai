@@ -4,23 +4,28 @@ import base64
 import html
 import json
 import math
+import mimetypes
 import re
 import time
 import uuid
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 import config as app_config
 from google.genai import types
 from image_history import ManagedImageHistory
 from image_processing import (
+    MAX_REMOTE_IMAGE_BYTES,
     decode_data_url_image,
     fetch_remote_image,
+    fetch_remote_media,
     optimize_image_bytes,
 )
 from tool_arguments import parse_tool_arguments
 from tool_history import current_signature_turn_start, first_wire_call_index, gemini_history_with_ids, history_call_signature
-from models import OpenAIMessage, file_data_is_image, file_data_markdown, message_text, normalize_content_part
+from models import (ATTACHMENT_TYPES, OpenAIMessage, attachment_fields, file_data_is_image,
+                    file_data_markdown, message_text, normalize_content_part)
 from response_validation import (
     complete_function_arguments,
     has_native_tool_payload,
@@ -552,6 +557,7 @@ def _ordinary_message_parts(message: OpenAIMessage, history: ManagedImageHistory
             content,
             _emit_text,
             lambda url: parts.append(_sdk_image_part(url, history)),
+            lambda attachment: parts.append(_sdk_attachment_part(attachment)),
         )
 
     if message_sig and exact_ordinary_parts is None:
@@ -687,7 +693,8 @@ def _attach_message_signature(parts: list, message_sig: bytes, signature_kind: s
     )
 
 
-def _iter_content_segments(content_list: list, on_text: Callable, on_image_url: Callable) -> None:
+def _iter_content_segments(content_list: list, on_text: Callable, on_image_url: Callable,
+                           on_attachment: Callable | None = None) -> None:
     """遍历 OpenAI 分段 content，把 text / image_url 分段派发给回调。
 
     三条转换管线（工具回合恢复 / 普通消息 / Cookie wire）共用的遍历骨架
@@ -715,6 +722,9 @@ def _iter_content_segments(content_list: list, on_text: Callable, on_image_url: 
             on_text(part_item.get("text") or "")
         elif part_item.get("type") == "image_url":
             on_image_url(_image_part_url(part_item))
+        elif (on_attachment and isinstance(kind := part_item.get("type"), str)
+              and kind in ATTACHMENT_TYPES):
+            on_attachment(part_item)
 
 
 def _image_part_url(part_item: dict) -> str:
@@ -776,6 +786,89 @@ def _wire_image_part(image_url: str, history: ManagedImageHistory | None = None)
     return {"inlineData": {"mimeType": mime, "data": base64.b64encode(raw).decode("ascii")}}
 
 
+_YOUTUBE_HOSTS = frozenset({"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"})
+_AUDIO_FORMATS = {"wav": "audio/wav", "mp3": "audio/mpeg", "flac": "audio/flac",
+                  "ogg": "audio/ogg", "m4a": "audio/mp4", "aac": "audio/aac",
+                  "pcm16": "audio/pcm"}
+
+
+def _attachment_string(*values) -> str:
+    return next((value.strip() for value in values if isinstance(value, str) and value.strip()), "")
+
+
+def _attachment_media(part: dict) -> tuple[bytes | str, str]:
+    """Read an explicit OpenAI attachment, preserving native URI media."""
+    audio = part.get("type") == "input_audio"
+    data, raw, url = attachment_fields(part)
+    mime = _attachment_string(data.get("mime_type"), data.get("mimeType")).lower()
+    if audio:
+        fmt = _attachment_string(data.get("format")).lower() or "wav"
+        mime = _AUDIO_FORMATS.get(fmt, "")
+    if url.startswith("data:") and not raw:
+        raw, url = url, ""
+    if raw.startswith("data:"):
+        mime, separator, raw = raw[5:].partition(";base64,")
+        if not separator:
+            raise SchemaValidationError("附件 data: URL 必须使用 Base64 编码。")
+        mime = mime.lower()
+    if not raw and not url:
+        raise SchemaValidationError("附件需要文件数据、HTTP(S) 链接或 gs:// 地址。")
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise SchemaValidationError("附件 URL 无效。") from None
+    filename = _attachment_string(data.get("filename"), data.get("name"), parsed.path)
+    mime = mime or mimetypes.guess_type(filename, strict=False)[0] or ""
+
+    if raw:
+        if len(raw) > 4 * ((MAX_REMOTE_IMAGE_BYTES + 2) // 3):
+            raise SchemaValidationError("附件超过 20 MB 上限。")
+        try:
+            payload = base64.b64decode(raw, validate=True)
+        except ValueError:
+            raise SchemaValidationError("附件的 Base64 数据无效。") from None
+        if not payload or len(payload) > MAX_REMOTE_IMAGE_BYTES:
+            raise SchemaValidationError("附件为空或超过 20 MB 上限。")
+    elif (parsed.scheme in ("http", "https") and host in _YOUTUBE_HOSTS and parsed.path.strip("/")
+          and parsed.username is None and parsed.password is None and port is None):
+        return url, "video/mp4"
+    elif parsed.scheme == "gs" and host and parsed.path.strip("/") and not parsed.username:
+        payload = url
+    elif parsed.scheme in ("http", "https"):
+        fetched = fetch_remote_media(url)
+        if not fetched or not fetched[0]:
+            raise SchemaValidationError("无法读取远程附件。请检查地址、响应大小和可访问性。")
+        payload, fetched_mime = fetched
+        if fetched_mime != "application/octet-stream":
+            mime = fetched_mime
+    else:
+        raise SchemaValidationError("附件 URL 必须使用 HTTP(S) 或 gs://。")
+    if not re.fullmatch(r"(?:application|audio|image|text|video)/[a-z0-9.+-]+", mime, re.ASCII):
+        raise SchemaValidationError("无法识别附件的 MIME 类型。请提供 mime_type 或带扩展名的文件名。")
+    if isinstance(payload, bytes) and mime.startswith("image/"):
+        try:
+            return optimize_image_bytes(payload, mime)
+        except ValueError:
+            raise SchemaValidationError("附件图片无法处理。请检查图片格式、大小及像素限制。") from None
+    return payload, mime
+
+
+def _sdk_attachment_part(part: dict) -> types.Part:
+    payload, mime = _attachment_media(part)
+    if isinstance(payload, str):
+        return types.Part.from_uri(file_uri=payload, mime_type=mime)
+    return types.Part.from_bytes(data=payload, mime_type=mime)
+
+
+def _wire_attachment_part(part: dict) -> dict:
+    payload, mime = _attachment_media(part)
+    if isinstance(payload, str):
+        return {"fileData": {"fileUri": payload, "mimeType": mime}}
+    return {"inlineData": {"data": base64.b64encode(payload).decode("ascii"), "mimeType": mime}}
+
+
 def openai_content_to_wire_parts(content: Any, history: ManagedImageHistory | None = None, *,
                                  thought: bool = False, literal_text: bool = False) -> List[Dict[str, Any]]:
     """OpenAI 的 message.content → batchGraphql 的 parts 列表（P1-2）。
@@ -812,6 +905,7 @@ def openai_content_to_wire_parts(content: Any, history: ManagedImageHistory | No
             content,
             _add_text_with_inline_images,
             lambda url: parts.append(_wire_image_part(url, history)),
+            lambda attachment: parts.append(_wire_attachment_part(attachment)),
         )
     return parts
 

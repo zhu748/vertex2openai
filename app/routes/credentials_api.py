@@ -24,6 +24,7 @@ from cookie_probe import probe_all as probe_cookie_accounts
 from cookie_refresh import RefreshInProgressError, refresh_once as refresh_cookie_accounts
 from lifecycle import start_background_task
 from proxy_resolver import validate_proxy_uri
+from proxy_pool import PoolConflict
 from proxy_config import ProxyFormatError, parse_proxy_list
 from credential_repository import CookieAccountConflictError, CredentialRevisionConflictError
 from runtime_state import app_state
@@ -124,7 +125,7 @@ async def save_express_keys(body: ExpressKeysBody, request: Request, _auth: bool
     try:
         receipt = await asyncio.to_thread(app_state.set_express_keys, body.keys,
                                           expected_revision=body.revision, with_revision=True)
-    except CredentialRevisionConflictError as exc:
+    except (CredentialRevisionConflictError, PoolConflict) as exc:
         return JSONResponse(status_code=409, content={"error": str(exc)}, headers={"Cache-Control": "no-store"})
     request.app.state.express_key_manager.refresh_keys()
     # 新加进来、还没有 Project ID 的 Key 立刻在后台探一次
@@ -207,7 +208,7 @@ async def save_cookie_accounts(body: CookieAccountsBody, _auth: bool = Depends(r
     try:
         receipt = await asyncio.to_thread(app_state.set_cookie_accounts, clean, preserve_cookie_ids=preserve_cookie_ids,
                                           expected_revision=body.revision, with_revision=True)
-    except (CookieAccountConflictError, CredentialRevisionConflictError) as exc:
+    except (CookieAccountConflictError, CredentialRevisionConflictError, PoolConflict) as exc:
         return JSONResponse(status_code=409, content={"error": str(exc)}, headers={"Cache-Control": "no-store"})
     return JSONResponse(content={"status": "success", **_cookie_accounts_payload(receipt)},
                         headers={"Cache-Control": "no-store"})

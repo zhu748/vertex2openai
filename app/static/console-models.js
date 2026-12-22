@@ -47,6 +47,7 @@ function setV(id, v) {
   if (!el) return;
   window.consoleForms?.clearError(el);
   el.removeAttribute('aria-invalid');
+  if (id === 'express_location_fallbacks' && Array.isArray(v)) v = v.join(', ');
   if (id === 'express_location') {
     // The settings API accepts locations outside this list of presets.
     // Preserve the actual saved value rather than displaying the empty route.
@@ -150,6 +151,8 @@ async function loadParams() {
     );
     setV('retry_backoff_mode', s.retry_backoff_mode || 'fixed');
     setV('debug_failed_request_body', s.debug_failed_request_body === true);
+    setV('express_location_fallback_enabled', s.express_location_fallback_enabled);
+    setV('express_location_fallbacks', s.express_location_fallbacks);
     [
       'img_compress_enabled',
       'fake_streaming',
@@ -1048,6 +1051,15 @@ async function saveSettings() {
     prefill_mode: $('prefill_mode').value,
     retry_backoff_mode: $('retry_backoff_mode').value,
     express_location: $('express_location').value,
+    express_location_fallback_enabled: $('express_location_fallback_enabled').checked,
+    express_location_fallbacks: [
+      ...new Set(
+        $('express_location_fallbacks')
+          .value.split(/[,，\s]+/)
+          .map((region) => region.trim())
+          .filter(Boolean)
+      )
+    ],
     prefill_suppress_thinking: $('prefill_suppress_thinking').checked,
     resumable_enabled: $('resumable_enabled').checked,
     keepalive_url: $('keepalive_url').value.trim(),

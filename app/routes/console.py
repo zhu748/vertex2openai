@@ -63,6 +63,12 @@ async def dashboard_ui(request: Request):
     return HTMLResponse(_load_template(name), headers={"Cache-Control": "no-store", "Vary": "Cookie"})
 
 
+@router.get("/proxies", response_class=HTMLResponse)
+async def proxy_window(request: Request):
+    name = "proxies.html" if is_authenticated(request) else "login.html"
+    return HTMLResponse(_load_template(name), headers={"Cache-Control": "no-store", "Vary": "Cookie"})
+
+
 class LoginBody(BaseModel):
     password: str
 

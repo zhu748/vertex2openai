@@ -37,6 +37,7 @@ npm run test:console
 ```
 
 真实浏览器与布局用 `npm run test:browser`，需要 Playwright Chromium。
+代理池验收运行 `python -m pytest -q tests/test_proxy_pool.py` 和 `npm run test:proxy-pool`。前者覆盖绑定、并发保存、回滚及本地 HTTP 代理探测。后者需要 Chromium，在独立临时目录启动三次 Uvicorn，比较两次重启与删除前后的 20 个账号，验证双窗口、草稿保留和移动端。浏览器内的测速响应由测试拦截，使用虚拟凭证。
 Go 桥接在 `proxybridge/` 中独立运行 `go test -race -count=1 -timeout=90s ./...`。
 
 根目录 `conftest.py` 统一初始化应用单例，并在测试模块之间清理状态。

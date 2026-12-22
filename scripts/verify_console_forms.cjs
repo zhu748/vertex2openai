@@ -49,7 +49,8 @@ async function main(beforeBootstrap){
    const conflict=Object.entries(body._expected).find(([key,old])=>old.present!==Object.hasOwn(baseline,key)||(old.present&&JSON.stringify(baseline[key])!==JSON.stringify(old.value)));
    if(conflict)return new Response(JSON.stringify({error:'已被另一页面修改，请重新加载后检查草稿再保存。',field:conflict[0]}),{status:409});
   }
-  if(target.pathname==='/api/settings/runtime')result={mode};
+  if(target.pathname==='/api/proxies')result={revision:'demo',accounts:[],nodes:[],global:[],auto_assign:false};
+  else if(target.pathname==='/api/settings/runtime')result={mode};
   else if(target.pathname==='/api/settings'){if(body)Object.assign(settings,Object.fromEntries(Object.entries(body).filter(([k])=>k!=='_expected')));result={...settings};}
   else if(target.pathname==='/api/capabilities')result={models:modelCatalog,capabilities:Object.fromEntries(modelCatalog.map(m=>[m,{...cap,is_image:m==='image'}])),overrides:{text:{...builtins.text,...overrides.text},...Object.fromEntries(Object.entries(overrides).filter(([m])=>m!=='text'))},saved_overrides:overrides,builtin_overrides:builtins};
   else if(target.pathname.startsWith('/api/model-overrides/')){const model=target.pathname.split('/').pop();if(method==='DELETE')delete overrides[model];else{const current={...overrides[model]};for(const key of body._inherit||[])delete current[key];Object.assign(current,Object.fromEntries(Object.entries(body).filter(([k])=>!['_inherit','_expected'].includes(k))));overrides[model]=current;}result={override:{...builtins[model],...overrides[model]},saved_override:{...overrides[model]}};}
@@ -822,7 +823,7 @@ async function main(beforeBootstrap){
    el('request-dialog').close();transport=null;
    check('Express fragment diagnostics distinguish upstream tool progress from later metadata');
   }
-  const ids=[...d.querySelectorAll('[id]')].map(e=>e.id);assert.equal(new Set(ids).size,ids.length);
+  const ids=[...d.querySelectorAll('[id]')].map(e=>e.id);assert.equal(new Set(ids).size,ids.length,'Duplicate IDs: '+ids.filter((id,i)=>ids.indexOf(id)!==i).join(','));
   assert.deepEqual(errors,[]);
   check('Stable request rows, pause/resume, pagination and unique DOM IDs');
   await w.loadParams();w.switchTab('runtime');

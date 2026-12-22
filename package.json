@@ -4,6 +4,7 @@
   "scripts": {
     "test:console": "node scripts/verify_console_forms.cjs",
     "test:browser": "node scripts/verify_console_ui.cjs",
+    "test:proxy-pool": "node scripts/verify_proxy_pool.cjs",
     "build:css": "tailwindcss --input scripts/dashboard.css --content 'app/templates/*.html,app/static/*.js' --output app/static/dashboard.css --minify",
     "format:console": "prettier --write \"app/static/*.js\"",
     "check:format": "prettier --check \"app/static/*.js\""

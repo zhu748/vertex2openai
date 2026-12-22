@@ -47,25 +47,23 @@ class CatalogVariantTests(unittest.TestCase):
         ids = model_catalog.catalog_variant_ids("gemini-3.8-flash", {})
         self.assertEqual(ids, ["gemini-3.8-flash", "gemini-3.8-flash-search"])
 
-    def test_image_model_has_no_search_variant_but_lists_resolution_tiers(self):
-        # 生图无 -search；2026-11 起目录展开分辨率后缀变体（gemini-image-gen
-        # 走 pro/未知生图档案：1K/2K/4K 三档；flash 档案另含 512）。
+    def test_image_model_lists_search_and_resolution_tiers(self):
         self.assertEqual(
             model_catalog.catalog_variant_ids("gemini-image-gen", {}),
-            ["gemini-image-gen", "gemini-image-gen-1k", "gemini-image-gen-2k",
+            ["gemini-image-gen", "gemini-image-gen-search", "gemini-image-gen-1k", "gemini-image-gen-2k",
              "gemini-image-gen-4k"],
         )
         self.assertFalse(model_catalog.search_variant_available("nano-banana-2.1"))
         # flash 生图含 512 档；单档模型（flash-lite 仅 1K）不展开。
         self.assertEqual(
             model_catalog.catalog_variant_ids("gemini-3.1-flash-image", {}),
-            ["gemini-3.1-flash-image", "gemini-3.1-flash-image-512",
+            ["gemini-3.1-flash-image", "gemini-3.1-flash-image-search", "gemini-3.1-flash-image-512",
              "gemini-3.1-flash-image-1k", "gemini-3.1-flash-image-2k",
              "gemini-3.1-flash-image-4k"],
         )
         self.assertEqual(
             model_catalog.catalog_variant_ids("gemini-3.1-flash-lite-image", {}),
-            ["gemini-3.1-flash-lite-image"],
+            ["gemini-3.1-flash-lite-image", "gemini-3.1-flash-lite-image-search"],
         )
         # 文本模型不展开分辨率变体（与 -search 互不影响）。
         self.assertEqual(
@@ -85,11 +83,9 @@ class CatalogVariantTests(unittest.TestCase):
         self.assertFalse(model_catalog.search_variant_available("gemini-3-pro-search"))
         self.assertFalse(model_catalog.search_variant_available("claude-sonnet-4-5"))
 
-    def test_search_rule_excludes_image_family_by_profile(self):
-        # 生图按档案判定而非 "image" 子串：nano-banana 家族名字里没有
-        # "image"，旧判据漏网误列 -search（2026-11 修正）。
-        self.assertFalse(model_catalog.search_variant_available("gemini-nano-banana-2.1"))
-        self.assertFalse(model_catalog.search_variant_available("gemini-3.1-flash-image"))
+    def test_search_rule_includes_supported_image_families(self):
+        self.assertTrue(model_catalog.search_variant_available("gemini-nano-banana-2.1"))
+        self.assertTrue(model_catalog.search_variant_available("gemini-3.1-flash-image"))
         self.assertTrue(model_catalog.search_variant_available("gemini-3.8-flash"))
 
 
@@ -148,8 +144,7 @@ class NativeCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("gemini-3.1-flash-image-4k-search", ids)
         self.assertNotIn("gemini-3.1-flash-lite-image-1k", ids)
         self.assertNotIn("nano-banana-2.1-search-4k", ids)
-        # 带 gemini 前缀的 nano-banana（生图档案）不再误列 -search。
-        self.assertNotIn("gemini-nano-banana-2.1-search", ids)
+        self.assertIn("gemini-nano-banana-2.1-search", ids)
 
     async def test_native_list_models_contains_search_variants(self):
         with mock.patch.object(gemini_native, "get_express_models",

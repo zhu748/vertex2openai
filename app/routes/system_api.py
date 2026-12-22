@@ -17,6 +17,7 @@ from proxy_resolver import classify_proxy_uri, validate_proxy_uri
 from proxy_config import (BRIDGE_PROXY_SCHEMES, FORM_PROXY_SCHEMES, ProxyFormatError,
                           build_proxy_uri, parse_proxy_list, proxy_fields)
 from proxy_failover import PROXY_FAILURE_STATUSES
+from proxy_pool import PoolConflict, ProxyPool
 from proxy_import import MAX_IMPORT_BYTES, preview_proxy_import
 from proxy_tls import build_httpx_proxy
 
@@ -115,6 +116,9 @@ async def healthz_head(request: Request):
 
 class ProxyTestBody(BaseModel):
     proxy_url: str = Field(default="", max_length=16384)
+    node_id: str = Field(default="", max_length=64)
+    ref: str = Field(default="", max_length=128)
+    revision: str = Field(default="", max_length=64)
     target: Literal["vertex", "cookie"] = "vertex"
 
 
@@ -176,13 +180,20 @@ async def parse_proxy(body: ProxyParseBody, _auth: bool = Depends(require_auth))
 
 @router.post("/api/proxy/test")
 async def test_proxy(body: ProxyTestBody, _auth: bool = Depends(require_auth), request: Request = None):
-    from proxy_resolver import ProxyUsage, current_proxy_usage
+    from proxy_resolver import ProxyResolveError, ProxyUsage, current_proxy_usage
 
     # SEC-P3-6：生产可经 DISABLE_PROXY_TEST 整体禁用本端点。
     if _PROXY_TEST_DISABLED:
         return JSONResponse(status_code=403, content={"ok": False, "code": "disabled",
                                                      "message": "代理连通性测试已被 DISABLE_PROXY_TEST 禁用。"})
 
+    if body.node_id or body.ref:
+        try:
+            candidate = await asyncio.to_thread(ProxyPool(app_state).test_uri, body.node_id, body.ref, body.revision)
+        except (ValueError, ProxyResolveError) as exc:
+            return JSONResponse(status_code=409 if isinstance(exc, PoolConflict) else 400,
+                                content={"ok": False, "message": str(exc)}, headers={"Cache-Control": "no-store"})
+        body = body.model_copy(update={"proxy_url": candidate})
     if not _probe_slots.acquire(blocking=False):
         return JSONResponse(status_code=429, content={"ok": False, "code": "busy", "message": "其他代理正在测试，请稍后重试。"},
                             headers={"Cache-Control": "no-store", "Retry-After": "2"})

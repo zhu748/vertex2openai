@@ -1,4 +1,8 @@
 {
+  "default_capabilities": {
+    "thinking_levels": ["minimal", "low", "medium", "high", "xhigh"],
+    "max_nonstream_output_tokens": 65536
+  },
   "categories": [
     {
       "id": "gemini-helium",

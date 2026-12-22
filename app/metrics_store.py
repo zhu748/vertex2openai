@@ -84,6 +84,12 @@ class MetricsStore:
                     calls INTEGER NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS credential_outcomes (
+                    target TEXT PRIMARY KEY,
+                    ok INTEGER NOT NULL,
+                    err INTEGER NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS call_records (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     created_at REAL NOT NULL,
@@ -186,6 +192,11 @@ class MetricsStore:
                         "INSERT INTO credential_usage (target, calls) VALUES (?, 1) "
                         "ON CONFLICT(target) DO UPDATE SET calls = calls + 1", (credential,),
                     )
+                    self._conn.execute(
+                        "INSERT INTO credential_outcomes (target, ok, err) VALUES (?, ?, ?) "
+                        "ON CONFLICT(target) DO UPDATE SET ok = ok + excluded.ok, err = err + excluded.err",
+                        (credential, req_ok, req_err),
+                    )
                 self._conn.commit()
                 return row_id
             except (ValueError, sqlite3.Error) as e:
@@ -194,6 +205,9 @@ class MetricsStore:
                 return None
 
     def credential_counts(self, targets: list[str]) -> dict[str, int]:
+        return {target: row["calls"] for target, row in self.credential_stats(targets).items()}
+
+    def credential_stats(self, targets: list[str]) -> dict[str, dict[str, int]]:
         with self._lock:
             if not self._conn or not targets:
                 return {}
@@ -201,9 +215,11 @@ class MetricsStore:
             for offset in range(0, len(targets), 256):
                 batch = targets[offset:offset + 256]
                 placeholders = ",".join("?" for _ in batch)
-                for target, calls in self._conn.execute(
-                        f"SELECT target, calls FROM credential_usage WHERE target IN ({placeholders})", batch):
-                    counts[target] = calls
+                for target, calls, ok, err in self._conn.execute(
+                        "SELECT u.target, u.calls, COALESCE(o.ok, 0), COALESCE(o.err, 0) "
+                        "FROM credential_usage u LEFT JOIN credential_outcomes o ON o.target = u.target "
+                        f"WHERE u.target IN ({placeholders})", batch):
+                    counts[target] = {"calls": calls, "ok": ok, "err": err}
             return counts
 
     def load_recent_records(self, limit: int = MAX_CALL_RECORDS) -> List[Dict[str, Any]]:
@@ -255,11 +271,15 @@ class MetricsStore:
         range_key: str = "all",
         *,
         uptime: float = 0.0,
+        model: str | None = None,
     ) -> Dict[str, Any]:
         rk = range_key if range_key in ("today", "7d", "all") else "all"
         today_d = date.today()
         week_start_s = (today_d - timedelta(days=6)).isoformat()
         where_sql, params = _range_filter(rk, today_d)
+        if model is not None:
+            where_sql = f"{where_sql} AND model = ?" if where_sql else "WHERE model = ?"
+            params = (*params, model)
 
         totals = _EmptyTotals()
         models_out: List[Dict[str, Any]] = []
@@ -291,9 +311,12 @@ class MetricsStore:
                     ).fetchall()
                     totals, models_out = _aggregate_model_rows(rows)
                     # 近 7 天每日请求总量（固定 7 天连续数组）
+                    model_clause = " AND model = ?" if model is not None else ""
+                    sp_params = (week_start_s,) if model is None else (week_start_s, model)
                     sp_rows = self._conn.execute(
-                        "SELECT day, SUM(req_total) AS total FROM daily_model_stats WHERE day >= ? GROUP BY day",
-                        (week_start_s,),
+                        "SELECT day, SUM(req_total) AS total FROM daily_model_stats "
+                        f"WHERE day >= ?{model_clause} GROUP BY day",
+                        sp_params,
                     ).fetchall()
                     day_totals = {str(r["day"]): int(r["total"] or 0) for r in sp_rows}
                 except Exception as e:

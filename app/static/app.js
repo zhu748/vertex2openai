@@ -10,10 +10,11 @@
   const TAB_TITLES = {
     overview: '数据概览',
     channel: '通道与凭证',
+    proxies: '代理管理',
     params: '模型参数',
     logs: '运行日志'
   };
-  const TAB_ORDER = { overview: 0, channel: 1, params: 2, logs: 3 };
+  const TAB_ORDER = { overview: 0, channel: 1, proxies: 2, params: 3, logs: 4 };
 
   let currentTab = 'overview';
   let channelSubMode = 'config';
@@ -231,6 +232,8 @@
       $('mobThemeOrb').className = `theme-swatch ${active.swatch} mob-theme-orb`;
     if ($('sideThemeDesc') && active) $('sideThemeDesc').textContent = active.desc;
     T.renderThemeFx(currentTheme, { tab: getCurrentSceneKey() });
+    T.renderHeroStages(currentTheme);
+    window.AP2A_ICONS?.applyThemeIcons(currentTheme);
   }
 
   let mobSheetOpen = false;
@@ -547,12 +550,46 @@
     if (sfxEnabled) playThemeSfx(currentTheme, 'theme');
   };
 
-  /* Audio tactile feedback ONLY — routine clicks never spam confetti particles */
   const SFX_CLICK_SEL = "button, summary.record-head, .channel-choice, .log-line, [role='tab']";
+  document.addEventListener(
+    'pointerdown',
+    (e) => {
+      if (currentTheme !== 'glass-day' && currentTheme !== 'glass-night') return;
+      if (fxPaused || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+      const el = e.target.closest?.(SFX_CLICK_SEL);
+      if (!el || el.disabled || e.button !== 0) return;
+      let host = $('themeTapHost');
+      if (!host) {
+        host = document.createElement('div');
+        host.id = 'themeTapHost';
+        host.className = 'lg-tap-host';
+        host.setAttribute('aria-hidden', 'true');
+        document.body.appendChild(host);
+      }
+      while (host.childElementCount >= 6) host.firstElementChild.remove();
+      const mode = currentTheme === 'glass-day' ? 'is-day' : 'is-night';
+      for (const [effect, lifetime] of [
+        ['ring', 600],
+        ['wave', 800]
+      ]) {
+        const wave = document.createElement('span');
+        wave.className = `lg-tap-${effect} ${mode}`;
+        wave.style.left = `${e.clientX}px`;
+        wave.style.top = `${e.clientY}px`;
+        host.appendChild(wave);
+        setTimeout(() => wave.remove(), lifetime);
+      }
+    },
+    { passive: true }
+  );
   document.addEventListener('click', (e) => {
     const el = e.target && e.target.closest ? e.target.closest(SFX_CLICK_SEL) : null;
     if (!el || el.disabled) return;
-    if (el.id === 'sideSfxBtn' || el.id === 'mobSfxBtn' || el.classList.contains('theme-chip'))
+    if (
+      el.id === 'sideSfxBtn' ||
+      el.id === 'mobSheetSfxBtn' ||
+      el.classList.contains('theme-card-3')
+    )
       return;
     const kind = el.hasAttribute('data-tab')
       ? 'tab'
@@ -601,9 +638,14 @@
   const dismissedPulse = new Set();
   const liveActionPending = new Set();
   let requestedStats = 0;
+  let expandedStatsModel = '';
+  let expandedStatsResponse = null;
+  let modelDetailRequest = 0;
 
   window.setRange = function (range, skipUrl) {
     currentRange = range === '7d' || range === 'all' ? range : 'today';
+    expandedStatsResponse = null;
+    if (expandedStatsModel) loadModelDetail(expandedStatsModel);
     lastStatsSig = '';
     document.querySelectorAll('[data-range]').forEach((b) => {
       const on = b.dataset.range === currentRange;
@@ -668,6 +710,7 @@
         lastStatsSig = sig;
         if (currentTab === 'overview') {
           renderOverview(d);
+          if (expandedStatsModel) loadModelDetail(expandedStatsModel);
           overviewDirty = false;
         } else {
           overviewDirty = true;
@@ -1132,9 +1175,11 @@
         const ttftTxt = m.avg_ttft != null ? `${Number(m.avg_ttft).toFixed(2)}s` : '—';
         const tpsTxt = m.avg_tps != null ? `${Number(m.avg_tps).toFixed(1)} tok/s` : '—';
         return `
+        <div class="model-insight-row">
         <div class="model-row">
           <div class="model-id">
-            <div class="model-name mono" translate="no" title="${escHtml(m.model)}">${escHtml(m.model)}</div>
+            <button type="button" class="btn-ghost model-name mono" data-model-insight="${escHtml(m.model)}"
+              aria-expanded="${expandedStatsModel === m.model}" translate="no" title="${escHtml(m.model)}">${escHtml(m.model)}</button>
             <div class="model-sub">${escHtml(m.channel || 'Express')} 通道 · 缓存 ${cacheInPromptPct.toFixed(0)}%</div>
           </div>
           <div class="model-calls num">
@@ -1162,6 +1207,10 @@
           </div>
           <div class="model-total num">${total > 0 ? fmtTok(total) : '—'}</div>
         </div>
+        <div class="model-insight-panel" ${expandedStatsModel === m.model ? '' : 'hidden'}>
+          ${expandedStatsModel === m.model ? modelDetailHtml() : ''}
+        </div>
+        </div>
       `;
       })
       .join('');
@@ -1172,6 +1221,71 @@
       expandWrap.innerHTML = '';
     }
   }
+
+  function modelDetailHtml() {
+    if (expandedStatsResponse === null)
+      return '<p class="muted-note" role="status">正在读取模型调用记录…</p>';
+    if (!expandedStatsResponse) return '<p class="muted-note">暂时无法读取模型调用记录。</p>';
+    const { recent, success, error, retries } = expandedStatsResponse;
+    return `<div class="model-insight">
+      <p class="muted-note">成功 ${fmtNum(success)} · 失败 ${fmtNum(error)} · 重试 ${fmtNum(retries)}</p>
+      <ul class="model-insight-history">${
+        (recent || [])
+          .map(
+            (row) => `<li>
+        <span class="mono">${escHtml(row.full_time || row.time || '')}</span>
+        ${renderRecordFinishPill(row)}
+        <span class="num">${Number(row.total_time || 0).toFixed(2)}s</span>
+        <span class="num">${row.tps ? `${row.tps_approx ? '≈' : ''}${Number(row.tps).toFixed(1)} tok/s` : '—'}</span>
+      </li>`
+          )
+          .join('') || '<li>该时间范围内暂无保留的调用明细。</li>'
+      }</ul>
+      <button type="button" class="btn btn-ghost btn-sm" data-model-records>查看此模型的调用记录</button>
+    </div>`;
+  }
+
+  async function loadModelDetail(model) {
+    const request = ++modelDetailRequest;
+    let detail = false;
+    try {
+      const response = await apiFetch(
+        `/api/stats/model/${encodeURIComponent(model)}?range=${currentRange}`
+      );
+      if (response.ok) detail = await response.json();
+    } catch (e) {}
+    if (request !== modelDetailRequest || expandedStatsModel !== model) return;
+    expandedStatsResponse = detail;
+    const panel = $('modelStatsList').querySelector('.model-insight-panel:not([hidden])');
+    if (panel) panel.innerHTML = modelDetailHtml();
+  }
+
+  $('modelStatsList').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-model-insight]');
+    if (button) {
+      const model = button.dataset.modelInsight;
+      const wasOpen = expandedStatsModel === model;
+      for (const current of $('modelStatsList').querySelectorAll('[data-model-insight]')) {
+        const open = !wasOpen && current === button;
+        current.setAttribute('aria-expanded', open ? 'true' : 'false');
+        const panel = current.closest('.model-insight-row').querySelector('.model-insight-panel');
+        panel.hidden = !open;
+        panel.innerHTML = '';
+      }
+      expandedStatsModel = wasOpen ? '' : model;
+      expandedStatsResponse = null;
+      if (!wasOpen) {
+        button.closest('.model-insight-row').querySelector('.model-insight-panel').innerHTML =
+          modelDetailHtml();
+        loadModelDetail(model);
+      }
+    } else if (event.target.closest('[data-model-records]')) {
+      recordModel = expandedStatsModel;
+      $('recordSearch').value = '';
+      window.setRecFilter('all', true);
+      activate('logs', 'records');
+    }
+  });
 
   /* ── Real Live Stream X-Ray Polling & Abort ── */
   function updateAvatarMood(activeList) {
@@ -1277,7 +1391,11 @@
         let s3Txt = '处理中';
         if (isFin) {
           s3Title = '4. 完成状态';
-          const frTxt = escHtml(it.finish_reason || (st === 'ok' ? 'STOP' : st.toUpperCase()));
+          const frTxt = escHtml(
+            st === 'ok' && (!it.finish_reason || /^stop$/i.test(it.finish_reason))
+              ? '成功'
+              : it.finish_reason || st.toUpperCase()
+          );
           if (st === 'error') s3Txt = it.note ? `${frTxt} (${escHtml(it.note)})` : frTxt;
           else if (st === 'cancelled') s3Txt = escHtml(it.note || '请求已中止');
           else {
@@ -1309,7 +1427,9 @@
             statusBadge = `<span class="pill warning" translate="no">${escHtml(it.finish_reason || '达上限/截断')}</span>`;
           } else {
             headTitle = '请求已完成';
-            statusBadge = `<span class="pill success" translate="no">${escHtml(it.finish_reason || 'STOP')}</span>`;
+            statusBadge = `<span class="pill success" translate="no">${escHtml(
+              it.finish_reason && !/^stop$/i.test(it.finish_reason) ? it.finish_reason : '成功'
+            )}</span>`;
           }
         }
 
@@ -1448,8 +1568,11 @@
 
   window.renderCredentialUsage = function () {
     document.querySelectorAll('[data-credential-usage]').forEach((el) => {
-      const count = credentialUsage.get(el.dataset.credentialUsage);
-      el.textContent = count == null ? '调用 —' : '调用 ' + fmtNum(count);
+      const usage = credentialUsage.get(el.dataset.credentialUsage);
+      el.textContent = usage?.calls == null ? '调用 —' : '调用 ' + fmtNum(usage.calls);
+      if (usage?.ok != null && usage?.err != null) {
+        el.textContent += ` · 成功 ${fmtNum(usage.ok)} · 失败 ${fmtNum(usage.err)}`;
+      }
     });
   };
 
@@ -1457,7 +1580,7 @@
     credentialUsageLoading ||= readJSON('/api/lab/targets')
       .then((data) => {
         const items = Array.isArray(data.items) ? data.items : [];
-        credentialUsage = new Map(items.map((item) => [item.id, item.calls]));
+        credentialUsage = new Map(items.map((item) => [item.id, item]));
         window.renderCredentialUsage();
         return items;
       })
@@ -2138,6 +2261,10 @@
   let recFilter = 'all';
   let openRecIds = {};
   let recordLimit = 50;
+  let recordModel = '';
+  let recordTotal = 0;
+  let matchingRecordTotal = 0;
+  let recordSearchTimer;
   let recordFetchId = 0;
   let deferredRecordRender = false;
   const truncatedRecordReasons = new Set([
@@ -2172,7 +2299,7 @@
     if (!skipUrl) syncUrlHash();
   };
 
-  window.setRecFilter = function (f) {
+  window.setRecFilter = function (f, skipFetch) {
     recFilter = f;
     recordLimit = 50;
     document.querySelectorAll('[data-recfilter]').forEach((b) => {
@@ -2180,12 +2307,13 @@
       b.classList.toggle('active', on);
       b.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
-    renderCallRecords();
+    if (!skipFetch) fetchRecords(true);
   };
 
   window.resetRecordFilters = function () {
     const search = $('recordSearch');
     search.value = '';
+    recordModel = '';
     window.setRecFilter('all');
     search.focus();
   };
@@ -2205,7 +2333,7 @@
           ? 'cancel'
           : 'error');
     if (b === 'ok')
-      return `<span class="pill success" translate="no">${escHtml(rawFr || '成功')}</span>`;
+      return `<span class="pill success" translate="no">${escHtml(rawFr && rawFr !== 'STOP' ? rawFr : '成功')}</span>`;
     if (b === 'retry_ok') return `<span class="pill warning">成功（重试×${rt}）</span>`;
     if (b === 'trunc') {
       if (
@@ -2235,17 +2363,12 @@
       return;
     }
     deferredRecordRender = false;
-    const search = $('recordSearch').value.trim().toLowerCase();
-    const list = CALL_RECORDS.filter(
-      (r) =>
-        (recFilter === 'all' || r.group === recFilter) &&
-        (!search || `${r.model || ''} ${r.trace_id || ''}`.toLowerCase().includes(search))
-    );
+    const list = CALL_RECORDS;
     const more = $('recordMore');
-    more.classList.toggle('is-hidden', list.length <= recordLimit);
-    more.textContent = `显示更多（${Math.min(recordLimit, list.length)} / ${list.length}）`;
+    more.classList.toggle('is-hidden', list.length >= matchingRecordTotal);
+    more.textContent = `显示更多（${list.length} / ${matchingRecordTotal}）`;
     if (!list.length) {
-      if (CALL_RECORDS.length === 0) {
+      if (recordTotal === 0) {
         box.innerHTML = `<div class="empty-state" data-empty="records">
           <p>暂无调用记录。发起一次实测或客户端对话后，此处将持久化展示模型、缓存命中率、耗时分段与 Token 明细。</p>
           <button type="button" class="btn btn-ghost btn-sm" onclick="jumpToModelTest()">发起一次实测</button>
@@ -2329,7 +2452,7 @@
                 ${bodyT > 0 ? `<div class="t-gen" style="width:${((bodyT / tSum) * 100).toFixed(1)}%"></div>` : ''}
               </div>
               <div class="timing-legend num">
-                <span><i class="swatch-dot" style="background:var(--warning)" aria-hidden="true"></i> 首回复 ${r.ttft == null ? '—' : connT.toFixed(2) + 's'}</span>
+                <span><i class="swatch-dot" style="background:var(--warning)" aria-hidden="true"></i> 首回复 ${r.conn_time == null && r.ttft == null ? '—' : connT.toFixed(2) + 's'}</span>
                 <span><i class="swatch-dot" style="background:var(--think)" aria-hidden="true"></i> 思考 ${thinkT.toFixed(2)}s</span>
                 <span><i class="swatch-dot" style="background:var(--accent)" aria-hidden="true"></i> 吐字 ${bodyT.toFixed(2)}s</span>
                 ${r.has_usage ? `<span style="margin-inline-start:auto;">入 ${fmtNum(pTk)}${cachedTk > 0 ? ` (缓 ${fmtNum(cachedTk)})` : ''} / 思 ${fmtNum(thTk)} / 正 ${fmtNum(outTk)}</span>` : ''}
@@ -2351,27 +2474,60 @@
 
   $('recordSearch').addEventListener('input', () => {
     recordLimit = 50;
-    renderCallRecords();
+    ++recordFetchId;
+    clearTimeout(recordSearchTimer);
+    recordSearchTimer = setTimeout(() => fetchRecords(true), 200);
+  });
+  $('recModelFilter').addEventListener('change', (event) => {
+    recordModel = event.target.value;
+    recordLimit = 50;
+    fetchRecords(true);
   });
   $('recordMore').addEventListener('click', () => {
-    recordLimit += 50;
-    renderCallRecords();
+    recordLimit = Math.min(500, recordLimit + 50);
+    fetchRecords(true);
   });
   $('recordList').addEventListener('focusout', () => {
     if (deferredRecordRender) queueMicrotask(() => renderCallRecords(false));
   });
 
-  async function fetchRecords() {
+  let lastRecordQuery = '';
+  async function fetchRecords(force = false) {
     const request = ++recordFetchId;
+    const query = new URLSearchParams({
+      limit: String(recordLimit),
+      group: recFilter,
+      model: recordModel,
+      search: $('recordSearch').value.trim().slice(0, 512)
+    }).toString();
     try {
-      const r = await apiFetch('/api/records');
+      const r = await apiFetch(`/api/records?${query}`);
       if (!r.ok) return;
       const d = await r.json();
       if (request !== recordFetchId) return;
-      const changed = typeof d.version !== 'number' || d.version !== lastRecordsVersion;
+      const changed =
+        query !== lastRecordQuery ||
+        typeof d.version !== 'number' ||
+        d.version !== lastRecordsVersion;
+      lastRecordQuery = query;
       lastRecordsVersion = typeof d.version === 'number' ? d.version : lastRecordsVersion;
       CALL_RECORDS = Array.isArray(d.records) ? d.records : [];
-      const tot = Number(d.total || 0);
+      const tot = (recordTotal = Number(d.total || 0));
+      matchingRecordTotal = Number(d.filtered_total ?? CALL_RECORDS.length);
+      const models = [
+        ...new Set([...(d.models || []), ...(recordModel ? [recordModel] : [])])
+      ].sort();
+      const select = $('recModelFilter');
+      if (
+        JSON.stringify([...select.options].slice(1).map((option) => option.value)) !==
+        JSON.stringify(models)
+      ) {
+        select.replaceChildren(
+          new Option('全部模型', ''),
+          ...models.map((model) => new Option(model, model))
+        );
+      }
+      select.value = recordModel;
       const okc = Number(d.ok_count || 0);
       const errc = Number(d.err_count || 0);
       $('navRecBadge').textContent = String(tot);
@@ -2387,18 +2543,18 @@
       if (changed) {
         const ids = new Set(CALL_RECORDS.map((row) => String(row.id)));
         openRecIds = Object.fromEntries(Object.entries(openRecIds).filter(([id]) => ids.has(id)));
-        renderCallRecords(false);
+        renderCallRecords(force);
       }
     } catch (e) {}
   }
 
   window.clearCallRecords = function () {
-    if (!CALL_RECORDS.length) {
+    if (!recordTotal) {
       showToast('当前没有可清空的调用记录');
       return;
     }
     openConfirmModal({
-      title: `清空全部 ${CALL_RECORDS.length} 条调用记录？`,
+      title: `清空全部 ${recordTotal} 条调用记录？`,
       desc: '仅清空持久化调用明细列表，概览页历史聚合统计不受影响。清空后无法恢复。',
       confirmLabel: '清空调用记录',
       onConfirm: async () => {
@@ -2505,6 +2661,8 @@
     $('view-runtime').classList.toggle('hidden', view !== 'runtime');
     $('view-params').classList.toggle('hidden', view !== 'params');
     $('view-channel').classList.toggle('hidden', view !== 'channel');
+    $('view-proxies')?.classList.toggle('hidden', view !== 'proxies');
+    if (view === 'proxies') window.proxyPool?.refresh();
     window.consoleForms?.layout();
     if (view === 'overview') queueMicrotask(fetchRecentMetrics);
     if (view === 'requests') window.requestMonitor?.refresh();
@@ -2540,6 +2698,20 @@
       if (active) button.setAttribute('aria-current', 'page');
       else button.removeAttribute('aria-current');
     });
+    const mobileNav = document.querySelector('.mobile-bottom-nav');
+    mobileNav?.style.setProperty('--mob-tab-idx', String(TAB_ORDER[tab]));
+    const droplet = $('mobNavDroplet');
+    if (
+      droplet &&
+      previous !== tab &&
+      !fxPaused &&
+      (currentTheme === 'glass-day' || currentTheme === 'glass-night') &&
+      !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ) {
+      droplet.classList.remove('is-morphing');
+      void droplet.offsetWidth;
+      droplet.classList.add('is-morphing');
+    }
     if (tab === 'params' && sub) window.setParamsSub(sub, true);
     else if (tab === 'logs' && sub) window.setLogsSub(sub, true);
     else {

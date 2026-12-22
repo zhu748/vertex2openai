@@ -22,6 +22,34 @@ def error_status(error: Exception) -> int | None:
     return None
 
 
+def adapt_thinking_config(config: dict, status: int | None, detail: str, *,
+                          config_key: str = "thinking_config", level_key: str = "thinking_level") -> dict | None:
+    """Return one smaller configuration for an explicit provider validation error."""
+    original = config.get(config_key)
+    if status != 400 or not isinstance(original, dict) or not original:
+        return None
+    message = detail.lower().replace("_", "").replace(" ", "")
+    if not ("thinkinglevel" in message or "thinkingconfig" in message):
+        return None
+    if not any(word in message for word in ("unsupported", "notsupported", "doesnotsupport",
+                                             "invalid", "unknown", "notallowed", "mustbeoneof")):
+        return None
+    reduced = dict(config)
+    if "thinkinglevel" not in message or level_key not in original:
+        reduced.pop(config_key)
+        return reduced
+    level = str(original[level_key]).upper()
+    if fallback := {"MINIMAL": "LOW", "XHIGH": "HIGH"}.get(level):
+        reduced[config_key] = {**original, level_key: fallback}
+    else:
+        remaining = {key: value for key, value in original.items() if key != level_key}
+        if remaining:
+            reduced[config_key] = remaining
+        else:
+            reduced.pop(config_key)
+    return reduced
+
+
 def create_openai_error_response(status_code: int, message: str, error_type: str) -> dict[str, Any]:
     safe_message = redact(message)
     return {"error": {"message": safe_message, "type": error_type, "code": status_code, "param": None}}
