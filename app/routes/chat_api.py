@@ -199,7 +199,7 @@ async def _resumable_stream(fastapi_request: Request, request_obj: OpenAIRequest
             buf, lambda: pump_stream(buf, resp.body_iterator, chat_proof=candidate),
             close=stream_response_closer(resp),
         )
-        print(f"📦 [续传缓冲] {stream_id}（{id_src}）：后台泵已启动，上游读取与前端连接解绑。")
+        log.info(f"📦 [续传缓冲] {stream_id}（{id_src}）：后台泵已启动，上游读取与前端连接解绑。")
         return resp
 
     setup_task = resumable_store.start_pump(buf, start_stream)

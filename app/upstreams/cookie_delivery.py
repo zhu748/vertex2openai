@@ -451,7 +451,7 @@ async def deliver_image_frames(gen: "CookieGeneration") -> AsyncIterator[str]:
             if done:
                 break
             if await gen.fastapi_request.is_disconnected():
-                print("ℹ️ [Studio] 客户端已断开连接，取消生图收集。")
+                log.info("ℹ️ [Studio] 客户端已断开连接，取消生图收集。")
                 return
             yield HEARTBEAT_FRAME
         try:
@@ -949,7 +949,7 @@ async def deliver_stream_events(gen: "CookieGeneration") -> AsyncIterator[str]:
     for attempt in range(gen.retry_max + 1):
         # 客户端已断开则立即停止，避免无谓的上游调用与重试
         if await gen.fastapi_request.is_disconnected():
-            print("ℹ️ [Studio] 客户端已断开连接，停止流式重试。")
+            log.info("ℹ️ [Studio] 客户端已断开连接，停止流式重试。")
             return
         if attempt:
             stats.add_retry()
@@ -979,7 +979,7 @@ async def deliver_stream_events(gen: "CookieGeneration") -> AsyncIterator[str]:
         # Upstream events and their client lease are closed before backoff or final framing.
         if st.retry_error is not None:
             if await gen.fastapi_request.is_disconnected():
-                print("ℹ️ [Studio] 客户端已断开连接，取消后续重试。")
+                log.info("ℹ️ [Studio] 客户端已断开连接，取消后续重试。")
                 return
             async for hb in backoff.heartbeats(
                 attempt, error=str(st.retry_error), label="可重试拥堵/限流",
@@ -987,7 +987,7 @@ async def deliver_stream_events(gen: "CookieGeneration") -> AsyncIterator[str]:
             ):
                 yield hb
             if await gen.fastapi_request.is_disconnected():
-                print("ℹ️ [Studio] 客户端已断开连接，取消后续重试。")
+                log.info("ℹ️ [Studio] 客户端已断开连接，取消后续重试。")
                 return
             gen.start_time = time.time()
             continue
@@ -1386,7 +1386,7 @@ async def deliver_collect_response(gen: "CookieGeneration") -> "Response":
     for attempt in range(gen.retry_max + 1):
         # 客户端已断开则立即停止，避免无谓的上游调用与重试
         if await gen.fastapi_request.is_disconnected():
-            print("ℹ️ [Studio] 客户端已断开连接，停止非流式重试。")
+            log.info("ℹ️ [Studio] 客户端已断开连接，停止非流式重试。")
             return _client_gone("客户端已断开连接，请求已取消。")
         if attempt:
             stats.add_retry()

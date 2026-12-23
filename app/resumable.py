@@ -805,7 +805,7 @@ class ResumableBuffer:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                print(f"⚠️ [续传缓冲] {self.id} 超窗取消上游失败（已忽略）：{type(exc).__name__} - {exc}")
+                log.warn(f"⚠️ [续传缓冲] {self.id} 超窗取消上游失败（已忽略）：{type(exc).__name__} - {exc}")
 
         try:
             self._grace_task = asyncio.create_task(expire())
@@ -1082,8 +1082,8 @@ class ResumableStore:
     async def _grace_expired(self, buf: ResumableBuffer) -> None:
         """断开超过续传窗口且无人续接：直接取消仍在运行的后台上游请求。"""
         grace = buf.last_disconnect_grace_seconds or 0.0
-        print(f"🚫 [续传缓冲] {buf.id}：客户端断开已超过续传窗口（{grace:g} 秒）且无人续接，"
-              "已取消后台上游请求，不再等待整轮期限。")
+        log.info(f"🚫 [续传缓冲] {buf.id}：客户端断开已超过续传窗口（{grace:g} 秒）且无人续接，"
+                 "已取消后台上游请求，不再等待整轮期限。")
         await self.retire_expired(buf)
 
     async def require_resume_window(self, buf):
@@ -1270,7 +1270,7 @@ class ResumableStore:
                     await self._retire_locked(buf, deadline=True)
             await self._evict_locked()
         if removed:
-            print(f"🧹 [续传缓冲] 已清理 {removed} 个过期响应缓冲。")
+            log.info(f"🧹 [续传缓冲] 已清理 {removed} 个过期响应缓冲。")
         return removed
 
     async def sweeper_loop(self, interval: float = 60.0) -> None:
@@ -1281,7 +1281,7 @@ class ResumableStore:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                print(f"⚠️ [续传缓冲] 清理任务异常（已忽略）：{type(e).__name__} - {e}")
+                log.warn(f"⚠️ [续传缓冲] 清理任务异常（已忽略）：{type(e).__name__} - {e}")
 
 
 resumable_store = ResumableStore()
@@ -1391,14 +1391,14 @@ async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any], *
         await buf.finish(status, error=stream_error, status_code=stream_error_code,
                          terminal_frame=terminal or DONE_FRAME, chat_origins=origins)
         accepted_outcome = "error" if status == "error" else "succeeded"
-        print(f"📦 [续传缓冲] {buf.id} 上游读取结束，状态={buf.status}，共 {len(buf.events)} 个事件已落缓冲。")
+        log.info(f"📦 [续传缓冲] {buf.id} 上游读取结束，状态={buf.status}，共 {len(buf.events)} 个事件已落缓冲。")
     except (asyncio.CancelledError, StreamDeadlineExceeded):
         # The deadline/store owns cancellation status. Finishing here would
         # hide a 504 from the outer deadline and omit the terminal error frame.
         raise
     except Exception as e:
         msg = f"{type(e).__name__} - {e}"
-        print(f"❌ [续传缓冲] {buf.id} 上游读取失败：{msg}")
+        log.error(f"❌ [续传缓冲] {buf.id} 上游读取失败：{msg}")
         from upstream_errors import extract_upstream_error
         code, message = extract_upstream_error(e)
         await buf.fail(message, code, within_deadline=not isinstance(terminal, ReplaySourceTerminal))

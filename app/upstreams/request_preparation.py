@@ -80,11 +80,11 @@ def prepare_messages(
         request = request.model_copy(update={"messages": messages})
         log.info(_prefill_log(mode, prefill_text))
     elif prefill_text:
-        print(
+        log.info(
             f"🩹 [预填充兼容] 该模型支持 model 结尾，预填充原生透传（{len(prefill_text)} 字），模型将直接续写。"
         )
     else:
-        print("ℹ️ [预填充兼容] 未检测到可续写的 assistant 文本预填充。")
+        log.info("ℹ️ [预填充兼容] 未检测到可续写的 assistant 文本预填充。")
     if active and profile["thinking_kind"] == "level" and settings.get("prefill_suppress_thinking", True):
-        print("🧠 [预填充兼容] 按预填充策略请求模型的最低合法思考档，并设置 includeThoughts=false。")
+        log.info("🧠 [预填充兼容] 按预填充策略请求模型的最低合法思考档，并设置 includeThoughts=false。")
     return request, prefill_text, active

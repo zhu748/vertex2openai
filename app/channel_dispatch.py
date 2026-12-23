@@ -258,7 +258,7 @@ async def try_channel_fallback(
 ):
     """启动备用通道调用；失败返回 None（由调用方回退主通道错误）。"""
     async def attempt():
-        print(
+        log.info(
             f"🔁 [跨通道兜底] 主通道[{primary_label}]{reason}，"
             f"自动切换至[{_channel_label(fallback_channel)}]接力完成回复。"
         )
@@ -278,8 +278,8 @@ async def try_channel_fallback(
         code, msg = extract_upstream_error(exc)
         # This is an attempt, not an additional request failure. The caller
         # will surface either a standby outcome or the original failure.
-        print(f"❌ [跨通道兜底] 备用通道[{_channel_label(fallback_channel)}]启动失败："
-              f"HTTP {code} | {str(msg)[:200]}")
+        log.error(f"❌ [跨通道兜底] 备用通道[{_channel_label(fallback_channel)}]启动失败："
+                  f"HTTP {code} | {str(msg)[:200]}")
         return None
 
 
@@ -385,7 +385,7 @@ async def stream_with_fallback_frames(
         alt_code = getattr(alt, "status_code", 502)
         if alt_code >= 400:
             standby_hint = response_retry_after(alt)
-        print(f"ℹ️ [跨通道兜底] 备用通道[{fallback_label}]未返回流式响应（HTTP {alt_code}），回放主通道错误。")
+        log.info(f"ℹ️ [跨通道兜底] 备用通道[{fallback_label}]未返回流式响应（HTTP {alt_code}），回放主通道错误。")
     if primary_failure is not None:
         primary_failure.add_error()  # restores the proposal on this pull
     yield _stream_error_with_standby_delay(pending_error_frame, standby_hint)
@@ -441,7 +441,7 @@ async def _apply_stream_fallback(
         return alt
     if getattr(alt, "status_code", 502) < 400:
         return alt
-    print(f"ℹ️ [跨通道兜底] 备用通道也未能接手（HTTP {getattr(alt, 'status_code', 502)}），返回主通道错误。")
+    log.info(f"ℹ️ [跨通道兜底] 备用通道也未能接手（HTTP {getattr(alt, 'status_code', 502)}），返回主通道错误。")
     _carry_stream_setup_standby_delay(result, response_retry_after(alt))
     return result
 
@@ -469,7 +469,7 @@ async def apply_json_fallback(
         return result
     if getattr(alt, "status_code", 502) < 400:
         return alt
-    print(f"ℹ️ [跨通道兜底] 备用通道非流式也失败（HTTP {getattr(alt, 'status_code', 502)}），返回主通道错误。")
+    log.info(f"ℹ️ [跨通道兜底] 备用通道非流式也失败（HTTP {getattr(alt, 'status_code', 502)}），返回主通道错误。")
     _carry_standby_delay(result, getattr(alt, "headers", {}).get("retry-after"))
     return result
 

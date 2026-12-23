@@ -404,7 +404,7 @@ def _tool_result_parts(
         except Exception as e:
             if media:
                 raise SchemaValidationError("当前 SDK 无法构造工具图片结果。") from e
-            print(f"⚠️ [工具调用] 构造 FunctionResponse 失败，将回退为基础形式：{e}")
+            log.warn(f"⚠️ [工具调用] 构造 FunctionResponse 失败，将回退为基础形式：{e}")
             resp_part = types.Part.from_function_response(
                 name=function_name, response=tool_output_data
             )
@@ -444,7 +444,7 @@ def _assistant_tool_parts(
                 part_kwargs["thought_signature"] = sdk_thought_signature_field(thought_sig_bytes)
             fc_part = types.Part(**part_kwargs)
         except Exception as e:
-            print(f"⚠️ [工具调用] 构造 FunctionCall 失败，将回退为基础形式：{e}")
+            log.warn(f"⚠️ [工具调用] 构造 FunctionCall 失败，将回退为基础形式：{e}")
             fc_part = types.Part.from_function_call(
                 name=function_name, args=parsed_arguments
             )

@@ -986,7 +986,7 @@ def _warn_sync_resolve_blocked_loop(kind: str, started: float) -> None:
         asyncio.get_running_loop()
     except RuntimeError:
         return  # 工作线程 / 无循环：同步调用合法
-    print(
+    log.warn(
         f"⚠️ [代理解析] resolve_proxy_uri({kind}) 在事件循环线程上同步冷启动子进程，"
         f"本次阻塞 {elapsed:.1f} 秒（全部并发请求停摆）；"
         "异步上下文请改用 resolve_proxy_uri_async，或先经它预热使缓存命中。"

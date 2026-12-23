@@ -1,18 +1,10 @@
 {
-  "app/channel_dispatch.py": 5,
   "app/credential_manager.py": 1,
   "app/lifecycle.py": 24,
-  "app/message_processing.py": 2,
   "app/proxies/protocols.py": 3,
-  "app/proxy_resolver.py": 1,
   "app/request_tracking.py": 1,
-  "app/resumable.py": 6,
-  "app/routes/chat_api.py": 1,
   "app/routes/console.py": 3,
   "app/thought_signatures.py": 1,
-  "app/upstreams/cookie_delivery.py": 5,
   "app/upstreams/cookie_request.py": 2,
-  "app/upstreams/express_pipeline.py": 5,
-  "app/upstreams/express_sdk.py": 3,
-  "app/upstreams/request_preparation.py": 3
+  "app/upstreams/express_pipeline.py": 5
 }

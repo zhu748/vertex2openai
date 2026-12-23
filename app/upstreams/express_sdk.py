@@ -187,7 +187,7 @@ class ExpressSDKUpstream(BaseUpstream):
             # Resolve protocol bridges asynchronously and skip failed candidates.
             client_to_use = await client_for(key_record)
         except ProxyResolveError as e:
-            print(f"❌ [出站代理] {e}")
+            log.error(f"❌ [出站代理] {e}")
             return JSONResponse(
                 status_code=502,
                 content=create_openai_error_response(502, f"出站代理不可用：{e}", "proxy_error"),
@@ -299,7 +299,7 @@ class ExpressSDKUpstream(BaseUpstream):
 
         base_model_name, is_grounded_search, model_error = normalize_model_name(request_obj.model)
         if model_error:
-            print(f"❌ [模型名称] {model_error} 收到的模型名：{request_obj.model}")
+            log.error(f"❌ [模型名称] {model_error} 收到的模型名：{request_obj.model}")
             return JSONResponse(
                 status_code=400,
                 content=create_openai_error_response(400, model_error, "invalid_request_error"),
@@ -408,7 +408,7 @@ class ExpressSDKUpstream(BaseUpstream):
                     "image_config",
                 )
             }
-            print(f"🔎 [出站调试] Express 通道 候选生成参数（输出上限按最终调用方式裁剪）={_dbg}")
+            log.info(f"🔎 [出站调试] Express 通道 候选生成参数（输出上限按最终调用方式裁剪）={_dbg}")
 
         return _ExpressGeneration(
             request_obj=request_obj, prefill_text=prefill_text, prefill_active=prefill_active,
