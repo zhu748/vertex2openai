@@ -517,21 +517,7 @@ def _require_no_continuation(parsed: dict) -> None:
         raise SchemaValidationError("Cookie 通道不支持原生 continuationToken；请使用可原样传输此字段的通道。")
 
 
-def native_request_to_variables(parsed: dict, model_name: str, project_id: str,
-                                *, requested_model: str = "") -> dict:
-    """Gemini 原生请求体 → batchGraphql variables（未包信封）。
-
-    raises SchemaValidationError：结构化输出被策略拒绝（与 OpenAI 通道同口径）。
-    """
-    model_name = cookie_model_id(model_name, project_id)
-    _require_no_continuation(parsed)
-    parsed = _proto_message(parsed, _REQUEST_FIELDS)
-    if parsed.get("cachedContent") is not None:
-        raise SchemaValidationError("Cookie 通道无法保留 cachedContent 上下文，请改用 Express 通道。")
-    profile = mc.apply_sampling_policy(
-        mc.get_profile(model_name), app_state.get_model_settings(model_name)
-    )
-
+def _prepare_native_generation_config(parsed: dict, profile: dict) -> dict:
     gen = parsed.get("generationConfig")
     gen = dict(gen) if isinstance(gen, dict) else {}
     # Null on these declared ProtoJSON fields means absent. Preserve nulls in
@@ -579,22 +565,11 @@ def native_request_to_variables(parsed: dict, model_name: str, project_id: str,
                 {k: v for k, v in schema.items() if k != "$schema"})
     if profile["is_image"] and not gen.get("responseModalities"):
         gen["responseModalities"] = ["TEXT", "IMAGE"]
+    return gen
 
-    for key in _DROPPED_NATIVE_KEYS:
-        if parsed.get(key) is not None:
-            log.warn(f"[Cookie 原生桥] 上游 GraphQL 协议不支持 {key}，已丢弃。")
 
-    variables: dict[str, Any] = {
-        "contents": parsed.get("contents") or [],
-        "model": f"projects/{project_id}/locations/global/publishers/google/models/{model_name}",
-        "generationConfig": gen,
-        "safetySettings": parsed.get("safetySettings") or native_default_safety_settings(),
-    }
-
-    system = _normalize_system_instruction(parsed.get("systemInstruction"))
-    if system:
-        variables["systemInstruction"] = system
-
+def _attach_native_tools(variables: dict[str, Any], parsed: dict, profile: dict,
+                         model_name: str, requested_model: str) -> None:
     declarations, use_search, names = _native_tools_to_variables(parsed.get("tools"))
     tool_config = _sanitize_tool_config(parsed.get("toolConfig"), names)
     function_config = (tool_config or {}).get("functionCallingConfig")
@@ -623,6 +598,38 @@ def native_request_to_variables(parsed: dict, model_name: str, project_id: str,
             variables["toolConfig"] = tool_config
     elif use_search and profile["supports_search"]:
         variables["tools"] = [{"googleSearch": {}}]
+
+
+def native_request_to_variables(parsed: dict, model_name: str, project_id: str,
+                                *, requested_model: str = "") -> dict:
+    """Gemini 原生请求体 → batchGraphql variables（未包信封）。
+
+    raises SchemaValidationError：结构化输出被策略拒绝（与 OpenAI 通道同口径）。
+    """
+    model_name = cookie_model_id(model_name, project_id)
+    _require_no_continuation(parsed)
+    parsed = _proto_message(parsed, _REQUEST_FIELDS)
+    if parsed.get("cachedContent") is not None:
+        raise SchemaValidationError("Cookie 通道无法保留 cachedContent 上下文，请改用 Express 通道。")
+    profile = mc.apply_sampling_policy(
+        mc.get_profile(model_name), app_state.get_model_settings(model_name)
+    )
+    gen = _prepare_native_generation_config(parsed, profile)
+
+    for key in _DROPPED_NATIVE_KEYS:
+        if parsed.get(key) is not None:
+            log.warn(f"[Cookie 原生桥] 上游 GraphQL 协议不支持 {key}，已丢弃。")
+
+    variables: dict[str, Any] = {
+        "contents": parsed.get("contents") or [],
+        "model": f"projects/{project_id}/locations/global/publishers/google/models/{model_name}",
+        "generationConfig": gen,
+        "safetySettings": parsed.get("safetySettings") or native_default_safety_settings(),
+    }
+    system = _normalize_system_instruction(parsed.get("systemInstruction"))
+    if system:
+        variables["systemInstruction"] = system
+    _attach_native_tools(variables, parsed, profile, model_name, requested_model)
     return variables
 
 

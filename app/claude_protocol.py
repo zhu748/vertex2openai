@@ -1269,66 +1269,7 @@ class ClaudeStreamState:
 
         # 3) 工具调用：分片参数只累积，块事件延迟到 finish_events
         #    （交错场景下立即开块会引用已关闭的块索引，见类 docstring）
-        tool_calls = delta.get("tool_calls")
-        if tool_calls is not None and not isinstance(tool_calls, list):
-            raise IncompleteResponseError("上游流式 tool_calls 必须是数组。")
-        if isinstance(tool_calls, list) and tool_calls:
-            for tc in tool_calls:
-                if not isinstance(tc, dict):
-                    raise IncompleteResponseError("上游流式工具调用必须是对象。")
-                function = tc.get("function")
-                if function is None:
-                    function = {}
-                if not isinstance(function, dict):
-                    raise IncompleteResponseError("上游流式 function 必须是对象。")
-                tc_index = tc.get("index", 0)
-                if type(tc_index) is not int or tc_index < 0:
-                    raise IncompleteResponseError("上游工具调用索引必须是非负整数。")
-                known = self._tools.get(tc_index)
-                if known is None:
-                    if len(self._tools) >= MAX_STREAM_TOOL_CALLS:
-                        raise IncompleteResponseError("上游流式工具调用数量超过限制。")
-                    known = {"id": None, "name": "", "parts": []}
-                    self._tools[tc_index] = known
-                tc_id, name = tc.get("id"), function.get("name")
-                if tc_id is not None and not isinstance(tc_id, str):
-                    raise IncompleteResponseError("上游工具调用 ID 必须是字符串。")
-                if tc_id:
-                    if ((known["id"] and known["id"] != tc_id)
-                            or self._tool_ids.get(tc_id, tc_index) != tc_index):
-                        raise IncompleteResponseError("上游流式工具调用 ID 与索引不一致。")
-                    # Late IDs fill the existing slot without resetting arguments.
-                    if known["id"] is None:
-                        self._reserve_tool_bytes(tc_id)
-                    known["id"] = tc_id
-                    self._tool_ids[tc_id] = tc_index
-                if name is not None and not isinstance(name, str):
-                    raise IncompleteResponseError("上游工具函数名称必须是字符串。")
-                if name:
-                    if known["name"] and known["name"] != name:
-                        raise IncompleteResponseError("同一流式工具调用的函数名称发生变化。")
-                    if not known["name"]:
-                        self._reserve_tool_bytes(name)
-                    known["name"] = name
-                arguments = function.get("arguments")
-                if arguments is not None and not isinstance(arguments, str):
-                    raise IncompleteResponseError("上游流式工具参数必须是 JSON 字符串分片。")
-                if arguments:
-                    self._reserve_tool_bytes(arguments)
-                    known["parts"].append(arguments)
-                if projection is not None and projection.prefix:
-                    # Upstream-generated metadata, not the signature_delta
-                    # emitted in the public Claude thinking format.
-                    extra = google_metadata(tc).get("thought_signature")
-                    if extra is not None:
-                        prior = known.get("thought_signature")
-                        if (not isinstance(extra, str)
-                                or len(extra) > projection.max_encoded_signature
-                                or prior is not None and prior != extra):
-                            projection.withhold()
-                        elif prior is not None or projection.reserve_signature(len(extra)):
-                            known["thought_signature"] = extra
-            self.has_tools = True
+        self._accumulate_tool_calls(delta.get("tool_calls"), projection)
 
         if projection is not None:
             projection.check_order(delta.get("extra_content"))
@@ -1337,6 +1278,75 @@ class ClaudeStreamState:
         if isinstance(finish, str) and finish:
             self.finish = finish
         return events
+
+    def _accumulate_tool_calls(self, tool_calls, projection) -> None:
+        if tool_calls is not None and not isinstance(tool_calls, list):
+            raise IncompleteResponseError("上游流式 tool_calls 必须是数组。")
+        if not tool_calls:
+            return
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                raise IncompleteResponseError("上游流式工具调用必须是对象。")
+            function = tc.get("function")
+            if function is None:
+                function = {}
+            if not isinstance(function, dict):
+                raise IncompleteResponseError("上游流式 function 必须是对象。")
+            tc_index = tc.get("index", 0)
+            if type(tc_index) is not int or tc_index < 0:
+                raise IncompleteResponseError("上游工具调用索引必须是非负整数。")
+            known = self._tools.get(tc_index)
+            if known is None:
+                if len(self._tools) >= MAX_STREAM_TOOL_CALLS:
+                    raise IncompleteResponseError("上游流式工具调用数量超过限制。")
+                known = {"id": None, "name": "", "parts": []}
+                self._tools[tc_index] = known
+            self._merge_tool_identity(known, tc_index, tc.get("id"), function.get("name"))
+            arguments = function.get("arguments")
+            if arguments is not None and not isinstance(arguments, str):
+                raise IncompleteResponseError("上游流式工具参数必须是 JSON 字符串分片。")
+            if arguments:
+                self._reserve_tool_bytes(arguments)
+                known["parts"].append(arguments)
+            if projection is not None and projection.prefix:
+                self._observe_tool_signature(known, tc, projection)
+        self.has_tools = True
+
+    def _merge_tool_identity(self, known: dict, tc_index: int, tc_id, name) -> None:
+        if tc_id is not None and not isinstance(tc_id, str):
+            raise IncompleteResponseError("上游工具调用 ID 必须是字符串。")
+        if tc_id:
+            if ((known["id"] and known["id"] != tc_id)
+                    or self._tool_ids.get(tc_id, tc_index) != tc_index):
+                raise IncompleteResponseError("上游流式工具调用 ID 与索引不一致。")
+            # Late IDs fill the existing slot without resetting arguments.
+            if known["id"] is None:
+                self._reserve_tool_bytes(tc_id)
+            known["id"] = tc_id
+            self._tool_ids[tc_id] = tc_index
+        if name is not None and not isinstance(name, str):
+            raise IncompleteResponseError("上游工具函数名称必须是字符串。")
+        if name:
+            if known["name"] and known["name"] != name:
+                raise IncompleteResponseError("同一流式工具调用的函数名称发生变化。")
+            if not known["name"]:
+                self._reserve_tool_bytes(name)
+            known["name"] = name
+
+    @staticmethod
+    def _observe_tool_signature(known: dict, tc: dict, projection) -> None:
+        # Upstream-generated metadata, not the signature_delta
+        # emitted in the public Claude thinking format.
+        extra = google_metadata(tc).get("thought_signature")
+        if extra is None:
+            return
+        prior = known.get("thought_signature")
+        if (not isinstance(extra, str)
+                or len(extra) > projection.max_encoded_signature
+                or prior is not None and prior != extra):
+            projection.withhold()
+        elif prior is not None or projection.reserve_signature(len(extra)):
+            known["thought_signature"] = extra
 
     def _ordinary_events(self, delta):
         events: list[str] = []

@@ -368,6 +368,55 @@ class ResponsesRequest:
     stream: bool
 
 
+def _parse_responses_tools(tools):
+    if tools is None:
+        tools = []
+    if not isinstance(tools, list) or len(tools) > _MAX_TOOLS:
+        _field_error("tools", f"must be an array of at most {_MAX_TOOLS} function declarations")
+    allowed = set()
+    public_tools, chat_tools = [], []
+    for i, tool in enumerate(tools):
+        param = f"tools[{i}]"
+        _fields(tool, {"type", "name", "description", "parameters", "strict"}, param)
+        if tool.get("type") != "function":
+            _field_error(param, "only type function declarations are supported")
+        name = _name(tool.get("name"), f"{param}.name")
+        if name in allowed:
+            _field_error(f"{param}.name", "duplicate function declaration")
+        allowed.add(name)
+        validate_tool_strict(tool.get("strict"), f"{param}.strict")
+        function = {"name": name, "strict": False}
+        if tool.get("description") is not None:
+            function["description"] = _text(tool["description"], f"{param}.description")
+        if (parameters := tool.get("parameters")) is not None:
+            if not isinstance(parameters, dict):
+                _field_error(f"{param}.parameters", "must be a JSON Schema object")
+            function["parameters"] = parameters
+        chat_tools.append({"type": "function", "function": function})
+        public_tools.append({"type": "function", "parameters": None, **function})
+    return allowed, public_tools, chat_tools
+
+
+def _parse_responses_tool_choice(choice, allowed):
+    if choice is None:
+        choice = "auto"
+    chat_choice = choice
+    if isinstance(choice, dict):
+        _fields(choice, {"type", "name"}, "tool_choice")
+        if choice.get("type") != "function":
+            _field_error("tool_choice", "only named function selection is supported")
+        choice_name = _name(choice.get("name"), "tool_choice.name")
+        if choice_name not in allowed:
+            _field_error("tool_choice.name", "must reference a declared function")
+        chat_choice = {"type": "function", "function": {"name": choice_name}}
+        choice = {"type": "function", "name": choice_name}
+    elif choice not in ("auto", "none", "required"):
+        _field_error("tool_choice", "must be auto, none, required, or a named function")
+    elif choice == "required" and not allowed:
+        _field_error("tool_choice", "required needs a declared function")
+    return choice, chat_choice
+
+
 def parse_responses_request(body):
     body = _fields(body, _KNOWN_FIELDS, "body")
     model = _text(body.get("model"), "model", nonempty=True, maximum=1024)
@@ -412,50 +461,8 @@ def parse_responses_request(body):
         _field_error("input", "must be a string or a nonempty array with full explicit history")
     messages = history.finish()
 
-    tools = body.get("tools")
-    if tools is None:
-        tools = []
-    if not isinstance(tools, list) or len(tools) > _MAX_TOOLS:
-        _field_error("tools", f"must be an array of at most {_MAX_TOOLS} function declarations")
-    allowed = set()
-    public_tools, chat_tools = [], []
-    for i, tool in enumerate(tools):
-        param = f"tools[{i}]"
-        _fields(tool, {"type", "name", "description", "parameters", "strict"}, param)
-        if tool.get("type") != "function":
-            _field_error(param, "only type function declarations are supported")
-        name = _name(tool.get("name"), f"{param}.name")
-        if name in allowed:
-            _field_error(f"{param}.name", "duplicate function declaration")
-        allowed.add(name)
-        validate_tool_strict(tool.get("strict"), f"{param}.strict")
-        function = {"name": name, "strict": False}
-        if tool.get("description") is not None:
-            function["description"] = _text(tool["description"], f"{param}.description")
-        if (parameters := tool.get("parameters")) is not None:
-            if not isinstance(parameters, dict):
-                _field_error(f"{param}.parameters", "must be a JSON Schema object")
-            function["parameters"] = parameters
-        chat_tools.append({"type": "function", "function": function})
-        public_tools.append({"type": "function", "parameters": None, **function})
-
-    choice = body.get("tool_choice")
-    if choice is None:
-        choice = "auto"
-    chat_choice = choice
-    if isinstance(choice, dict):
-        _fields(choice, {"type", "name"}, "tool_choice")
-        if choice.get("type") != "function":
-            _field_error("tool_choice", "only named function selection is supported")
-        choice_name = _name(choice.get("name"), "tool_choice.name")
-        if choice_name not in allowed:
-            _field_error("tool_choice.name", "must reference a declared function")
-        chat_choice = {"type": "function", "function": {"name": choice_name}}
-        choice = {"type": "function", "name": choice_name}
-    elif choice not in ("auto", "none", "required"):
-        _field_error("tool_choice", "must be auto, none, required, or a named function")
-    elif choice == "required" and not allowed:
-        _field_error("tool_choice", "required needs a declared function")
+    allowed, public_tools, chat_tools = _parse_responses_tools(body.get("tools"))
+    choice, chat_choice = _parse_responses_tool_choice(body.get("tool_choice"), allowed)
     parallel = _optional_bool(body.get("parallel_tool_calls"), "parallel_tool_calls", True)
     stream = _optional_bool(body.get("stream"), "stream", False)
     maximum = body.get("max_output_tokens")

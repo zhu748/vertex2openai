@@ -407,6 +407,13 @@ def _sanitize_node(node: Any, depth: int, budget: _ExpansionBudget, path: str,
     if nullable or node.get("nullable") is True:
         out["nullable"] = True
 
+    _sanitize_schema_fields(node, out, depth, budget, path, sdk_carrier)
+    return out
+
+
+def _sanitize_schema_fields(node: dict[str, Any], out: dict[str, Any], depth: int,
+                            budget: _ExpansionBudget, path: str,
+                            sdk_carrier: SDKCarrier | None) -> None:
     for key, value in node.items():
         budget.charge(key)
         if key in ("type", "nullable"):
@@ -433,7 +440,6 @@ def _sanitize_node(node: Any, depth: int, budget: _ExpansionBudget, path: str,
         else:
             budget.charge(value)
             out[key] = value
-    return out
 
 
 # RFC 6901 §§4,6: decode the URI fragment first, then interpret pointer tokens.
