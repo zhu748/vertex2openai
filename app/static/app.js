@@ -87,7 +87,6 @@
       setTimeout(dismiss, duration);
     }
   }
-  window.showToast = showToast;
 
   /* Network Status Banner */
   let consecutiveNetErrors = 0;
@@ -122,13 +121,13 @@
     }
   }
 
-  window.retryAllFetches = function () {
+  function retryAllFetches() {
     markNetOk();
     fetchStats();
     fetchLive();
     fetchRecords();
     reloadConfiguration();
-  };
+  }
 
   /* ── Reusable Destructive Confirm Dialog (Focus Restoration Included) ── */
   let confirmCallback = null;
@@ -150,9 +149,8 @@
     }
     if ($('confirmCancelBtn')) $('confirmCancelBtn').focus();
   }
-  window.openConfirmModal = openConfirmModal;
 
-  window.closeConfirmModal = function () {
+  function closeConfirmModal() {
     confirmCallback = null;
     const dlg = $('confirmModal');
     if (dlg) {
@@ -163,13 +161,13 @@
       confirmTriggerEl.focus();
     }
     confirmTriggerEl = null;
-  };
+  }
 
-  window.runConfirmModalAction = async function () {
+  async function runConfirmModalAction() {
     const fn = confirmCallback;
-    window.closeConfirmModal();
+    closeConfirmModal();
     if (fn) await fn();
-  };
+  }
 
   if ($('confirmModal')) {
     $('confirmModal').addEventListener('close', () => {
@@ -212,10 +210,10 @@
     }
   }
 
-  window.toggleFxPaused = function () {
+  function toggleFxPaused() {
     fxPaused = T.applyFxPaused(!fxPaused);
     syncFxUi();
-  };
+  }
 
   function renderThemePickers() {
     const sideEl = $('sideThemeGrid');
@@ -236,7 +234,7 @@
   }
 
   let mobSheetOpen = false;
-  window.openMobileThemeSheet = function () {
+  function openMobileThemeSheet() {
     const sheet = $('mobileThemeSheet');
     const scrim = $('mobSheetScrim');
     const btn = $('mobThemeBtn');
@@ -247,9 +245,9 @@
     if (scrim) scrim.classList.add('open');
     if (btn) btn.setAttribute('aria-expanded', 'true');
     document.body.classList.add('mob-sheet-open');
-  };
+  }
 
-  window.closeMobileThemeSheet = function () {
+  function closeMobileThemeSheet() {
     const sheet = $('mobileThemeSheet');
     const scrim = $('mobSheetScrim');
     const btn = $('mobThemeBtn');
@@ -260,20 +258,20 @@
     if (scrim) scrim.classList.remove('open');
     if (btn) btn.setAttribute('aria-expanded', 'false');
     document.body.classList.remove('mob-sheet-open');
-  };
+  }
 
-  window.toggleMobileThemeSheet = function () {
-    if (mobSheetOpen) window.closeMobileThemeSheet();
-    else window.openMobileThemeSheet();
-  };
+  function toggleMobileThemeSheet() {
+    if (mobSheetOpen) closeMobileThemeSheet();
+    else openMobileThemeSheet();
+  }
 
   function closeMobileThemePopover() {
-    window.closeMobileThemeSheet();
+    closeMobileThemeSheet();
   }
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && mobSheetOpen) {
-      window.closeMobileThemeSheet();
+      closeMobileThemeSheet();
       if ($('mobThemeBtn')) $('mobThemeBtn').focus();
     }
   });
@@ -336,7 +334,7 @@
     }
   });
 
-  window.setTheme = function (id, ev) {
+  function setTheme(id, ev) {
     const norm = T.normalizeTheme(id);
     if (norm === currentTheme && document.documentElement.getAttribute('data-theme') === norm) {
       closeMobileThemePopover();
@@ -349,7 +347,7 @@
       if (lastStatsPayload) renderOverview(lastStatsPayload);
       closeMobileThemePopover();
     });
-  };
+  }
 
   /* =====================================================================
      2. OVERVIEW & LIVE STREAM X-RAY PULSE (6 DISTINCT DATA VIZ STYLES)
@@ -372,7 +370,7 @@
   let expandedStatsResponse = null;
   let modelDetailRequest = 0;
 
-  window.setRange = function (range, skipUrl) {
+  function setRange(range, skipUrl) {
     currentRange = range === '7d' || range === 'all' ? range : 'today';
     expandedStatsResponse = null;
     if (expandedStatsModel) loadModelDetail(expandedStatsModel);
@@ -384,9 +382,9 @@
     });
     if (!skipUrl) syncUrlHash();
     fetchStats();
-  };
+  }
 
-  window.setModelSort = function (sort) {
+  function setModelSort(sort) {
     modelSort = sort === 'tokens' ? 'tokens' : 'calls';
     document.querySelectorAll('[data-sort]').forEach((b) => {
       const on = b.dataset.sort === modelSort;
@@ -394,12 +392,12 @@
       b.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
     if (lastStatsPayload) renderModelStats(lastStatsPayload.models || []);
-  };
+  }
 
-  window.toggleShowAllModels = function () {
+  function toggleShowAllModels() {
     showAllModels = !showAllModels;
     if (lastStatsPayload) renderModelStats(lastStatsPayload.models || []);
-  };
+  }
 
   function fetchStats() {
     const url = '/api/console/overview?range=' + encodeURIComponent(currentRange);
@@ -1011,7 +1009,7 @@
     } else if (event.target.closest('[data-model-records]')) {
       recordModel = expandedStatsModel;
       $('recordSearch').value = '';
-      window.setRecFilter('all', true);
+      setRecFilter('all', true);
       activate('logs', 'records');
     }
   });
@@ -1233,7 +1231,7 @@
     wrap.classList.toggle('open', stack.childElementCount > 0);
   }
 
-  window.controlConsoleRequest = async function (id, action, button) {
+  async function controlConsoleRequest(id, action, button) {
     if (liveActionPending.has(id)) return null;
     if (action === 'abort' && !confirm('中止此请求的上游生成？已交付的内容会保留。')) return null;
     liveActionPending.add(id);
@@ -1250,7 +1248,7 @@
       button.disabled = false;
       fetchLive();
     }
-  };
+  }
 
   $('pulseStack').addEventListener('click', async (event) => {
     const button = event.target.closest('[data-live-action]');
@@ -1266,14 +1264,14 @@
       return;
     }
     try {
-      const message = await window.controlConsoleRequest(id, action, button);
+      const message = await controlConsoleRequest(id, action, button);
       if (message) showToast(message);
     } catch (error) {
       showToast(error.message, { type: 'error' });
     }
   });
 
-  window.setChannelSub = function (sub, skipUrl, loadOptions = true) {
+  function setChannelSub(sub, skipUrl, loadOptions = true) {
     channelSubMode = sub === 'test' ? 'test' : 'config';
     const isTest = channelSubMode === 'test';
     setSelected('subChanConfigBtn', !isTest);
@@ -1284,7 +1282,7 @@
       T.setSceneTab(getCurrentSceneKey());
     if (!skipUrl) syncUrlHash();
     if (isTest && loadOptions) loadLabOptions();
-  };
+  }
 
   let CAPS = {};
   let labOptionsRevision = 0;
@@ -1292,7 +1290,7 @@
   let credentialUsage = new Map();
   let credentialUsageLoading = null;
 
-  window.renderCredentialUsage = function () {
+  function renderCredentialUsage() {
     document.querySelectorAll('[data-credential-usage]').forEach((el) => {
       const usage = credentialUsage.get(el.dataset.credentialUsage);
       el.textContent = usage?.calls == null ? '调用 —' : '调用 ' + fmtNum(usage.calls);
@@ -1300,14 +1298,14 @@
         el.textContent += ` · 成功 ${fmtNum(usage.ok)} · 失败 ${fmtNum(usage.err)}`;
       }
     });
-  };
+  }
 
   function readCredentialTargets() {
     credentialUsageLoading ||= readJSON('/api/lab/targets')
       .then((data) => {
         const items = Array.isArray(data.items) ? data.items : [];
         credentialUsage = new Map(items.map((item) => [item.id, item]));
-        window.renderCredentialUsage();
+        renderCredentialUsage();
         return items;
       })
       .finally(() => {
@@ -1366,7 +1364,7 @@
     }
   }
 
-  window.setParamsSub = function (sub, skipUrl) {
+  function setParamsSub(sub, skipUrl) {
     paramsSubMode = sub === 'global' ? 'global' : 'model';
     const global = paramsSubMode === 'global';
     setSelected('subParamModelBtn', !global);
@@ -1375,7 +1373,7 @@
     $('paramsSubGlobal').classList.toggle('is-hidden', !global);
     updateView();
     if (!skipUrl) syncUrlHash();
-  };
+  }
 
   /* =====================================================================
      5. LIVE CONNECTIVITY TEST & REQUEST ANATOMY
@@ -1441,47 +1439,47 @@
     }
   }
 
-  window.onLabTargetChange = function () {
+  function onLabTargetChange() {
     updateLabReady();
     updateLabModelHint();
     updateLabTargetBadge();
     scheduleLabInspect();
-  };
-  window.onLabModelChange = function () {
+  }
+  function onLabModelChange() {
     updateLabReady();
     updateLabModelHint();
     scheduleLabInspect();
-  };
+  }
 
   function openLab(selection) {
     switchTab('channel');
-    window.setChannelSub('test', false, false);
+    setChannelSub('test', false, false);
     return loadLabOptions(selection);
   }
 
-  window.jumpToModelTest = function () {
+  function jumpToModelTest() {
     return openLab({ model: $('model-sel').value });
-  };
+  }
   $('channelSubConfig').addEventListener('click', (event) => {
     const button = event.target.closest('[data-lab-credential]');
     if (button) openLab({ target: button.dataset.labCredential });
   });
 
-  window.setLabStream = function (isStream) {
+  function setLabStream(isStream) {
     labStream = Boolean(isStream);
     $('labStreamYes').classList.toggle('active', labStream);
     $('labStreamNo').classList.toggle('active', !labStream);
     $('labStreamYes').setAttribute('aria-pressed', labStream ? 'true' : 'false');
     $('labStreamNo').setAttribute('aria-pressed', !labStream ? 'true' : 'false');
     scheduleLabInspect();
-  };
+  }
 
-  window.toggleLabOptional = function () {
+  function toggleLabOptional() {
     const open = $('labOptionalArea').classList.toggle('open');
     if ($('labOptToggle')) $('labOptToggle').setAttribute('aria-expanded', open ? 'true' : 'false');
-  };
+  }
 
-  window.toggleLabThought = function () {
+  function toggleLabThought() {
     const box = $('labThoughtBox');
     if (!box) return;
     const collapsed = box.classList.toggle('collapsed');
@@ -1489,9 +1487,9 @@
       $('labThoughtToggleBtn').setAttribute('aria-expanded', collapsed ? 'false' : 'true');
     if ($('labThoughtStateText'))
       $('labThoughtStateText').textContent = collapsed ? '展开' : '折叠';
-  };
+  }
 
-  window.setLabView = function (view) {
+  function setLabView(view) {
     document.querySelectorAll('[data-labview]').forEach((b) => {
       const on = b.dataset.labview === view;
       b.classList.toggle('active', on);
@@ -1500,7 +1498,7 @@
     document.querySelectorAll('.lab-subpanel').forEach((p) => p.classList.remove('active'));
     const panel = $('labView-' + view);
     if (panel) panel.classList.add('active');
-  };
+  }
 
   function getLabBody() {
     return {
@@ -1551,7 +1549,6 @@
           typeof data.detail === 'string' ? data.detail : '配置预览暂不可用';
     } catch (e) {}
   }
-  window.refreshLabInspector = scheduleLabInspect;
 
   function renderLabMetaBar(meta, statusTxt, statusCls) {
     const bar = $('labMetaBar');
@@ -1666,7 +1663,7 @@
     }
   }
 
-  window.openDataImageNewTab = function (src) {
+  function openDataImageNewTab(src) {
     if (!src.startsWith('data:')) {
       window.open(src, '_blank', 'noopener');
       return;
@@ -1680,7 +1677,7 @@
     image.style.maxWidth = '100%';
     image.style.maxHeight = '100vh';
     preview.document.body.append(image);
-  };
+  }
 
   function renderLabTokens(u, finishReason) {
     const p = Number((u && u.prompt_tokens) || 0);
@@ -1759,7 +1756,7 @@
     }
   }
 
-  window.runLabTest = async function () {
+  async function runLabTest() {
     if (labAbortCtrl) {
       labAbortCtrl.abort();
       return;
@@ -1767,7 +1764,7 @@
 
     if (!$('labModel').value) return showToast('请先选择测试模型', { type: 'error' });
     ++labInspectRevision;
-    window.setLabView('stream');
+    setLabView('stream');
     labAbortCtrl = new AbortController();
     setLabBtnRunning(true);
 
@@ -1978,7 +1975,7 @@
       fetchStats();
       fetchRecords();
     }
-  };
+  }
 
   /* =====================================================================
      6. PERSISTENT CALL RECORDS & LIVE SSE TELEMETRY TERMINAL
@@ -2007,7 +2004,7 @@
     tab.tabIndex = selected ? 0 : -1;
   }
 
-  window.setLogsSub = function (sub, skipUrl) {
+  function setLogsSub(sub, skipUrl) {
     logsSubMode = sub === 'requests' || sub === 'records' ? sub : 'terminal';
     const panels = [
       ['records', 'logsSubRecBtn', 'logsSubRecords'],
@@ -2022,9 +2019,9 @@
     updateView();
     if (logsSubMode === 'records') fetchRecords();
     if (!skipUrl) syncUrlHash();
-  };
+  }
 
-  window.setRecFilter = function (f, skipFetch) {
+  function setRecFilter(f, skipFetch) {
     recFilter = f;
     recordLimit = 50;
     document.querySelectorAll('[data-recfilter]').forEach((b) => {
@@ -2033,15 +2030,15 @@
       b.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
     if (!skipFetch) fetchRecords(true);
-  };
+  }
 
-  window.resetRecordFilters = function () {
+  function resetRecordFilters() {
     const search = $('recordSearch');
     search.value = '';
     recordModel = '';
-    window.setRecFilter('all');
+    setRecFilter('all');
     search.focus();
-  };
+  }
 
   function renderRecordFinishPill(r) {
     const rawFr = String(r.raw_finish_reason || r.finish_reason || '').toUpperCase();
@@ -2192,10 +2189,10 @@
       .join('');
   }
 
-  window.onRecordToggle = function (rid, isOpen) {
+  function onRecordToggle(rid, isOpen) {
     if (isOpen) openRecIds[rid] = true;
     else delete openRecIds[rid];
-  };
+  }
 
   $('recordSearch').addEventListener('input', () => {
     recordLimit = 50;
@@ -2268,7 +2265,7 @@
     });
   }
 
-  window.clearCallRecords = function () {
+  function clearCallRecords() {
     if (!recordTotal) {
       showToast('当前没有可清空的调用记录');
       return;
@@ -2292,7 +2289,7 @@
         }
       }
     });
-  };
+  }
 
   /* =====================================================================
      7. NAVIGATION, URL HASH SYNC, APG KEYBOARD TABS & BOOTSTRAP
@@ -2318,11 +2315,11 @@
 
   const scrollPositions = new Map();
   let pendingModelScope = '';
-  window.consumeConsoleModelScope = function () {
+  function consumeConsoleModelScope() {
     const requested = pendingModelScope;
     pendingModelScope = '';
     return requested;
-  };
+  }
 
   function applyStateFromHash() {
     const raw = location.hash.slice(1);
@@ -2348,7 +2345,7 @@
       const target = Object.hasOwn(TAB_TITLES, tab) ? tab : view || 'overview';
       activate(target, sub, true);
       const range = query.get('range');
-      if (target === 'overview' && range) window.setRange(range, true);
+      if (target === 'overview' && range) setRange(range, true);
       const scope = query.get('scope');
       if (target === 'params' && scope) {
         const select = $('model-sel');
@@ -2432,11 +2429,11 @@
       void droplet.offsetWidth;
       droplet.classList.add('is-morphing');
     }
-    if (tab === 'params' && sub) window.setParamsSub(sub, true);
-    else if (tab === 'logs' && sub) window.setLogsSub(sub, true);
+    if (tab === 'params' && sub) setParamsSub(sub, true);
+    else if (tab === 'logs' && sub) setLogsSub(sub, true);
     else {
       // Params and Logs already update the view in their subtab setters.
-      if (tab === 'channel' && sub) window.setChannelSub(sub, true);
+      if (tab === 'channel' && sub) setChannelSub(sub, true);
       updateView();
     }
     if (!skipUrl) syncUrlHash();
@@ -2452,9 +2449,6 @@
     else if (Object.hasOwn(TAB_TITLES, tab))
       activate(tab, tab === 'logs' ? 'terminal' : tab === 'params' ? 'model' : null, !updateHash);
   }
-  window.switchTab = switchTab;
-  window.fetchStats = fetchStats;
-  window.navigateHash = applyStateFromHash;
   $('model-sel').addEventListener('change', () => {
     pendingModelScope = '';
     const id = location.hash.slice(1).split('?')[0];
@@ -2500,6 +2494,45 @@
   }
   if ($('sideCopyBtn')) $('sideCopyBtn').addEventListener('click', copyEndpoint);
   if ($('mobCopyBtn')) $('mobCopyBtn').addEventListener('click', copyEndpoint);
+
+  Object.assign(window, {
+    showToast,
+    retryAllFetches,
+    openConfirmModal,
+    closeConfirmModal,
+    runConfirmModalAction,
+    toggleFxPaused,
+    openMobileThemeSheet,
+    closeMobileThemeSheet,
+    toggleMobileThemeSheet,
+    setTheme,
+    setRange,
+    setModelSort,
+    toggleShowAllModels,
+    controlConsoleRequest,
+    setChannelSub,
+    renderCredentialUsage,
+    setParamsSub,
+    onLabTargetChange,
+    onLabModelChange,
+    jumpToModelTest,
+    setLabStream,
+    toggleLabOptional,
+    toggleLabThought,
+    setLabView,
+    refreshLabInspector: scheduleLabInspect,
+    openDataImageNewTab,
+    runLabTest,
+    setLogsSub,
+    setRecFilter,
+    resetRecordFilters,
+    onRecordToggle,
+    clearCallRecords,
+    consumeConsoleModelScope,
+    switchTab,
+    fetchStats,
+    navigateHash: applyStateFromHash
+  });
 
   /* ── Bootstrap ── */
   syncFxUi();

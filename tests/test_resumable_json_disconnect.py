@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import json_encoding
+from asgi_peer import Peer
 from fastapi.responses import JSONResponse
 from main import app
 from starlette.background import BackgroundTask
@@ -13,48 +14,39 @@ from resumable import ResumableStore
 from routes import chat_api
 
 
-class Client:
+class Client(Peer):
     """ASGI transport which silently discards sends after the peer is gone."""
     def __init__(self, *, disconnect_at=None):
-        path = "/v1/chat/completions"
-        self.scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
-                      "http_version": "1.1", "method": "POST", "scheme": "http", "path": path,
-                      "raw_path": path.encode(), "query_string": b"", "server": ("test", 80),
-                      "client": ("test", 1), "root_path": "", "headers": [
-                          (b"content-type", b"application/json"), (b"authorization", b"Bearer test-key")]}
-        self.gone = asyncio.Event()
-        self.disconnect_yielded = asyncio.Event()
-        self.reads = 0
-        self.messages, self.discarded = [], []
+        super().__init__(
+            "/v1/chat/completions",
+            payload={"model": "gemini-test", "messages": [], "stream": False},
+        )
+        self.disconnect_yielded = self.observed
         self.disconnect_at = disconnect_at
-
-    async def receive(self):
-        self.reads += 1
-        if self.reads == 1:
-            return {"type": "http.request", "body": b'{"model":"gemini-test","messages":[],"stream":false}'}
-        await self.gone.wait()
-        self.disconnect_yielded.set()
-        return {"type": "http.disconnect"}
 
     async def disconnect(self):
         self.gone.set()
         await asyncio.wait_for(self.scope["state"]["client_connection"].event.wait(), 1)
 
-    async def send(self, message):
-        if self.disconnect_at == "headers" and message["type"] == "http.response.start":
-            await self.disconnect()  # response was rendered; final body not yet sent
-        final_body = message["type"] == "http.response.body" and not message.get("more_body")
-        if final_body and self.disconnect_at == "during_body":
-            # Keep final send parked until the watcher's receive returns the
-            # disconnect; send then returns normally but drops the body.
-            self.gone.set()
-            await self.disconnect_yielded.wait()
-        (self.discarded if self.gone.is_set() else self.messages).append(message)
-        if final_body and self.disconnect_at == "after_body":
-            self.gone.set()  # No yield: the final send returns before the watcher runs.
-
     async def run(self):
-        await app(self.scope, self.receive, self.send)
+        async def on_send(message):
+            if self.disconnect_at == "headers" and message["type"] == "http.response.start":
+                await self.disconnect()  # response was rendered; final body not yet sent
+            final_body = message["type"] == "http.response.body" and not message.get("more_body")
+            if final_body and self.disconnect_at == "during_body":
+                # Keep final send parked until the watcher's receive returns the
+                # disconnect; send then returns normally but drops the body.
+                self.gone.set()
+                await self.disconnect_yielded.wait()
+
+        async def wrapped_send(message):
+            await on_send(message)
+            (self.discarded if self.gone.is_set() else self.messages).append(message)
+            if (message["type"] == "http.response.body" and not message.get("more_body")
+                    and self.disconnect_at == "after_body"):
+                self.gone.set()  # No yield: the final send returns before the watcher runs.
+
+        await app(self.scope, self.receive, wrapped_send)
 
 
 class BufferedJSONDisconnectTests(unittest.IsolatedAsyncioTestCase):
