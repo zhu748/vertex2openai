@@ -240,16 +240,12 @@ def _httpx_timeout_to_curl(timeout: Any) -> tuple:
     Both paths use curl_cffi stream=True (even the size-bounded whole POST).
     The outer route owns its absolute deadline.
     """
-    try:
-        if isinstance(timeout, httpx.Timeout):
-            total = max(timeout.connect or 0, timeout.read or 0, timeout.write or 0,
-                        timeout.pool or 0)
-            return max(total * 2, 60.0), max(total * 2, _CURL_TOTAL_TIMEOUT_SECONDS)
-        if isinstance(timeout, (int, float)):
-            v = float(timeout)
-            return max(v, 60.0), max(v, _CURL_TOTAL_TIMEOUT_SECONDS)
-    except Exception:
-        pass
+    if isinstance(timeout, httpx.Timeout):
+        total = max(timeout.connect or 0, timeout.read or 0, timeout.write or 0, timeout.pool or 0)
+        return max(total * 2, 60.0), max(total * 2, _CURL_TOTAL_TIMEOUT_SECONDS)
+    if isinstance(timeout, (int, float)):
+        v = float(timeout)
+        return max(v, 60.0), max(v, _CURL_TOTAL_TIMEOUT_SECONDS)
     return 60.0, _CURL_TOTAL_TIMEOUT_SECONDS
 
 

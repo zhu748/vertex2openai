@@ -173,12 +173,12 @@ def _extract_set_cookie_list(headers) -> list[str]:
             values = getter("set-cookie")
             if values:
                 return [str(v) for v in values]
-        except Exception:
+        except (AttributeError, TypeError, ValueError):
             pass
     try:
         return [str(v) for k, v in headers.multi_items()
                 if str(k).lower() == "set-cookie"]
-    except Exception:
+    except (AttributeError, TypeError, ValueError):
         return []
 
 

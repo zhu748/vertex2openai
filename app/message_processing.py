@@ -1025,6 +1025,92 @@ def parse_gemini_response_for_reasoning_and_content(
     return "".join(reasoning_text_parts), "".join(normal_text_parts)
 
 
+def _convert_gemini_candidate(
+    candidate: Any,
+    fallback_index: int,
+    *,
+    structured_output: bool,
+    pending_signatures: PendingCallSignatures,
+) -> Dict[str, Any]:
+    message_payload: Dict[str, Any] = {"role": "assistant"}
+    raw_finish_reason = getattr(candidate, "finish_reason", None)
+    openai_finish_reason = map_finish_reason_to_openai(raw_finish_reason, default="stop")
+    parts_in_order = list(getattr(getattr(candidate, "content", None), "parts", None) or [])
+    if openai_finish_reason in ("stop", "tool_calls"):
+        # A complete executable candidate must have unambiguous result IDs.
+        require_unique_tool_call_ids(
+            getattr(fc, "id", None) for p in parts_in_order
+            if (fc := sdk_function_call(p)) is not None)
+    reasoning_str, normal_content_str = parse_gemini_response_for_reasoning_and_content(candidate)
+    normal_content_str += safety_ratings_presentation(
+        getattr(candidate, "safety_ratings", None), structured_output=structured_output)
+
+    tool_index = 0
+    ordinary_metadata = []
+    order_descriptors = []
+    partial_projection = False
+    message_signature = None
+    message_signature_kind = None
+    for part in parts_in_order:
+        fc, sig, fields, omitted = sdk_chat_part(part)
+        partial_projection |= omitted
+        if fc is not None:
+            arguments = complete_function_arguments(fc)
+            tool_call_id = stage_tool_call_id(
+                pending_signatures, fc, sig, unsigned_follower=tool_index > 0
+            )
+            tool_payload = {
+                "id": tool_call_id,
+                "type": "function",
+                "function": {
+                    "name": fc.name,
+                    "arguments": json.dumps(arguments, ensure_ascii=False, allow_nan=False),
+                },
+            }
+            attach_signature_extra(tool_payload, sig)
+            message_payload.setdefault("tool_calls", []).append(tool_payload)
+            order_descriptors.append({"type": "tool_call", "index": tool_index})
+            tool_index += 1
+            openai_finish_reason = map_finish_reason_to_openai(raw_finish_reason, has_tool_calls=True)
+            continue
+
+        if fields is None:
+            continue
+        ordinary_kind, text_value = fields
+        is_thought = getattr(part, "thought", None) is True
+        ordinary_metadata.append(
+            ordinary_part_metadata(ordinary_kind, text_value, sig, thought=is_thought)
+        )
+        order_descriptors.append({"type": "ordinary", "index": len(ordinary_metadata) - 1})
+        if sig:
+            message_signature = sig
+            message_signature_kind = ordinary_kind
+
+    message_payload["content"] = (
+        normal_content_str if normal_content_str or not message_payload.get("tool_calls") else None
+    )
+    if reasoning_str:
+        message_payload["reasoning_content"] = reasoning_str
+    if message_signature:
+        message_payload["extra_content"] = thought_signature_extra(message_signature, message_signature_kind)
+    if ordinary_metadata:
+        message_payload.setdefault("extra_content", {}).setdefault("google", {})["ordinary_parts"] = ordinary_metadata
+    if message_payload.get("tool_calls") and order_descriptors:
+        message_payload.setdefault("extra_content", {}).setdefault("google", {})["part_order"] = order_descriptors
+    if partial_projection:
+        message_payload["extra_content"] = mark_partial_projection(message_payload.get("extra_content"))
+
+    choice_item: Dict[str, Any] = {
+        "index": candidate.index if getattr(candidate, "index", None) is not None else fallback_index,
+        "message": message_payload,
+        "finish_reason": openai_finish_reason,
+    }
+    logprobs_payload = logprobs_payload_from_candidate(candidate)
+    if logprobs_payload is not None:
+        choice_item["logprobs"] = logprobs_payload
+    return choice_item
+
+
 def process_gemini_response_to_openai_dict(
     gemini_response_obj: Any, request_model_str: str, *, structured_output: bool = False,
     register_tool_signatures: bool = True,
@@ -1034,124 +1120,21 @@ def process_gemini_response_to_openai_dict(
     response_timestamp = int(time.time())
     base_id = f"chatcmpl-{response_timestamp}-{uuid.uuid4().hex[:12]}"
 
-    if hasattr(gemini_response_obj, "candidates") and gemini_response_obj.candidates:
-        for i, candidate in enumerate(gemini_response_obj.candidates):
-            message_payload = {"role": "assistant"}
-
-            raw_finish_reason = getattr(candidate, "finish_reason", None)
-            openai_finish_reason = map_finish_reason_to_openai(
-                raw_finish_reason, default="stop"
+    candidates = getattr(gemini_response_obj, "candidates", None)
+    if candidates:
+        choices = [
+            _convert_gemini_candidate(
+                candidate, i, structured_output=structured_output, pending_signatures=pending_signatures
             )
-
-            parts_in_order = list(
-                getattr(getattr(candidate, "content", None), "parts", None) or []
-            )
-            if openai_finish_reason in ("stop", "tool_calls"):
-                # A complete executable candidate must have unambiguous result IDs.
-                require_unique_tool_call_ids(
-                    getattr(fc, "id", None) for p in parts_in_order
-                    if (fc := sdk_function_call(p)) is not None)
-            reasoning_str, normal_content_str = (
-                parse_gemini_response_for_reasoning_and_content(candidate)
-            )
-            normal_content_str += safety_ratings_presentation(
-                getattr(candidate, "safety_ratings", None), structured_output=structured_output)
-
-            tool_index = 0
-            ordinary_metadata = []
-            order_descriptors = []
-            partial_projection = False
-            message_signature = None
-            message_signature_kind = None
-            for part in parts_in_order:
-                fc, sig, fields, omitted = sdk_chat_part(part)
-                partial_projection |= omitted
-                if fc is not None:
-                    arguments = complete_function_arguments(fc)
-                    tool_call_id = stage_tool_call_id(
-                        pending_signatures, fc, sig, unsigned_follower=tool_index > 0
-                    )
-                    tool_payload = {
-                        "id": tool_call_id,
-                        "type": "function",
-                        "function": {
-                            "name": fc.name,
-                            "arguments": json.dumps(arguments, ensure_ascii=False, allow_nan=False),
-                        },
-                    }
-                    attach_signature_extra(tool_payload, sig)
-                    message_payload.setdefault("tool_calls", []).append(tool_payload)
-                    order_descriptors.append({"type": "tool_call", "index": tool_index})
-                    tool_index += 1
-                    openai_finish_reason = map_finish_reason_to_openai(
-                        raw_finish_reason, has_tool_calls=True
-                    )
-                    continue
-
-                if fields is None:
-                    continue
-                ordinary_kind, text_value = fields
-                is_thought = getattr(part, "thought", None) is True
-                ordinary_index = len(ordinary_metadata)
-                ordinary_metadata.append(
-                    ordinary_part_metadata(ordinary_kind, text_value, sig, thought=is_thought)
-                )
-                order_descriptors.append({"type": "ordinary", "index": ordinary_index})
-                if sig:
-                    message_signature = sig
-                    message_signature_kind = ordinary_kind
-
-            if normal_content_str or not message_payload.get("tool_calls"):
-                message_payload["content"] = normal_content_str
-            else:
-                message_payload["content"] = None
-            if reasoning_str:
-                message_payload["reasoning_content"] = reasoning_str
-
-            if message_signature:
-                message_payload["extra_content"] = thought_signature_extra(
-                    message_signature, message_signature_kind
-                )
-            if ordinary_metadata:
-                google = message_payload.setdefault("extra_content", {}).setdefault(
-                    "google", {}
-                )
-                google["ordinary_parts"] = ordinary_metadata
-            if message_payload.get("tool_calls") and order_descriptors:
-                google = message_payload.setdefault("extra_content", {}).setdefault(
-                    "google", {}
-                )
-                google["part_order"] = order_descriptors
-            if partial_projection:
-                message_payload["extra_content"] = mark_partial_projection(message_payload.get("extra_content"))
-
-            choice_item = {
-                "index": candidate.index if getattr(candidate, "index", None) is not None else i,
-                "message": message_payload,
-                "finish_reason": openai_finish_reason,
-            }
-            logprobs_payload = logprobs_payload_from_candidate(candidate)
-            if logprobs_payload is not None:
-                choice_item["logprobs"] = logprobs_payload
-            choices.append(choice_item)
-
-    elif hasattr(gemini_response_obj, "text") and gemini_response_obj.text is not None:
-        content_str = gemini_response_obj.text or ""
-        choices.append(
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": content_str},
-                "finish_reason": "stop",
-            }
-        )
+            for i, candidate in enumerate(candidates)
+        ]
     else:
-        choices.append(
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": None},
-                "finish_reason": "stop",
-            }
-        )
+        fallback_text = getattr(gemini_response_obj, "text", None)
+        choices.append({
+            "index": 0,
+            "message": {"role": "assistant", "content": (fallback_text or "") if fallback_text is not None else None},
+            "finish_reason": "stop",
+        })
 
     usage_data = map_usage(getattr(gemini_response_obj, "usage_metadata", None))
     # A later invalid part or candidate rejects the whole reply, including its IDs.

@@ -539,7 +539,7 @@ class ProxyProcessManager:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=3)
-        except Exception:
+        except (OSError, subprocess.TimeoutExpired):
             pass
 
 

@@ -325,11 +325,8 @@ def image_bypass_enabled(model: str) -> bool:
     """
     if _setting("resumable_image_streams"):
         return False
-    try:
-        from model_capabilities import get_profile
-        return bool(get_profile(model).get("is_image"))
-    except Exception:
-        return False
+    from model_capabilities import get_profile
+    return bool(get_profile(model).get("is_image"))
 
 
 def ttl_seconds() -> float:
