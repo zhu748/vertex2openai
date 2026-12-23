@@ -1265,6 +1265,100 @@ def native_replay_fingerprint(model: str, action: str, query: str, payload: byte
 
 
 
+async def _close_native_response(response: Response) -> None:
+    close = stream_response_closer(response)
+    with anyio.CancelScope(shield=True):
+        await close()
+
+
+async def _pump_native_buffer(buf: ResumableBuffer, response: Response, relay_terminal: _RetainedRelayTerminal) -> None:
+    terminal_error = False
+    try:
+        async for frame in response.body_iterator:
+            event = ReplayEvent(frame.decode("utf-8") if isinstance(frame, bytes) else frame)
+            terminal_frame = None
+            try:
+                if not event.has_data:
+                    continue
+                offer = relay_terminal.take()
+                if offer is not None and buf.done:
+                    return
+                if offer is not None and (error := event.error()):
+                    # Any relay-owned error (including local or untyped)
+                    # competes with the deadline in the same locked finish.
+                    terminal_frame = event
+                else:
+                    if await buf.append(buf.event_frame(event)) is None:
+                        return
+                    error = event.error() if offer is None else None
+            finally:
+                # The accepted numbered receipt is separate. Neither the
+                # next read nor cleanup needs the temporary parsing view or raw source.
+                del event, frame
+            if error:
+                code = error.get("code") if isinstance(error, dict) else None
+                if offer is None:
+                    status = code if type(code) is int and 400 <= code <= 599 else 502
+                    provider_code = None
+                else:
+                    status, provider_code = offer
+                typed_provider = provider_code is not None and type(code) is int and code == provider_code
+                try:
+                    accepted = await buf.finish(
+                        "error", error=error, status_code=status, terminal_frame=terminal_frame,
+                        native_sdk_error_first=(typed_provider and terminal_frame is not None
+                                                and not terminal_frame.raw.startswith('data: {"error":')),
+                    )
+                finally:
+                    del terminal_frame
+                terminal_error = buf.status == "error" and buf.status_code != 499
+                # A matching wire code alone could come from a local error;
+                # only this pump's accepted, non-cancelled provider terminal counts.
+                if accepted and terminal_error and typed_provider:
+                    _note_native_sse_provider_error(buf.owner_trace, code)
+                return
+        await buf.finish()
+    except (asyncio.CancelledError, TimeoutError):
+        raise  # the deadline owner preserves upstream vs total timeout
+    except Exception as exc:
+        await buf.fail(str(exc), getattr(exc, "code", 502), within_deadline=True)
+    finally:
+        with anyio.CancelScope(shield=True):
+            iterator = response.body_iterator
+            close_terminal = getattr(iterator, "aclose_terminal", None)
+            if terminal_error and close_terminal is not None:
+                # The buffered error is terminal even if no reader remains
+                # to observe it. Close the original lease as error, not cancel.
+                await close_terminal("error")
+            else:
+                await iterator.aclose()
+
+
+def _native_replay_response(request: Request, buf: ResumableBuffer, start: int, new: bool) -> Response:
+    headers = {"X-Resume-Id": buf.id, **SSE_NO_BUFFER_HEADERS,
+               **({"X-Resumable-Replay": "1"} if not new else {})}
+    if buf.native_setup_headers is not None:
+        headers.update(buf.native_setup_headers)
+        if not new and not resume_cursor(request)[2]:
+            # No stream has started on this connection. Preserve the HTTP result
+            # for an undelivered retry or explicit Idempotency-Key. A real cursor
+            # still addresses the numbered SSE event, not a brand-new HTTP result.
+            return _acknowledge_native_http(
+                JSONResponse(buf.payload, status_code=buf.status_code, headers=headers), request, buf)
+    if _sdk_native_data_only_view(request):
+        def render(frame: str) -> str | bytes:
+            if frame is buf.native_sdk_error_first_frame:
+                raw = frame.encode()
+                # Numbering a relay-generated terminal adds only the id line.
+                offset = raw.index(b"\ndata: ") + len(b"\ndata: ")
+                return escape_sdk_json(_sdk_native_provider_error_frame(raw, offset, len(raw) - 2))
+            return escape_sdk_json(data_only_frame(frame))
+
+        return ReplayStreamResponse(request, buf, start, headers=headers, heartbeat_frame=GEMINI_HEARTBEAT_FRAME,
+                                    render_frame=render)
+    return ReplayStreamResponse(request, buf, start, headers=headers)
+
+
 async def resumable_native(request: Request, api_key: str, model: str, action: str, query: str, payload: bytes,
                             *, fingerprint: Optional[str] = None, allow_admit: bool = True) -> Optional[Response]:
     if fingerprint is None:
@@ -1277,72 +1371,6 @@ async def resumable_native(request: Request, api_key: str, model: str, action: s
     if resolved is None:
         return None  # a lookup cannot allocate a buffer for a fresh request
     buf, new, start, _source = resolved
-
-    async def close_response(response: Response) -> None:
-        close = stream_response_closer(response)
-        with anyio.CancelScope(shield=True):
-            await close()
-
-    async def pump(response: Response):
-        terminal_error = False
-        try:
-            async for frame in response.body_iterator:
-                event = ReplayEvent(frame.decode("utf-8") if isinstance(frame, bytes) else frame)
-                terminal_frame = None
-                try:
-                    if not event.has_data:
-                        continue
-                    offer = relay_terminal.take()
-                    if offer is not None and buf.done:
-                        return
-                    if offer is not None and (error := event.error()):
-                        # Any relay-owned error (including local or untyped)
-                        # competes with the deadline in the same locked finish.
-                        terminal_frame = event
-                    else:
-                        if await buf.append(buf.event_frame(event)) is None:
-                            return
-                        error = event.error() if offer is None else None
-                finally:
-                    # The accepted numbered receipt is separate. Neither the
-                    # next read nor cleanup needs the temporary parsing view or raw source.
-                    del event, frame
-                if error:
-                    code = error.get("code") if isinstance(error, dict) else None
-                    if offer is None:
-                        status = code if type(code) is int and 400 <= code <= 599 else 502
-                        provider_code = None
-                    else:
-                        status, provider_code = offer
-                    typed_provider = provider_code is not None and type(code) is int and code == provider_code
-                    try:
-                        accepted = await buf.finish("error", error=error, status_code=status,
-                            terminal_frame=terminal_frame,
-                            native_sdk_error_first=(typed_provider and terminal_frame is not None
-                                                    and not terminal_frame.raw.startswith('data: {"error":')))
-                    finally:
-                        del terminal_frame
-                    terminal_error = buf.status == "error" and buf.status_code != 499
-                    # A matching wire code alone could come from a local error;
-                    # only this pump's accepted, non-cancelled provider terminal counts.
-                    if accepted and terminal_error and typed_provider:
-                        _note_native_sse_provider_error(buf.owner_trace, code)
-                    return
-            await buf.finish()
-        except (asyncio.CancelledError, TimeoutError):
-            raise  # the deadline owner preserves upstream vs total timeout
-        except Exception as exc:
-            await buf.fail(str(exc), getattr(exc, "code", 502), within_deadline=True)
-        finally:
-            with anyio.CancelScope(shield=True):
-                iterator = response.body_iterator
-                close_terminal = getattr(iterator, "aclose_terminal", None)
-                if terminal_error and close_terminal is not None:
-                    # The buffered error is terminal even if no reader remains
-                    # to observe it. Close the original lease as error, not cancel.
-                    await close_terminal("error")
-                else:
-                    await iterator.aclose()
 
     if new:
         # The producer owns the final wire bytes, not the reader's original
@@ -1366,9 +1394,12 @@ async def resumable_native(request: Request, api_key: str, model: str, action: s
                         await buf.fail(message, response.status_code, within_deadline=True)
                     return response
                 if buf.done:
-                    await close_response(response)
+                    await _close_native_response(response)
                     return _native_error(buf.status_code, buf.error or "响应缓冲已释放。")
-                resumable_store.start_pump(buf, lambda: pump(response), close=lambda: close_response(response))
+                resumable_store.start_pump(
+                    buf, lambda: _pump_native_buffer(buf, response, relay_terminal),
+                    close=lambda: _close_native_response(response),
+                )
                 return response
             except _NativeSetupAbandoned:
                 return _native_error(buf.status_code, buf.error or "响应缓冲已释放。")
@@ -1383,33 +1414,13 @@ async def resumable_native(request: Request, api_key: str, model: str, action: s
             except Exception as exc:
                 await buf.fail(str(exc), getattr(exc, "code", 502), within_deadline=True)
                 raise
+
         task = resumable_store.start_pump(buf, setup)
         response = await initial_setup_response(buf, task, SETUP_FAST_WINDOW_SECONDS, on_slow_error=stats.add_error)
         if response is not None and not isinstance(response, StreamingResponse):
             if buf.status_code == response.status_code and buf.done:
                 return _acknowledge_native_http(response, request, buf)
             return response
-    headers = {"X-Resume-Id": buf.id, **SSE_NO_BUFFER_HEADERS,
-               **({"X-Resumable-Replay": "1"} if not new else {})}
-    if buf.native_setup_headers is not None:
-        headers.update(buf.native_setup_headers)
-        if not new and not resume_cursor(request)[2]:
-            # No stream has started on this connection. Preserve the HTTP result
-            # for an undelivered retry or explicit Idempotency-Key. A real cursor
-            # still addresses the numbered SSE event, not a brand-new HTTP result.
-            return _acknowledge_native_http(
-                JSONResponse(buf.payload, status_code=buf.status_code, headers=headers), request, buf)
-    if _sdk_native_data_only_view(request):
-        def render(frame: str) -> str | bytes:
-            if frame is buf.native_sdk_error_first_frame:
-                raw = frame.encode()
-                # Numbering a relay-generated terminal adds only the id line.
-                start = raw.index(b"\ndata: ") + len(b"\ndata: ")
-                return escape_sdk_json(_sdk_native_provider_error_frame(raw, start, len(raw) - 2))
-            return escape_sdk_json(data_only_frame(frame))
-
-        return ReplayStreamResponse(request, buf, start, headers=headers, heartbeat_frame=GEMINI_HEARTBEAT_FRAME,
-                                    render_frame=render)
-    return ReplayStreamResponse(request, buf, start, headers=headers)
+    return _native_replay_response(request, buf, start, new)
 
 

@@ -1123,4 +1123,10 @@
       curAR = v;
     }
   });
+  Object.defineProperty(window, 'SAVED_MODEL_OVERRIDES', {
+    get: () => SAVED_MODEL_OVERRIDES,
+    set: (v) => {
+      SAVED_MODEL_OVERRIDES = v;
+    }
+  });
 })();
