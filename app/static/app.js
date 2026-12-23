@@ -2495,6 +2495,7 @@
   if ($('sideCopyBtn')) $('sideCopyBtn').addEventListener('click', copyEndpoint);
   if ($('mobCopyBtn')) $('mobCopyBtn').addEventListener('click', copyEndpoint);
 
+  const navigateHash = applyStateFromHash;
   Object.assign(window, {
     showToast,
     retryAllFetches,
@@ -2520,7 +2521,6 @@
     toggleLabOptional,
     toggleLabThought,
     setLabView,
-    refreshLabInspector: scheduleLabInspect,
     openDataImageNewTab,
     runLabTest,
     setLogsSub,
@@ -2531,8 +2531,9 @@
     consumeConsoleModelScope,
     switchTab,
     fetchStats,
-    navigateHash: applyStateFromHash
+    navigateHash
   });
+  window.refreshLabInspector = scheduleLabInspect;
 
   /* ── Bootstrap ── */
   syncFxUi();

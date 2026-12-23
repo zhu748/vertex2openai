@@ -10,7 +10,6 @@ import json
 from typing import Any, Optional
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
-from logger import log
 from proxy_config import (
     BRIDGE_PROXY_SCHEMES,
     DIRECT_TOKENS,
@@ -18,6 +17,13 @@ from proxy_config import (
     normalize_proxy_uri,
     parse_bridge_proxy_uri,
 )
+
+
+def _emit_log(level: str, message: str) -> None:
+    # Keep module import free of logger -> request_tracking -> google.genai so
+    # settings_validation stays a pure scalar check with no service startup side effects.
+    from logger import log
+    getattr(log, level)(message)
 
 
 class ProxyResolveError(Exception):
@@ -140,7 +146,7 @@ def _qs(query: str) -> dict[str, str]:
         # 同名不同值的重复参数（如 path=/a&path=/b）静默取首个会掩盖节点真实
         # 配置（与 bridge URI 的严格重复检测不对齐）；值不打到日志防泄露。
         if len(values) > 1 and len(set(values)) > 1:
-            log.warn(f"⚠️ [代理] 链接参数 {key!r} 重复出现且取值不同，已采用首个值。")
+            _emit_log("warn", f"⚠️ [代理] 链接参数 {key!r} 重复出现且取值不同，已采用首个值。")
     return {k: v[0] for k, v in parsed.items()}
 
 
@@ -411,7 +417,7 @@ def _parse_trojan(uri: str) -> dict:
         # 旧实现静默丢弃后者导致连错密码（握手失败无提示指向截断）。Trojan 的
         # userinfo 整体即密码，拼回完整值；规范写法应把冒号编码为 %3A。
         password = unquote(parts.username or "") + ":" + unquote(parts.password)
-        log.warn(
+        _emit_log("warn", 
             "⚠️ [代理] trojan 密码含未编码的冒号，已按原样拼接；建议改为 %3A 编码以避免歧义。"
         )
     if not password:
@@ -541,7 +547,7 @@ def _parse_hysteria2(uri: str) -> dict:
         )
     if q.get("up") or q.get("down"):
         # 带宽参数只影响速度控制不影响连通性，丢弃可接受，但不再静默。
-        log.info(
+        _emit_log("info", 
             "ℹ️ [代理] hysteria2 的 up/down 带宽参数已忽略（不影响连通性，仅放弃限速）。"
         )
     tls: dict[str, Any] = {"enabled": True, "alpn": ["h3"]}
