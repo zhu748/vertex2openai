@@ -57,7 +57,7 @@ ALL_PROXY_SCHEMES = NATIVE_PROXY_SCHEMES | SINGBOX_PROXY_SCHEMES | BRIDGE_PROXY_
 def uri_scheme(uri: str) -> str:
     try:
         return (urlsplit(uri).scheme or "").strip().lower()
-    except Exception:
+    except (ValueError, TypeError):
         return ""
 
 

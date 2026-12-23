@@ -54,10 +54,7 @@ def keepalive_private_targets_allowed(override=None) -> bool:
     """
     if override is not None:
         return bool(override)
-    try:
-        return bool(app_state.get_committed_settings("keepalive_allow_private")["keepalive_allow_private"])
-    except Exception:
-        return False
+    return bool(app_state.get_committed_settings("keepalive_allow_private")["keepalive_allow_private"])
 
 
 def _keepalive_host_allowed(host: str, allow_private: bool = False) -> bool:

@@ -457,10 +457,7 @@ def requires_signature(model_name: str) -> bool:
     """该模型是否强校验思考签名（仅 Gemini 3.x 家族）。"""
     if not model_name:
         return False
-    try:
-        return mc.get_profile(model_name)["family"] == "g3"
-    except Exception:
-        return False
+    return mc.get_profile(model_name)["family"] == "g3"
 
 
 def is_thought_part(part: dict) -> bool:

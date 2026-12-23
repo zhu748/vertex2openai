@@ -102,10 +102,7 @@ def refresh_interval_seconds() -> float:
 
 
 def auto_refresh_enabled() -> bool:
-    try:
-        return bool(app_state.get_committed_settings("cookie_auto_refresh")["cookie_auto_refresh"])
-    except Exception:
-        return False
+    return bool(app_state.get_committed_settings("cookie_auto_refresh")["cookie_auto_refresh"])
 
 
 def parse_set_cookie_header(value: str) -> tuple[str, str]:

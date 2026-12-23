@@ -237,7 +237,7 @@ class _SingboxInstance:
                 f.seek(0, os.SEEK_END)
                 f.seek(max(0, f.tell() - limit * 4))
                 return f.read(limit * 4).decode("utf-8", errors="replace")[-limit:]
-        except Exception:
+        except OSError:
             return ""
 
 

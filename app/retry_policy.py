@@ -17,6 +17,7 @@ import config as app_config
 from response_validation import AntiTruncationError, IncompleteResponseError
 from generation_policy import generation_setting, retry_settings_snapshot
 from runtime_state import app_state
+from streaming import disconnected
 from upstream_errors import error_status
 from request_tracking import retry_expedited, retry_wait
 
@@ -343,12 +344,8 @@ async def wait_for_retry(request, delay: float) -> bool:
     """返回 False 表示断连；重试前和等待期间最多每半秒检查一次。"""
     deadline = time.monotonic() + delay
     while True:
-        if request is not None:
-            try:
-                if await request.is_disconnected():
-                    return False
-            except Exception:
-                pass
+        if await disconnected(request):
+            return False
         remaining = deadline - time.monotonic()
         if remaining <= 0 or retry_expedited():
             return True

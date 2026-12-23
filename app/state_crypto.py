@@ -119,7 +119,7 @@ def adopt_salt(salt_b64: str) -> None:
         salt = base64.urlsafe_b64decode(salt_b64)
         if len(salt) >= 8:
             _process_salt = salt
-    except Exception:
+    except (ValueError, TypeError):
         pass
 
 

@@ -731,26 +731,24 @@ def resolve_image_size(model_name: str, request: Any, settings: Dict[str, Any]) 
 
 def _prompt_aspect_ratio(request: Any) -> Optional[str]:
     """从最后一条 user 消息文本里解析宽高比（--ar 优先，其次独立比例）。"""
-    try:
-        for msg in reversed(request.messages):
-            if getattr(msg, "role", None) != "user":
-                continue
-            c = msg.content
-            content = ""
-            if isinstance(c, str):
-                content = c
-            elif isinstance(c, list):
-                # F-1：先归一，否则 pydantic 生成的 ContentPartText 会被 isinstance(p, dict) 漏掉，
-                # 导致列表形式内容里的 `--ar 16:9` 永远检测不到。
-                parts = [normalize_content_part(p) for p in c]
-                content = " ".join(
-                    p.get("text", "") for p in parts
-                    if isinstance(p, dict) and p.get("type") == "text"
-                )
-            m = re.search(r"(?i)--ar\s*(\d+[:：]\d+)", content) or re.search(r"\b(\d+[:：]\d+)\b", content)
-            return m.group(1) if m else None
-    except Exception:
+    messages = getattr(request, "messages", None)
+    if not messages:
         return None
+    for msg in reversed(messages):
+        if getattr(msg, "role", None) != "user":
+            continue
+        c = msg.content
+        content = ""
+        if isinstance(c, str):
+            content = c
+        elif isinstance(c, list):
+            parts = [normalize_content_part(p) for p in c]
+            content = " ".join(
+                p.get("text", "") for p in parts
+                if isinstance(p, dict) and p.get("type") == "text"
+            )
+        m = re.search(r"(?i)--ar\s*(\d+[:：]\d+)", content) or re.search(r"\b(\d+[:：]\d+)\b", content)
+        return m.group(1) if m else None
     return None
 
 
