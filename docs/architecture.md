@@ -138,7 +138,10 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
 | `console-bootstrap.js` | 启动设置表单、绑定共享事件、恢复可选通道脚本 |
 | `console-audio.js` | 主题音效和本地音效偏好 |
 | `console-polling.js` | 按区域处理请求顺序、刷新错误和最近成功时间 |
-| `app.js` | 页面导航、概览与历史渲染、实验台及周期刷新 |
+| `theme-scene-data.js` | 静态主题场景、背景世界与 Hero SVG 模板数据 |
+| `console-lab.js` | 连通实测实验台、请求结构预览与凭证调用统计 |
+| `console-records.js` | 持久化调用记录列表、筛选、展开状态与清空 |
+| `app.js` | 页面导航、概览与实时脉搏渲染及周期刷新 |
 | `login.js` | 独立登录页表单交互 |
 
 控制台继续使用本地 classic scripts 和 `defer`，无需运行时打包；模板中的 script 标签
