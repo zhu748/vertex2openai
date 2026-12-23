@@ -10,10 +10,10 @@ from contextlib import asynccontextmanager
 
 
 from models import OpenAIRequest
+from response_harness import image_generation
 from logger import ProxyStats
 from response_validation import IncompleteResponseError
 from runtime_state import app_state
-from upstreams import cookie_proxy
 import upstreams.cookie_delivery as cookie_delivery
 from upstreams import cookie_response
 
@@ -152,8 +152,7 @@ class JsonFramingTests(unittest.IsolatedAsyncioTestCase):
                 request = SimpleNamespace(is_disconnected=mock.AsyncMock(return_value=False))
                 obj = OpenAIRequest(model="gemini-3.1-flash-image", messages=[])
                 with mock.patch.object(cookie_delivery, "open_upstream_client", client):
-                    result = await cookie_delivery.collect_full_response(
-                        "p", obj.model, obj, "SAPISID=test", {}, 0, 0, 0, request)
+                    result = await cookie_delivery.collect_image_response(image_generation(obj, request))
                 self.assertEqual((result["kind"], result["code"], result["message"]),
                                  ("error", 400, "first error"))
 
@@ -184,10 +183,9 @@ class JsonFramingTests(unittest.IsolatedAsyncioTestCase):
         with (
             mock.patch.object(cookie_delivery, "open_upstream_client", open_client),
             mock.patch.object(cookie_delivery, "stats", stats),
-            mock.patch.object(cookie_proxy, "_get_cookie_string", return_value="SAPISID=test"),
             mock.patch.object(app_state, "get_setting", side_effect=lambda key, default=None: default),
         ):
-            result = await cookie_delivery.collect_full_response("p", obj.model, obj, "SAPISID=test", {}, 0, 0, 0, request)
+            result = await cookie_delivery.collect_image_response(image_generation(obj, request))
         self.assertEqual(result["kind"], "error")
         self.assertEqual(result["code"], 502)
         self.assertEqual(stats.success_requests, 0)

@@ -12,9 +12,8 @@ import codecs
 import hashlib
 import json
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
-from functools import partial
 from typing import Any, AsyncIterator, Iterable, Optional
 
 from urllib.parse import parse_qs
@@ -128,24 +127,29 @@ async def passthrough_request(fastapi_request: Request, model: str, action: str,
     )
 
 
-def _classify_attempt_error(e: BaseException, upstream: Optional[httpx.Response]) -> tuple:
-    """尝试异常的错误分类（拆分自 _passthrough_request_impl）。
+@dataclass(slots=True)
+class _NativeResult:
+    """A buffered response or setup failure, independent of the closed connection."""
+    status: int
+    body: bytes
+    headers: dict[str, str]
+    media_type: str = "application/json"
 
-    返回 (status, body, retry-after 头)：NativeStreamError 携带上游真实
-    状态码与载荷；超时归 504；不完整响应归 502；其余连接失败 502。
-    upstream 可能已关闭（headers 仍可读）或为 None（未建连）。
-    """
-    headers = {}
-    if upstream is not None:
-        headers = {k: v for k, v in upstream.headers.items()
-                   if k.lower() == "retry-after"}
-    if isinstance(e, NativeStreamError):
-        return e.code, e.payload, headers
-    if isinstance(e, (TimeoutError, httpx.TimeoutException)):
-        return 504, _native_error(504, str(e) or "Upstream timeout", "DEADLINE_EXCEEDED").body, headers
-    if isinstance(e, IncompleteResponseError):
-        return 502, _native_error(502, str(e), "UNAVAILABLE").body, headers
-    return 502, _native_error(502, f"Upstream connection failed ({type(e).__name__})", "UNAVAILABLE").body, headers
+    def response(self) -> Response:
+        return Response(content=self.body, status_code=self.status, media_type=self.media_type,
+                        headers=_asgi_retry_after(self.headers))
+
+
+def _classify_attempt_error(error: Exception, upstream: httpx.Response | None) -> _NativeResult:
+    headers = {k: v for k, v in upstream.headers.items() if k.lower() == "retry-after"} if upstream is not None else {}
+    if isinstance(error, NativeStreamError):
+        return _NativeResult(error.code, error.payload, headers)
+    if isinstance(error, (TimeoutError, httpx.TimeoutException)):
+        body = _native_error(504, str(error) or "Upstream timeout", "DEADLINE_EXCEEDED").body
+        return _NativeResult(504, body, headers)
+    message = (str(error) if isinstance(error, IncompleteResponseError)
+               else f"Upstream connection failed ({type(error).__name__})")
+    return _NativeResult(502, _native_error(502, message, "UNAVAILABLE").body, headers)
 
 
 async def _prefetch_stream_reply(upstream: httpx.Response, first_reply: FirstReplyGuard,
@@ -193,13 +197,8 @@ def _budget_spent(deadline: Optional[float]) -> bool:
     return deadline is not None and time.monotonic() >= deadline
 
 
-async def _buffered_upstream_result(upstream: httpx.Response) -> tuple:
-    """缓冲整取响应（错误或非流式）并关闭上游（拆分自 _passthrough_request_impl）。
-
-    返回 (status, ctype, headers, body)；读取失败时空正文不能冒充完整
-    响应——已知错误码保留、成功码改 502 并回退 JSON 错误体；retry-after
-    是客户端退避的关键依据，一并透传。
-    """
+async def _buffered_upstream_result(upstream: httpx.Response) -> _NativeResult:
+    """读取并关闭响应。读取失败时保留错误码，成功码改为 502。"""
     cancellation = AttemptCancellation()
     status = upstream.status_code
     ctype = _asgi_media_type(upstream, "application/json")
@@ -216,7 +215,7 @@ async def _buffered_upstream_result(upstream: httpx.Response) -> tuple:
         finally:
             # Do not let a late diagnostic unlock a key or model-path retry.
             await cancellation.check()
-    return status, ctype, headers, body
+    return _NativeResult(status, body, headers, ctype)
 
 
 def native_expects_one_candidate(body: dict) -> bool:
@@ -235,17 +234,6 @@ def _track_native_delivery(request: Request, model_path: str, record: dict) -> N
     wire_fields = getattr(request, "scope", {}).get("state", {}).get("native_generation_fields")
     if wire_fields is not None:
         track_configure(**wire_fields, **native_destination_fields(model_path, record.get("project_id", "")))
-
-
-async def _run_admitted_native_attempt(
-    request: Request, model_path: str, record: dict,
-    operation_factory: Callable[[], Awaitable[httpx.Response]],
-) -> httpx.Response:
-    # FirstReplyGuard may decline to start this operation. Do not announce
-    # that route or create its underlying coroutine until the guard admits it.
-    _track_native_delivery(request, model_path, record)
-    upstream_attempt()
-    return await operation_factory()
 
 
 def _new_native_client(proxy_uri: str) -> httpx.AsyncClient:
@@ -268,37 +256,6 @@ async def _prepare_native_proxy(record: dict) -> ProxyChain:
     if chain.current:
         chain.log_current()
     return chain
-
-
-@dataclass(slots=True)
-class _NativeAttempt:
-    """Own the response through first reply prefetch, then hand it to delivery."""
-
-    upstream: httpx.Response | None = None
-    state: Optional["NativeStreamState"] = None
-    prefetched: AsyncIterator | None = None
-
-    async def open(self, request: Request, model_path: str, record: dict,
-                   operation: Callable[[], Awaitable[httpx.Response]], first_reply: FirstReplyGuard, *,
-                   is_stream: bool, is_sse_request: bool, single_candidate: bool,
-                   allow_usage_tail: bool) -> httpx.Response:
-        self.upstream = upstream = await first_reply.wait(_run_admitted_native_attempt(
-            request, model_path, record, operation,
-        ))
-        if not is_stream:
-            upstream_chunk()
-            if upstream.status_code < 400:
-                first_reply.accept(generated=False)
-        elif upstream.status_code < 400:
-            self.state = NativeStreamState(reply_guard=first_reply, single_candidate=single_candidate,
-                                            allow_usage_tail=allow_usage_tail,
-                                            index_source=upstream if allow_usage_tail else None)
-            self.prefetched = await _prefetch_stream_reply(upstream, first_reply, self.state, is_sse_request)
-        return upstream
-
-    async def close(self) -> None:
-        if self.upstream is not None:
-            await _close_upstream(self.upstream)
 
 
 _RetainedSetupOwner = tuple[float, ReferenceType[ResumableBuffer]]
@@ -330,6 +287,10 @@ def _retained_setup_checkpoint(owner: _RetainedSetupOwner | None, *, key_attempt
 @dataclass(frozen=True)
 class _NativePlan:
     """一次原生透传请求在换 Key 重试之间保持不变的派生输入。"""
+    model: str
+    action: str
+    query: str
+    payload: bytes
     model_id: str
     is_stream: bool
     is_sse_request: bool
@@ -361,10 +322,81 @@ def _plan_native_request(model: str, action: str, query: str, payload: bytes,
         if single_candidate is None:
             single_candidate = native_expects_one_candidate(json.loads(payload))
     return _NativePlan(
+        model=model, action=action, query=query, payload=payload,
         model_id=model_id, is_stream=is_stream, is_sse_request=is_sse_request,
         single_candidate=single_candidate,
         allow_usage_tail=is_stream and scope_state.get("native_usage_tail") is True,
         fr_seconds=fr_seconds, fallback_allowed=fallback_supported(model_id, action))
+
+
+@dataclass(slots=True)
+class _NativeRoute:
+    """One key owns its proxy cursor and first-reply deadline across location changes."""
+    record: dict
+    proxies: ProxyChain
+    guard: FirstReplyGuard
+    client: httpx.AsyncClient | None = None
+
+    async def dispatch(self, request: Request, plan: _NativePlan, path: str,
+                       patched: bytes | None) -> httpx.Response:
+        # This coroutine runs only after the first-reply guard admits the attempt.
+        _track_native_delivery(request, path, self.record)
+        upstream_attempt()
+        key = self.record["key"]
+        if patched is not None:
+            # A signature replay belongs to the exact client that rejected the original.
+            assert self.client is not None
+            return await passthrough_once(self.client, key, path, plan.action, plan.query,
+                                          patched, stream=plan.is_stream)
+
+        async def send(raw: str, resolved: Any) -> httpx.Response:
+            self.client = _pooled_native_client(raw, resolved)
+            return await passthrough_once(self.client, key, path, plan.action, plan.query,
+                                          plan.payload, stream=plan.is_stream)
+
+        return await self.proxies.run(send)
+
+
+@dataclass(slots=True)
+class _NativeAttempt:
+    """Own the response through first reply prefetch, then hand it to delivery."""
+    upstream: httpx.Response | None = None
+    state: Optional["NativeStreamState"] = None
+    prefetched: AsyncIterator | None = None
+
+    async def open(self, request: Request, plan: _NativePlan, route: _NativeRoute,
+                   path: str, patched: bytes | None) -> httpx.Response:
+        if patched is not None:
+            stats.add_retry()
+        try:
+            self.upstream = upstream = await route.guard.wait(route.dispatch(request, plan, path, patched))
+            if not plan.is_stream:
+                upstream_chunk()
+                if upstream.status_code < 400:
+                    route.guard.accept(generated=False)
+            elif upstream.status_code < 400:
+                self.state = NativeStreamState(
+                    reply_guard=route.guard, single_candidate=plan.single_candidate,
+                    allow_usage_tail=plan.allow_usage_tail, index_source=upstream if plan.allow_usage_tail else None,
+                )
+                self.prefetched = await _prefetch_stream_reply(upstream, route.guard, self.state, plan.is_sse_request)
+            return upstream
+        except BaseException:
+            if self.upstream is not None:
+                with anyio.CancelScope(shield=True):
+                    await _close_upstream(self.upstream)
+            raise
+
+    async def relay(self, request: Request, plan: _NativePlan, deadline: float, started_at: float) -> Response:
+        # The retained producer serves both raw and SDK readers. Only direct requests project data.
+        direct = not isinstance(request, DetachedRequest)
+        terminal = vars(request).get("_native_retained_terminal") if type(request) is DetachedRequest else None
+        return await relay_stream(
+            self.upstream, keepalive=plan.is_sse_request, deadline=deadline, source=self.prefetched,
+            model=plan.model, started_at=started_at, state=self.state,
+            data_only=direct and plan.is_sse_request and _sdk_native_data_only_view(request),
+            connection=ClientConnection.for_request(request) if direct else None, retained_terminal=terminal,
+        )
 
 
 class _RetryBudget:
@@ -382,29 +414,66 @@ class _RetryBudget:
     def exhausted(self) -> bool:
         return self.attempts >= self.max
 
-    def delay(self, retry_after: Optional[str], *, error: Optional[BaseException] = None) -> float:
-        return _retry_delay(retry_after, self.backoff, self.attempts, self.jitter,
-                            error=error, identity_rotates=False)
+    async def wait(self, request: Request, hint: str | None = None, *, status: int | None = None,
+                   error: Exception | None = None) -> bool:
+        """Spend a Key retry only after the backoff completed while still connected."""
+        delay = _retry_delay(hint, self.backoff, self.attempts, self.jitter,
+                             error=error, identity_rotates=False)
+        if status is not None:
+            detail = f"，{type(error).__name__}" if error else ""
+            log.warn(f"[Gemini 透传] 上游 HTTP {status}{detail}，"
+                     f"{delay:.1f}s 后重试（{self.attempts + 1}/{self.max}）。")
+        if not await _wait_for_retry(request, delay):
+            return False
+        self.attempts += 1
+        return True
+
+
+class _NativeLocations:
+    """Freeze region preferences, remembering failed paths separately for each Key."""
+
+    def __init__(self, model: str) -> None:
+        self.model = model
+        self.settings = app_state.get_committed_settings(
+            "express_location", "express_location_fallback_enabled", "express_location_fallbacks")
+        self.backups = express_backup_locations(self.settings)
+        self.failed: set[tuple[str, str]] = set()
+        self.use_default = False
+
+    def path(self, record: dict) -> str:
+        if self.use_default:
+            return self.model
+        pinned = resolve_upstream_model_path(self.model, record.get("project_id", ""), settings=self.settings)
+        return available_express_model_path(
+            pinned, self.model, self.backups, lambda path: (record["key"], path) in self.failed)
+
+    def reject(self, key: str, path: str, status: int, body: bytes, response: httpx.Response) -> bool:
+        if (path == self.model or not _looks_like_pin_failure(status, body)
+                or response_requests_delay(response)):
+            return False
+        self.failed.add((key, path))
+        # Only a missing location can move to another configured region.
+        self.use_default = status != 404 or not self.backups
+        return True
+
+
+def _unexpected_stream_type(upstream: httpx.Response, plan: _NativePlan) -> bool:
+    content_type = upstream.headers.get("content-type", "?")
+    log.info(f"{'✅' if upstream.status_code < 400 else '⚠️'} [Gemini 透传] "
+             f"上游响应 HTTP {upstream.status_code}（{content_type}）"
+             + (f" ← {upstream.request.url}" if app_state.get_setting("debug_outbound", False) else ""))
+    # Without alt=sse the native API also permits chunked JSON arrays.
+    return (plan.is_stream and upstream.status_code < 400 and plan.is_sse_request
+            and not is_event_stream(content_type))
 
 
 async def passthrough_request_impl(fastapi_request: Request, model: str, action: str,
                                    query: str, payload: bytes) -> Response | JSONResponse:
-    """选 Key → 透传 → 429/5xx 换 Key 重试 → 钉定失败兜底。返回 Response。
+    """Run native attempts until delivery or a terminal error.
 
-    客户端生命周期：共享池化客户端（app/client_pool.py），同一代理形态下
-    全部透传请求复用同一连接池（keep-alive），重试也不重新握手；控制台
-    热改代理后新请求自动换新客户端，旧客户端延迟回收。因此本函数与
-    _relay_stream 都**不关闭**共享客户端，只负责关闭上游响应。
-
-    两类重试互相独立、不共用预算：
-    - Key 重选重试（429/5xx/网络异常）：读取控制台 retry_max，每次按策略
-      重新选择 Express Key，单 Key 或一轮用完后也继续重试；重试间隔为
-      固定值 + 抖动（retry_backoff_seconds / retry_jitter_seconds，不随
-      次数放大），有效 Retry-After 不缩短，超过本地预算则直接交还原错误；
-    - 钉定失败兜底（403/404 且报错像项目/区域问题，见 _looks_like_pin_failure）：
-      不换 Key、不占上面的预算，仅把模型路径退回裸模型名再试一次——
-      与 SDK 通道（express_pipeline.execute_gemini_call 的 fallback_model）对齐，
-      避免「OpenAI 接口能自动兜底、原生透传却把 404 原样抛给客户端」。
+    Only Key rotation consumes retry budget. A location change or proxy switch
+    keeps the first-reply deadline. Compatibility replay uses the winning client
+    exactly once. The pool owns clients, each attempt owns its response.
     """
     started_at = time.monotonic()
     deadline = note_retry_deadline(fastapi_request, started_at + request_timeout_seconds())
@@ -421,229 +490,113 @@ async def passthrough_request_impl(fastapi_request: Request, model: str, action:
             status_detail="PERMISSION_DENIED",
         )
 
-    last_error_body = b""
-    last_error_status = 502
-    last_error_headers: dict[str, str] = {}
-    # 首回复窗口同样预读一次：FirstReplyGuard(model) 裸构造在每次换 Key
-    # 重试时都会走 timeout_seconds → get_effective_settings 的全量深拷贝
-    #（与 cookie_proxy/express_pipeline 的 fr_seconds 预读模式对齐，2026-10 优化）。
-    # 注意经模块属性调用：测试用 mock.patch.object(first_reply, "timeout_seconds")
-    # 替换模块属性，直接 from-import 的函数绑定会绕过 patch，把窗口变成
-    # 真实默认 0（关闭；回归会直接暴露）。
     plan = _plan_native_request(model, action, query, payload, fastapi_request)
-    is_stream, is_sse_request = plan.is_stream, plan.is_sse_request
-    model_id, fr_seconds, single_candidate = plan.model_id, plan.fr_seconds, plan.single_candidate
     budget = _RetryBudget()
-    # Pin the committed location once across retries. Path resolution uses
-    # only this setting from the snapshot and still selects each Key's project.
-    base_settings = app_state.get_committed_settings(
-        "express_location", "express_location_fallback_enabled", "express_location_fallbacks")
-    backup_locations = express_backup_locations(base_settings)
-    record = None
+    locations = _NativeLocations(model)
+    route: _NativeRoute | None = None
     previous_key = None
-    pin_fallback_used = False
-    failed_pins: set[tuple[str, str]] = set()
-
-    fallback_allowed = plan.fallback_allowed
     compatibility_payload: bytes | None = None
-    winning_client: httpx.AsyncClient | None = None
+    last_error = _NativeResult(502, b"", {})
 
     while True:
         if await fastapi_request.is_disconnected():
             return Response(status_code=499)
         _retained_setup_checkpoint(retained_setup_owner)
 
-        new_key = record is None
+        new_key = route is None
         if new_key:
             record = manager.get_express_record(exclude_key=previous_key)
             if record is None:
                 break
             if budget.attempts and retained_setup_owner is None:
-                # 仅实际发起的重试计入大盘，不把退避中断计为重试。
                 stats.add_retry()
-            express_key = record["key"]
-            pin_fallback_used = False
-            previous_key = express_key
-            # Key 级代理：该 Key 自己的出口优先，全局兑底（vless 等分享链接
-            # 在池签名里转本地 socks5）。解析失败（sing-box 缺失/链接非法）
-            # 不静默直连：预算内重选 Key，耗尽后返回明确错误。
+            previous_key = record["key"]
+            locations.use_default = False
             try:
-                proxy_chain = await _prepare_native_proxy(record)
-            except ProxyResolveError as e:
+                proxies = await _prepare_native_proxy(record)
+            except ProxyResolveError as error:
                 _retained_setup_checkpoint(retained_setup_owner, key_attempts=budget.attempts)
-                log.error(f"[Gemini 透传] 出站代理不可用：{e}")
+                log.error(f"[Gemini 透传] 出站代理不可用：{error}")
                 if budget.exhausted:
-                    return _native_error(502, f"出站代理不可用：{e}", "UNAVAILABLE")
-                if not await _wait_for_retry(fastapi_request, budget.delay(None)):
+                    return _native_error(502, f"出站代理不可用：{error}", "UNAVAILABLE")
+                if not await budget.wait(fastapi_request):
                     return Response(status_code=499)
-                budget.attempts += 1
-                record = None
                 continue
 
             _retained_setup_checkpoint(retained_setup_owner)
-            # A new logical (Key) attempt owns one absolute first-reply window.
-            # Switching transport candidates, even after HTTP headers, does not reset it.
-            # 非流式透传是整取路径：不参与首回复计时（2026-11 语义，见
-            # first_reply.timed_call）——窗口置 0 后 wait 直接放行，挂起由
-            # 传输层读超时（read=600s）与整轮期限兜底；真流式保持窗口语义
-            # （响应头到达 + prefetch 首个有效帧都在窗口内）。
-            first_reply = FirstReplyGuard(
-                model_id, seconds=fr_seconds if is_stream else 0.0)
+            guard = FirstReplyGuard(plan.model_id, seconds=plan.fr_seconds if plan.is_stream else 0.0)
+            route = _NativeRoute(record, proxies, guard)
 
-        if pin_fallback_used:
-            # 钉定兜底轮：复用同一把 Key（换的是模型路径，不是 Key）
-            model_path = model
-        else:
-            model_path = resolve_upstream_model_path(model, record.get("project_id", ""),
-                                                     settings=base_settings)
-            # Rotation can revisit a rejected pin, or select the same Key with
-            # a newly committed project. Only an exact match can skip the pin.
-            model_path = available_express_model_path(
-                model_path, model, backup_locations, lambda path, key=express_key: (key, path) in failed_pins)
-
-        # Count a retained key retry only after preparation and path resolution
-        # are both done, at the check immediately before dispatch.
+        path = locations.path(route.record)
+        # For retained requests, count a key retry only once dispatch is imminent.
         _retained_setup_checkpoint(retained_setup_owner, key_attempts=budget.attempts if new_key else 0)
         attempt = _NativeAttempt()
         try:
-            async def send(raw: str, resolved: Any,
-                           _key: str = express_key, _path: str = model_path):  # B023：默认参数绑定重试循环变量
-                nonlocal winning_client
-                winning_client = _pooled_native_client(raw, resolved)
-                return await passthrough_once(
-                    winning_client, _key, _path, action, query, payload, stream=is_stream)
-            if compatibility_payload is not None:
-                assert winning_client is not None
-                stats.add_retry()
-                operation_factory = partial(
-                    passthrough_once, winning_client, express_key, model_path, action, query,
-                    compatibility_payload, stream=is_stream,
-                )
-            else:
-                operation_factory = partial(proxy_chain.run, send)
-            upstream = await attempt.open(fastapi_request, model_path, record, operation_factory, first_reply,
-                                          is_stream=is_stream, is_sse_request=is_sse_request,
-                                          single_candidate=single_candidate, allow_usage_tail=plan.allow_usage_tail)
-        except asyncio.CancelledError:
-            with anyio.CancelScope(shield=True):
-                await attempt.close()
-            raise
-        except Exception as e:
-            await attempt.close()
-            upstream = attempt.upstream
+            upstream = await attempt.open(fastapi_request, plan, route, path, compatibility_payload)
+        except Exception as error:
             _retained_setup_checkpoint(retained_setup_owner)
             if compatibility_payload is not None:
-                last_error_status, last_error_body, last_error_headers = _classify_attempt_error(e, upstream)
-                break  # Exactly one compatibility attempt; never rotate keys or exits.
-            # The HTTP handshake can succeed and the body then fail before
-            # prefetch has exposed any output. Try the same account's next
-            # proxy before consuming model retry budget or selecting a Key.
-            prefetch_hint = response_retry_after(upstream) if isinstance(e, NativeStreamError) else None
-            if await proxy_chain.advance_async(e, retry_after=prefetch_hint):
-                continue
-            last_error_status, last_error_body, last_error_headers = _classify_attempt_error(e, upstream)
-            if _budget_spent(deadline):
-                raise StreamDeadlineExceeded() from e
-            if (budget.exhausted or not is_retryable_exception(e)
-                    or not advisory_fits(last_error_headers.get("retry-after"), fastapi_request, deadline=deadline)):
+                last_error = _classify_attempt_error(error, attempt.upstream)
                 break
-            wait = budget.delay(last_error_headers.get("retry-after"), error=e)
-            log.warn(f"[Gemini 透传] 上游请求失败（HTTP {last_error_status}，{type(e).__name__}），"
-                  f"{wait:.1f}s 后重试（{budget.attempts + 1}/{budget.max}）。")
-            if not await _wait_for_retry(fastapi_request, wait):
+            # A failed prefetch can change this request's exit, but an in-band
+            # status alone cannot disable an otherwise healthy proxy.
+            hint = response_retry_after(attempt.upstream) if isinstance(error, NativeStreamError) else None
+            if await route.proxies.advance_async(error, retry_after=hint, disable_on_status=False):
+                continue
+            last_error = _classify_attempt_error(error, attempt.upstream)
+            hint = last_error.headers.get("retry-after")
+            if _budget_spent(deadline):
+                raise StreamDeadlineExceeded() from error
+            if (budget.exhausted or not is_retryable_exception(error)
+                    or not advisory_fits(hint, fastapi_request, deadline=deadline)):
+                break
+            if not await budget.wait(fastapi_request, hint, status=last_error.status, error=error):
                 return Response(status_code=499)
-            budget.attempts += 1
-            record = None
+            route = None
             continue
 
-        # 出站可观测性：此前「选 Key 之后 → 响应/重试」之间零日志，上游挂起
-        # 或返回非预期形态时无从排查（v1/v1beta1 问题的定位就卡在这里）。
-        # 默认一行摘要（状态码 + content-type）；debug_outbound 开启时附完整 URL。
-        _ct = upstream.headers.get("content-type", "?")
-        log.info(f"{'✅' if upstream.status_code < 400 else '⚠️'} [Gemini 透传] "
-              f"上游响应 HTTP {upstream.status_code}（{_ct}）"
-              + (f" ← {upstream.request.url}"
-                 if app_state.get_setting("debug_outbound", False) else ""))
-        if (is_stream and upstream.status_code < 400
-                and is_sse_request
-                and not is_event_stream(_ct)):
-            # 仅 alt=sse 的请求才要求 SSE 形态：不带 alt=sse 的 streamGenerateContent
-            # 返回分块 JSON 数组是合法形态（上方 _native_json_chunks 专门支持），
-            # 旧实现对每个此类正常请求都打「等不到 data: 行」的误导性严重告警。
-            log.warn("[Gemini 透传] 流式请求的上游响应不是 text/event-stream——"
-                  "客户端若按 SSE 解析将等不到 data: 行（v1 端点曾出现此形态，"
-                  "现已钉 v1beta1；若复现请把 debug_outbound 打开后上报 URL）。")
+        if _unexpected_stream_type(upstream, plan):
+            log.warn("[Gemini 透传] alt=sse 请求未收到 text/event-stream。")
             await _close_upstream(upstream)
             return _native_error(502, "上游未返回 SSE 流，无法完成 alt=sse 请求。", "UNAVAILABLE")
+        if plan.is_stream and upstream.status_code < 400:
+            return await attempt.relay(fastapi_request, plan, deadline, started_at)
 
-        # 429/5xx：按控制台预算重选 Key，不能因单 Key / 池已用遍而提前退出。
-        retryable_status = is_retryable_status(upstream.status_code)
-        if compatibility_payload is None and retryable_status and not budget.exhausted:
-            last_error_status, ctype, last_error_headers, last_error_body = await _buffered_upstream_result(upstream)
-            _retained_setup_checkpoint(retained_setup_owner)
-            hint = last_error_headers.get("retry-after")
-            if _budget_spent(deadline):
-                raise StreamDeadlineExceeded()
-            if not advisory_fits(hint, fastapi_request, deadline=deadline):
-                # Recheck after the diagnostic read and close: all of it spends
-                # the same budget. Preserve the actual status/body/advisory.
-                return Response(content=last_error_body, status_code=last_error_status, media_type=ctype,
-                                headers=_asgi_retry_after(last_error_headers))
-            wait = budget.delay(hint)
-            log.warn(f"[Gemini 透传] 上游 HTTP {upstream.status_code}，"
-                  f"{wait:.1f}s 后重试（{budget.attempts + 1}/{budget.max}，单 Key 同样适用）。")
-            if not await _wait_for_retry(fastapi_request, wait):
-                return Response(status_code=499)
-            budget.attempts += 1
-            record = None
-            continue
-
-        # 成功 / 不可重试错误 / Key 轮换预算耗尽 → 透传
-        if is_stream and upstream.status_code < 400:
-            # Match the existing replay reader profile, but do not project a
-            # detached producer: its receipt must still serve raw readers.
-            direct = not isinstance(fastapi_request, DetachedRequest)
-            return await relay_stream(
-                upstream, keepalive=is_sse_request,
-                deadline=deadline, source=attempt.prefetched,
-                model=model, started_at=started_at,
-                state=attempt.state,
-                data_only=direct and is_sse_request and _sdk_native_data_only_view(fastapi_request),
-                connection=ClientConnection.for_request(fastapi_request) if direct else None,
-                retained_terminal=detached_fields.get("_native_retained_terminal"))
-
-        # 错误（或非流式响应）：缓冲 body 再透传，顺带供钉定失败判定
-        status, ctype, headers, body = await _buffered_upstream_result(upstream)
+        result = await _buffered_upstream_result(upstream)
         _retained_setup_checkpoint(retained_setup_owner)
+        if compatibility_payload is None:
+            # Read failures on a successful HTTP response are local. Only the
+            # original status can authorize an HTTP retry.
+            if is_retryable_status(upstream.status_code) and not budget.exhausted:
+                hint = result.headers.get("retry-after")
+                if _budget_spent(deadline):
+                    raise StreamDeadlineExceeded()
+                if not advisory_fits(hint, fastapi_request, deadline=deadline):
+                    return result.response()
+                if not await budget.wait(fastapi_request, hint, status=upstream.status_code):
+                    return Response(status_code=499)
+                last_error = result
+                route = None
+                continue
 
-        if patched := _try_native_signature_retry(
-                fallback_allowed and compatibility_payload is None, upstream, status, ctype, body, payload,
-                min(deadline, first_reply.deadline) if first_reply.seconds else deadline):
-            compatibility_payload = patched
-            continue
+            guard = route.guard
+            compatibility_payload = _try_native_signature_retry(
+                plan.fallback_allowed, upstream, result.status, result.media_type, result.body, payload,
+                min(deadline, guard.deadline) if guard.seconds else deadline,
+            )
+            if compatibility_payload:
+                continue
+            if locations.reject(route.record["key"], path, result.status, result.body, upstream):
+                log.info(f"[Gemini 透传] 钉定路径调用失败（HTTP {result.status}），将以备用区域或默认路由重试。")
+                continue
 
-        # 404 can move to a configured backup on the same key. Other pin
-        # failures go directly to the existing bare-path fallback.
-        if (compatibility_payload is None and not pin_fallback_used and model_path != model
-                and _looks_like_pin_failure(status, body) and not response_requests_delay(upstream)):
-            failed_pins.add((express_key, model_path))
-            pin_fallback_used = status != 404 or not backup_locations
-            last_error_status, last_error_body = status, body
-            last_error_headers = headers
-            log.info(f"[Gemini 透传] 钉定路径调用失败（HTTP {status}），将以备用区域或默认路由重试。")
-            continue
-
-        # 原样透传（保留上游真实状态码与 body）
-        if status < 400:
-            _record_buffered_outcome(model, action, started_at, status, ctype, body)
-        return Response(content=body, status_code=status, media_type=ctype,
-                        headers=_asgi_retry_after(headers))
+        if result.status < 400:
+            _record_buffered_outcome(model, action, started_at, result.status, result.media_type, result.body)
+        return result.response()
 
     return Response(
-        content=last_error_body or _native_error(last_error_status, "Upstream unreachable").body,
-        status_code=last_error_status,
-        media_type="application/json",
-        headers=_asgi_retry_after(last_error_headers),
+        content=last_error.body or _native_error(last_error.status, "Upstream unreachable").body,
+        status_code=last_error.status, media_type="application/json", headers=_asgi_retry_after(last_error.headers),
     )
 
 

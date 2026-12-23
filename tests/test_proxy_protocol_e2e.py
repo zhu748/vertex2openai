@@ -95,6 +95,22 @@ class RealProxyProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.origin.close()
         await self.origin.wait_closed()
 
+    async def wait_for_listener(self, process, inbound, log_path):
+        # QUIC has no TCP listener. Exercise it through the first real handshake.
+        if inbound["type"] in ("hysteria2", "tuic") or inbound.get("transport", {}).get("type") == "quic":
+            return
+        async with asyncio.timeout(5):
+            while process.returncode is None:
+                try:
+                    _, writer = await asyncio.open_connection(inbound["listen"], inbound["listen_port"])
+                except ConnectionRefusedError:
+                    await asyncio.sleep(.02)
+                    continue
+                writer.close()
+                await writer.wait_closed()
+                return
+        self.fail(log_path.read_text())
+
     async def run_case(self, name, inbound, make_uri, *, reject=False):
         port = free_port()
         inbound = {"tag": "node", "listen": "127.0.0.1", "listen_port": port, **inbound}
@@ -117,14 +133,12 @@ class RealProxyProtocolTests(unittest.IsolatedAsyncioTestCase):
         if self.check_only:
             print(f"validated {name}: engine configuration only, relay not exercised", flush=True)
             return
-        log = (self.root / (name + ".log")).open("wb")
+        log_path = self.root / (name + ".log")
+        log = log_path.open("wb")
         process = await asyncio.create_subprocess_exec(self.binary, "run", "-c", str(path), stdout=log, stderr=log)
         manager = pr.SingboxManager()
         try:
-            # TCP protocols can be probed directly; QUIC-only nodes simply
-            # need their process to reach the event loop before the first dial.
-            await asyncio.sleep(.12)
-            self.assertIsNone(process.returncode, (self.root / (name + ".log")).read_text())
+            await self.wait_for_listener(process, inbound, log_path)
             with (mock.patch.object(pr, "singbox_manager", manager),
                   mock.patch.object(pr, "_singbox_bin_cache", self.binary),
                   mock.patch.object(config, "SSL_CERT_FILE", str(self.ca))):

@@ -196,6 +196,8 @@
           <button type="button" class="btn btn-ghost btn-sm" onclick="retryAllFetches()">重新连接</button>
         </div>
 
+        <div id="pollStatus" class="status-banner is-hidden" role="status"></div>
+
         <!-- =============================================================
              TAB 1: 数据概览 (OVERVIEW)
              ============================================================= -->
@@ -2221,6 +2223,8 @@
   <script data-cfasync="false" defer="" src="/static/request-monitor.js"></script>
   <script data-cfasync="false" defer="" src="/static/proxy-pool.js"></script>
   <script data-cfasync="false" defer="" src="/static/console-bootstrap.js"></script>
+  <script data-cfasync="false" defer src="/static/console-audio.js"></script>
+  <script data-cfasync="false" defer src="/static/console-polling.js"></script>
   <script data-cfasync="false" defer src="/static/app.js"></script>
 </body>
 </html>

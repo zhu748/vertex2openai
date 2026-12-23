@@ -9,6 +9,7 @@ import threading
 from collections import deque
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from typing import NamedTuple
 
 import httpx
 
@@ -16,7 +17,6 @@ import runtime_state
 from logger import log
 from proxy_resolver import ProxyResolveError, mask_proxy_uri, resolve_proxy_uri_async, resolved_proxy_scope
 from retry_policy import exception_retry_after, retry_after_seconds
-from runtime_state import get_effective_proxy_uris_for_account
 from stream_cleanup import AttemptCancellation, await_owned_close
 from wire_size import serialized_utf8_size
 
@@ -26,61 +26,48 @@ PROXY_FAILURE_STATUSES = {407, 502, 503, 504}
 AUTO_DISABLE_STATUSES = {407, 502, 504}
 _CURL_DISABLE_CODES = {5, 6, 7, 35, 52, 55, 56, 60, 67, 97}
 _CURL_CONNECT_TIMEOUT_TOKENS = ("connect", "proxy", "ssl", "tls", "resolve", "handshake")
-_DEFAULT_URI_GETTER = get_effective_proxy_uris_for_account
 
 
-def is_proxy_failure(error):
+class ProxyFailure(NamedTuple):
+    retry: bool
+    disable_reason: str = ""
+
+
+def classify_proxy_failure(error=None, *, status=None, retry_after=None, disable_on_status=True) -> ProxyFailure:
+    """Separate request-local failover from evidence for a durable node change."""
     from first_reply import FirstReplyTimeout
-    from response_validation import ToolStreamError
-    if isinstance(error, (FirstReplyTimeout, ToolStreamError)):
-        # 首回复超时意味着上游连思考分片都没有输出（思考回传开启时思考也算
-        # 首回复）：语义上与 429 一样属于“上游无响应”，应交给外层自动重试
-        # （可换 Key），而不是切换出口。已解析响应的本地工具校验错误同样不能
-        # 仅因携带 502/504 就被归因为坏出口。
-        return False
-    if isinstance(error, ProxyResolveError):
-        return bool(getattr(error, "node_failure", True))
-    if isinstance(error, httpx.TransportError):
-        return not isinstance(error, (httpx.PoolTimeout, httpx.LocalProtocolError, httpx.UnsupportedProtocol))
-    code = (getattr(error, "status_code", None) or getattr(error, "code", None)
-            or getattr(getattr(error, "response", None), "status_code", None))
-    if code in PROXY_FAILURE_STATUSES:
-        return True
-    # curl_cffi transport failures. Its exception codes are curl codes, not HTTP.
-    if type(error).__module__.startswith("curl_cffi"):
-        return code in {5, 6, 7, 18, 28, 35, 52, 55, 56, 60, 67, 97}
-    return False
+    from response_validation import AntiTruncationError, IncompleteResponseError, ToolStreamError
 
-
-def is_node_disable_failure(error=None, *, status=None, retry_after=None, disable_on_status=True):
-    """Return (should_disable, reason) for failures that prove a proxy is unusable."""
-    from first_reply import FirstReplyTimeout
-    from response_validation import ToolStreamError
     if retry_after_seconds(retry_after) or (error is not None and retry_after_seconds(exception_retry_after(error))):
-        return False, ""
-    if disable_on_status and status in AUTO_DISABLE_STATUSES:
-        return True, f"HTTP {status}"
-    if error is None or isinstance(error, (FirstReplyTimeout, ToolStreamError)):
-        return False, ""
+        return ProxyFailure(False)
+    if isinstance(error, (FirstReplyTimeout, ToolStreamError, AntiTruncationError)):
+        return ProxyFailure(False)
+    if isinstance(error, IncompleteResponseError):
+        # An empty pre-reply stream may try the next configured candidate.
+        # Its locally assigned 502 provides no evidence against a node.
+        return ProxyFailure(True)
     if isinstance(error, ProxyResolveError):
-        if not getattr(error, "node_failure", True):
-            return False, ""
-        return True, "ProxyResolveError"
+        return ProxyFailure(True, "ProxyResolveError") if error.node_failure else ProxyFailure(False)
     if isinstance(error, httpx.TransportError):
-        if isinstance(error, (httpx.PoolTimeout, httpx.LocalProtocolError, httpx.UnsupportedProtocol,
-                              httpx.ReadTimeout, httpx.WriteTimeout)):
-            return False, ""
-        return True, type(error).__name__
-    code = (getattr(error, "status_code", None) or getattr(error, "code", None)
-            or getattr(getattr(error, "response", None), "status_code", None))
-    if disable_on_status and code in AUTO_DISABLE_STATUSES:
-        return True, f"HTTP {code}"
-    if type(error).__module__.startswith("curl_cffi"):
-        if code in _CURL_DISABLE_CODES:
-            return True, f"curl:{code}"
-        if code == 28 and any(token in str(error).lower() for token in _CURL_CONNECT_TIMEOUT_TOKENS):
-            return True, "curl:28"
-    return False, ""
+        if isinstance(error, (httpx.PoolTimeout, httpx.LocalProtocolError, httpx.UnsupportedProtocol)):
+            return ProxyFailure(False)
+        if isinstance(error, (httpx.ReadTimeout, httpx.WriteTimeout)):
+            return ProxyFailure(True)
+        return ProxyFailure(True, type(error).__name__)
+
+    if status is None and error is not None:
+        status = (getattr(error, "status_code", None) or getattr(error, "code", None)
+                  or getattr(getattr(error, "response", None), "status_code", None))
+        if type(error).__module__.startswith("curl_cffi"):
+            # libcurl numbers describe transport failures, not HTTP responses.
+            if status in _CURL_DISABLE_CODES or (
+                status == 28 and any(token in str(error).lower() for token in _CURL_CONNECT_TIMEOUT_TOKENS)
+            ):
+                return ProxyFailure(True, f"curl:{status}")
+            return ProxyFailure(status in (18, 28))
+    if disable_on_status and status in AUTO_DISABLE_STATUSES:
+        return ProxyFailure(True, f"HTTP {status}")
+    return ProxyFailure(status in PROXY_FAILURE_STATUSES)
 
 
 def _record_failure_for_target(target, reason):
@@ -111,9 +98,6 @@ class ProxyChain:
         self._binding = None
         if candidates is not None:
             entries = [{"uri": uri, "node_id": "", "version": ""} for uri in candidates]
-        elif get_effective_proxy_uris_for_account is not _DEFAULT_URI_GETTER:
-            uris = get_effective_proxy_uris_for_account(record)
-            entries = [{"uri": uri, "node_id": "", "version": ""} for uri in uris]
         else:
             entries, self._binding = runtime_state.get_effective_proxy_route_for_account(record)
         self._entries = list(entries) or [{"uri": "", "node_id": "", "version": ""}]
@@ -135,8 +119,6 @@ class ProxyChain:
 
     def stale_for(self, record) -> bool:
         """True when a credential's committed binding changed since snapshot creation."""
-        if get_effective_proxy_uris_for_account is not _DEFAULT_URI_GETTER:
-            return False
         try:
             _, binding = runtime_state.get_effective_proxy_route_for_account(record)
         except ProxyResolveError:
@@ -150,36 +132,21 @@ class ProxyChain:
         from proxy_resolver import mask_proxy_uri
         print(f"🌐 [出站代理] 当前出口：{mask_proxy_uri(self.current)}")
 
-    def _eligible_for_advance(self, error=None, *, status=None, retry_after=None):
-        if status not in PROXY_FAILURE_STATUSES and (error is None or not is_proxy_failure(error)):
-            return False
-        # An explicit wait applies to this request even when a sibling already
-        # selected another exit. Do not count a retry or discard the response.
-        if retry_after_seconds(retry_after) or (error is not None and retry_after_seconds(exception_retry_after(error))):
-            return False
-        return True
-
-    def _prepare_disable(self, error=None, *, status=None, failed_index=None, retry_after=None,
-                         disable_on_status=True, auto_disable=None):
+    def _disable_target(self, failure, failed_index, auto_disable=None):
         enabled = self.auto_disable if auto_disable is None else auto_disable
-        if not enabled:
-            return None, ""
-        should_disable, reason = is_node_disable_failure(
-            error, status=status, retry_after=retry_after, disable_on_status=disable_on_status
-        )
-        if not should_disable:
-            return None, ""
+        if not enabled or not failure.disable_reason:
+            return None
         with self._index_lock:
             idx = self.index if failed_index is None else failed_index
             if idx < 0 or idx >= len(self._entries) or idx in self._recorded_indices:
-                return None, ""
+                return None
             entry = self._entries[idx]
             node_id = entry.get("node_id") or ""
             if not node_id or node_id == "direct":
-                return None, ""
+                return None
             self._recorded_indices.add(idx)
             binding = dict(self._binding) if self._binding else None
-            return (node_id, entry.get("version") or "", binding), reason
+            return node_id, entry.get("version") or "", binding
 
     def _merge_disable_result(self, result):
         if not result:
@@ -224,57 +191,61 @@ class ProxyChain:
         return True
 
     def advance(self, error=None, *, status=None, failed_index=None, retry_after=None,
-                disable_on_status=True, auto_disable=None, record_failure=True):
-        if not self._eligible_for_advance(error, status=status, retry_after=retry_after):
+                disable_on_status=True, auto_disable=None):
+        failure = classify_proxy_failure(error, status=status, retry_after=retry_after,
+                                         disable_on_status=disable_on_status)
+        if not failure.retry:
             return False
-        if record_failure:
-            target, reason = self._prepare_disable(
-                error, status=status, failed_index=failed_index, retry_after=retry_after,
-                disable_on_status=disable_on_status, auto_disable=auto_disable,
-            )
-            if target is not None:
-                self._merge_disable_result(_record_failure_for_target(target, reason))
+        target = self._disable_target(failure, failed_index, auto_disable)
+        if target is not None:
+            self._merge_disable_result(_record_failure_for_target(target, failure.disable_reason))
         return self._commit_advance(error, status=status, failed_index=failed_index)
 
+    async def _record_failure(self, failure, failed_index):
+        target = self._disable_target(failure, failed_index)
+        if target is not None:
+            result = await asyncio.to_thread(_record_failure_for_target, target, failure.disable_reason)
+            self._merge_disable_result(result)
+
     async def advance_async(self, error=None, *, status=None, failed_index=None, retry_after=None,
-                            disable_on_status=True, auto_disable=None, record_failure=True):
-        if not self._eligible_for_advance(error, status=status, retry_after=retry_after):
+                            disable_on_status=True):
+        failure = classify_proxy_failure(error, status=status, retry_after=retry_after,
+                                         disable_on_status=disable_on_status)
+        if not failure.retry:
             return False
-        if record_failure:
-            target, reason = self._prepare_disable(
-                error, status=status, failed_index=failed_index, retry_after=retry_after,
-                disable_on_status=disable_on_status, auto_disable=auto_disable,
-            )
-            if target is not None:
-                result = await asyncio.to_thread(_record_failure_for_target, target, reason)
-                self._merge_disable_result(result)
+        await self._record_failure(failure, failed_index)
         return self._commit_advance(error, status=status, failed_index=failed_index)
 
     async def _retry_http_response(self, response, index, cancellation, close):
         status = getattr(response, "status_code", None)
-        if status is None:  # A non-HTTP result (e.g. the SDK's fully owned stream/prefix).
+        if status is None:  # SDK owns the stream/prefix.
             return False
-        await cancellation.transfer(response, close)
-        hint = (getattr(response, "headers", None) or {}).get("retry-after")
-        if status not in PROXY_FAILURE_STATUSES or retry_after_seconds(hint):
-            return False
-        target, reason = self._prepare_disable(
-            status=status, failed_index=index, retry_after=hint, disable_on_status=True,
-        )
-        if target is not None:
-            result = await asyncio.to_thread(_record_failure_for_target, target, reason)
-            self._merge_disable_result(result)
-        with self._index_lock:
-            has_next = index + 1 < len(self.candidates)
-        if not has_next:
-            return False
-        # Physical closure can itself be cancelled or replace cancellation
-        # with an error. Don't select or count the next outlet until it ends.
+        # Until we actually return False the caller has no handle to close.
+        # This includes cancellation while a failure is being persisted.
+        try:
+            await cancellation.check()
+            hint = (getattr(response, "headers", None) or {}).get("retry-after")
+            failure = classify_proxy_failure(status=status, retry_after=hint)
+            if not failure.retry:
+                return False
+            await self._record_failure(failure, index)
+            await cancellation.check()
+            with self._index_lock:
+                if index + 1 >= len(self.candidates):
+                    return False
+        except BaseException as exc:
+            try:
+                await await_owned_close(close(response))
+            except Exception as close_error:
+                exc.add_note(f"Abandoned response cleanup also failed ({type(close_error).__name__}).")
+            raise
+
+        # Close exactly once before selecting or counting another attempt.
         try:
             await await_owned_close(close(response))
         finally:
             await cancellation.check()
-        return await self.advance_async(status=status, failed_index=index, retry_after=hint, record_failure=False)
+        return self._commit_advance(status=status, failed_index=index)
 
     @staticmethod
     async def _prepare_at(raw, factory):

@@ -8,6 +8,7 @@ import copy
 import config as app_config
 from credential_config import mask_cookie
 from logger import log
+from proxy_pool import available_in
 
 
 class ChannelModeMixin:
@@ -52,7 +53,7 @@ class ChannelModeMixin:
         with self._lock:
             state = self._committed
             mode = self._stored_channel_mode(state)
-            accounts = self._credentials._cookie_records(state)
+            accounts = self._credentials.cookie_records(state)
             active = next((r for r in accounts if r["enabled"]), None)
             # Empty project on an active row is authoritative. Only an absent
             # active row uses the legacy project (even for old, non-string JSON).
@@ -76,10 +77,10 @@ class ChannelModeMixin:
             fallback = self._setting_from(state, "cross_channel_fallback", False)
             # Same detached, normalized records as get_cookie_accounts; reduce
             # them after releasing the lock, never returning rows or secrets.
-            rows = self._credentials._cookie_records(state)
+            rows = self._credentials.cookie_records(state)
             legacy = state.get("google_project_id", app_config.GOOGLE_PROJECT_ID or "")
             legacy = legacy if isinstance(legacy, str) else None
-        projects = frozenset(row["project_id"] for row in rows if row["enabled"])
+        projects = frozenset(row["project_id"] for row in rows if row["enabled"] and available_in(state, row))
         return mode, fallback, projects, legacy if projects == {""} else None
 
     def configured_channel_label(self) -> str:

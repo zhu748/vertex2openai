@@ -31,6 +31,7 @@
 """
 
 from settings_fixture import saved_settings
+from response_harness import image_generation
 import asyncio
 import io
 import json
@@ -380,17 +381,8 @@ class CookieCollectReleaseTests(unittest.TestCase):
         fastapi_request.is_disconnected = mock.AsyncMock(return_value=False)
 
         async def run():
-            return await cd.collect_full_response(
-                "proj-1",
-                "gemini-3.1-flash-image",
-                mock.Mock(),
-                "cookie-string",
-                {},
-                retry_max=0,
-                backoff_sec=0,
-                jitter_sec=0,
-                fastapi_request=fastapi_request,
-            )
+            return await cd.collect_image_response(image_generation(
+                mock.Mock(), fastapi_request, model="gemini-3.1-flash-image"))
 
         async def fake_timed_call(model, operation, *, whole_call=False, seconds=None):
             return await operation
@@ -410,7 +402,7 @@ class CookieCollectReleaseTests(unittest.TestCase):
         self.assertEqual(result["full_text"], "导语" + expected_md + "尾声")
         # 解析开始时（游标构造）：本地 response 已置 None。
         # 此刻 fake_response 的引用 = 测试局部变量 + self._fake_response +
-        # getrefcount 的临时引用 = 3；若 _collect_full_response 仍持有
+        # getrefcount 的临时引用 = 3；若 collect_image_response 仍持有
         # response 局部变量则为 4。
         self.assertEqual(seen_refcounts, [3], "解析期间 httpx 响应对象未被释放")
 
@@ -617,10 +609,8 @@ def _cookie_collect_harness(body_builder, patches_extra=()):
     fastapi_request.is_disconnected = mock.AsyncMock(return_value=False)
 
     async def run():
-        return await cd.collect_full_response(
-            "proj-1", "gemini-3.1-flash-image", mock.Mock(), "cookie", {},
-            retry_max=0, backoff_sec=0, jitter_sec=0,
-            fastapi_request=fastapi_request)
+        return await cd.collect_image_response(image_generation(
+                mock.Mock(), fastapi_request, model="gemini-3.1-flash-image"))
 
     async def fake_timed_call(model, operation, *, whole_call=False, seconds=None):
         return await operation
@@ -792,7 +782,7 @@ class CookieCollectResponsePathTests(unittest.TestCase):
             retry_max=0, backoff_sec=0, jitter_sec=0, start_time=time.time(),
             prefill_text="", prefill_active=False, force_builtin_search=False,
             native_custom_tools=False, text_transport=None, strip_thoughts=False,
-            want_usage=False, cookie_debug=False, is_stream=False, is_image=True,
+            want_usage=False, cookie_debug=False, mode="json", is_image=True,
         )
 
         class FakeClient:

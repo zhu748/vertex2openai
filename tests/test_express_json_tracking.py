@@ -30,7 +30,6 @@ def _generation(thinking_config=None, max_output_tokens=None):
         gen_config_dict=gen_config,
         request_obj=mock.Mock(stream=False, model="gemini-3.5-flash-lite"),
         actual_prompt_for_call=[],
-        is_auto_attempt=False,
         # 客户端“已断开”→ 重试循环首轮即返回 499，无需 mock 上游模型调用，
         # 足以断言 collect_response 入口处的 track_configure 上报内容。
         fastapi_request=mock.Mock(is_disconnected=mock.AsyncMock(return_value=True)),

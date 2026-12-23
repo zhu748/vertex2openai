@@ -64,27 +64,6 @@ def _merge_usage_dict(base: dict | None, incoming: dict | None) -> dict | None:
     return merged
 
 
-def _sdk_usage_to_dict(usage: Any) -> dict | None:
-    if usage is None:
-        return None
-    if isinstance(usage, dict):
-        return {k: v for k, v in usage.items() if v is not None}
-    out = {}
-    for attr in (
-        "prompt_token_count",
-        "candidates_token_count",
-        "total_token_count",
-        "thoughts_token_count",
-        "cached_content_token_count",
-        "traffic_type",
-        "service_tier",
-    ):
-        val = getattr(usage, attr, None)
-        if val is not None:
-            out[attr] = val
-    return out or None
-
-
 class TagStop:
     """Stateful per-attempt tag-stop matcher and terminal usage observer."""
 

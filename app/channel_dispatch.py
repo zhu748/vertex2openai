@@ -491,6 +491,28 @@ class _AccountedStream:
             await close()
 
 
+def _commit_pending_stream_error(frame, counts: StreamCounts, connection) -> bool:
+    """A keepalive can arrive while the pending read is preparing an error."""
+    kind, code = sse_frame_kind(frame)
+    if kind == "keepalive":
+        return False
+    counts.commit_error()
+    if (kind in ("error", "advisory_error") and type(code) is int and 400 <= code <= 599
+            and connection is not None and not connection.closed and connection.delivery_possible
+            and (trace := current_trace.get())):
+        trace.note_error("上游流式请求失败。", code)
+    return True
+
+
+def _allows_terminal_proof(frame) -> bool:
+    """Translated producers use a fixed error prefix. Avoid parsing large frames again."""
+    if isinstance(frame, str):
+        return not frame.startswith(_ERROR_FRAME_PREFIX)
+    if isinstance(frame, bytes):
+        return not frame.startswith(_ERROR_FRAME_PREFIX_BYTES)
+    return False
+
+
 def _relay_upstream_stream(response, request_obj, fastapi_request, deadline):
     """Preserve public SSE framing and the accepted producer terminal."""
     original = response.body_iterator
@@ -557,29 +579,11 @@ def _relay_upstream_stream(response, request_obj, fastapi_request, deadline):
                         with trace._lock:
                             trace.data["first_reply_deadline"] = None
                     raise StreamDeadlineExceeded()
-                # The pending pull can mark an error before keepalive
-                # emits a comment. Comments never settle a generation.
-                if counts.failure is not None:
-                    kind, code = sse_frame_kind(frame)
-                    if kind != "keepalive":
-                        saw_error = True
-                        counts.commit_error()
-                        connection = managed.client_connection
-                        if (kind in ("error", "advisory_error") and type(code) is int and 400 <= code <= 599
-                                and connection is not None and not connection.closed and connection.delivery_possible
-                                and (trace := current_trace.get())):
-                            # This accepted producer status is already known;
-                            # diagnostics need no extra parse or provider text.
-                            trace.note_error("上游流式请求失败。", code)
-                # The translated producers' public error object always
-                # starts with this prefix. Don't reparse large data frames.
+                if (counts.failure is not None
+                        and _commit_pending_stream_error(frame, counts, managed.client_connection)):
+                    saw_error = True
                 if proof is not None and not saw_error:
-                    if isinstance(frame, str):
-                        saw_error = frame.startswith(_ERROR_FRAME_PREFIX)
-                    elif isinstance(frame, bytes):
-                        saw_error = frame.startswith(_ERROR_FRAME_PREFIX_BYTES)
-                    else:
-                        saw_error = True  # not a proved source frame
+                    saw_error = not _allows_terminal_proof(frame)
                 if frame == DONE_FRAME or frame == _DONE_FRAME_BYTES:
                     if isinstance(fastapi_request, DetachedRequest):
                         # Transfer the terminal before waiting for speculative EOF
@@ -649,13 +653,10 @@ async def dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Request
     """Select an enabled upstream credential using the saved channel mode."""
     deadline = note_retry_deadline(fastapi_request, time.monotonic() + request_timeout_seconds())
     # 本次请求选中的主通道（express / cookie）：跨通道兜底按它决定备用方向。
-    selected_channel: list[str] = []
-
-    def _note_channel(channel: str) -> None:
-        selected_channel.clear()
-        selected_channel.append(channel)
+    selected_channel = ""
 
     async def invoke_primary():
+        nonlocal selected_channel
         kwargs = {}
         if credential is not None:
             channel, record = credential
@@ -682,7 +683,7 @@ async def dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Request
             kwargs["credential_record"] = record
         else:
             channel = "cookie" if app_state.is_web_proxy_enabled() else "express"
-        _note_channel(channel)
+        selected_channel = channel
         if time.monotonic() >= deadline:  # even credential selection consumes the same budget
             raise StreamDeadlineExceeded()
         upstream = cookie_upstream if channel == "cookie" else express_upstream
@@ -693,7 +694,7 @@ async def dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Request
 
     def _primary_channel() -> str:
         # prepare() 异常或尚未执行时无主通道信息，返回空串禁用兜底
-        return selected_channel[0] if selected_channel and credential is None else ""
+        return selected_channel if credential is None else ""
 
     if request_obj.stream:
         # Start SSE promptly even if proxy startup or image preprocessing is
@@ -775,8 +776,8 @@ async def dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Request
 
         # DetachedRequest forwards .scope and thus exposes the original
         # connection too. Its buffer, not this request, owns cancellation.
-        connection = getattr(fastapi_request, "scope", {}).get("state", {}).get("client_connection")
-        if isinstance(connection, ClientConnection) and not isinstance(fastapi_request, DetachedRequest):
+        connection = None if isinstance(fastapi_request, DetachedRequest) else ClientConnection.for_request(fastapi_request)
+        if connection is not None:
             try:
                 response = await connection.while_connected(generate_json, discard=close_stream_response)
             except ClientDisconnect:

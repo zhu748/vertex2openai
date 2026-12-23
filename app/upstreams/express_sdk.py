@@ -200,7 +200,7 @@ class ExpressSDKUpstream(BaseUpstream):
             log.info(f"[上游端点] 已钉定 location：{model_to_call}")
 
         generation = self._prepare_generation(
-            request_obj, base_model_name, is_grounded_search,
+            request_obj, base_model_name, is_grounded_search, settings=_inj_settings,
             route_path=getattr(getattr(fastapi_request, "scope", {}).get("route"), "path", None),
         )
 
@@ -305,20 +305,15 @@ class ExpressSDKUpstream(BaseUpstream):
                 content=create_openai_error_response(400, model_error, "invalid_request_error"),
             )
 
-        if credential_record is None and manager.get_total_keys() == 0:
-            error_msg = (
-                "未配置任何 Express API Key，无法调用 Gemini Express Mode"
-                "（请在控制台「通道与凭证」页添加，或设环境变量 VERTEX_EXPRESS_API_KEY）。"
-            )
-            log.error(f"[密钥配置] {error_msg}")
-            return JSONResponse(
-                status_code=401,
-                content=create_openai_error_response(401, error_msg, "authentication_error"),
-            )
-
         key_record = credential_record or manager.get_express_record()
         if not key_record:
+            # Only distinguish an empty pool on failure. The normal path selects once.
             error_msg = "没有可用的 Express API Key。"
+            if manager.get_total_keys() == 0:
+                error_msg = (
+                    "未配置任何 Express API Key，无法调用 Gemini Express Mode"
+                    "（请在控制台「通道与凭证」页添加，或设环境变量 VERTEX_EXPRESS_API_KEY）。"
+                )
             log.error(f"[密钥配置] {error_msg}")
             return JSONResponse(
                 status_code=401,
@@ -328,9 +323,8 @@ class ExpressSDKUpstream(BaseUpstream):
         return base_model_name, is_grounded_search, key_record
 
     def _prepare_generation(self, request_obj: OpenAIRequest, base_model_name: str, is_grounded_search: bool,
-                            *, route_path: str | None) -> "_ExpressGeneration":
+                            *, settings: dict, route_path: str | None) -> "_ExpressGeneration":
         """消息准备、传输桥与生成参数装配（含搜索工具、思考配置与出站调试输出）；只装配，不发请求。"""
-        _inj_settings = app_state.get_model_settings(base_model_name)
         profile = mc.get_profile(base_model_name)
 
         # The qualified Search row may own distinct generation settings.
@@ -338,7 +332,7 @@ class ExpressSDKUpstream(BaseUpstream):
         # but leave location, retries, and synthetic-alias admission on base.
         search_alias = _qualified_search_alias(request_obj.model, base_model_name)
         search_settings = None
-        generation_policy = _inj_settings
+        generation_policy = settings
         if search_alias:
             search_settings, exact_row = app_state.get_model_settings_with_owner(search_alias)
             if exact_row:
@@ -352,7 +346,7 @@ class ExpressSDKUpstream(BaseUpstream):
         request_obj, text_transport = prepare_transport(
             request_obj,
             base_model_name,
-            _inj_settings,
+            settings,
             search=is_grounded_search,
             # Record request/model eligibility; the actual SDK method is chosen
             # after prompt preparation, which may span a Console settings save.
@@ -362,7 +356,7 @@ class ExpressSDKUpstream(BaseUpstream):
         )
         # Only identical lookup keys share the prepared sampling defaults. Aliases
         # may own a distinct raw row; the final method still owns any unary output ceiling.
-        sampling = _inj_settings if not profile["is_image"] and request_obj.model.strip() == base_model_name else None
+        sampling = settings if not profile["is_image"] and request_obj.model.strip() == base_model_name else None
         gen_config_dict = create_generation_config(
             request_obj, settings=search_settings, sampling=sampling, defer_stream_ceiling=True
         )

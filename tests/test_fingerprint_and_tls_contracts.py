@@ -49,32 +49,30 @@ class GenaiVersionFallbackTests(unittest.TestCase):
         self.assertEqual(ef.node_label(), ef._NODE_LABEL)
 
 
+def label_settings(values):
+    return mock.patch.object(app_state, "get_committed_settings", return_value=values)
+
+
 class UaProfileTests(unittest.TestCase):
     """档案读取（热生效 + 非法值回退）与四档案的 UA 拼装。"""
 
-    def _setting(self, values):
-        return mock.patch.object(
-            app_state, "get_setting",
-            side_effect=lambda key, default=None: values.get(key, default))
-
     def test_invalid_profile_falls_back_to_sdk(self):
-        with self._setting({"express_ua_profile": "bogus"}):
-            self.assertEqual(ef.get_express_ua_profile(), "sdk")
+        with label_settings({"express_ua_profile": "bogus"}):
+            self.assertEqual(ef.sdk_label_settings(), ("sdk", ""))
 
     def test_profile_read_error_falls_back_to_sdk(self):
-        with mock.patch.object(app_state, "get_setting", side_effect=RuntimeError):
-            self.assertEqual(ef.get_express_ua_profile(), "sdk")
-            self.assertEqual(ef.get_express_ua_custom(), "")
+        with mock.patch.object(app_state, "get_committed_settings", side_effect=RuntimeError):
+            self.assertEqual(ef.sdk_label_settings(), ("sdk", ""))
 
-    def test_custom_read_error_returns_empty(self):
-        with mock.patch.object(app_state, "get_setting", side_effect=RuntimeError):
-            # get_express_ua_custom 自带异常兜底（空串），不向上抛
-            self.assertEqual(ef.get_express_ua_custom(), "")
+    def test_direct_headers_use_one_committed_pair(self):
+        with label_settings({"express_ua_profile": " CUSTOM ", "express_ua_custom": " client/1 "}) as read:
+            headers = ef.build_direct_headers()
+        read.assert_called_once_with("express_ua_profile", "express_ua_custom")
+        self.assertEqual(headers["user-agent"], ef._build_ua("custom", "client/1"))
+        self.assertEqual(headers["user-agent"], headers["x-goog-api-client"])
 
     def test_sdk_profile_is_official_shape(self):
-        with self._setting({"express_ua_profile": "sdk"}):
-            ua = ef._build_ua("sdk")
-            self.assertEqual(ua, f"{ef.sdk_label()} {ef.python_label()}")
+        self.assertEqual(ef._build_ua("sdk"), f"{ef.sdk_label()} {ef.python_label()}")
 
     def test_node_profile(self):
         ua = ef._build_ua("node")
@@ -90,21 +88,18 @@ class UaProfileTests(unittest.TestCase):
         self.assertIn(ef._GCCL_LABEL, ua)
 
     def test_custom_empty_falls_back_to_official(self):
-        with self._setting({"express_ua_custom": ""}):
-            self.assertEqual(ef._build_ua("custom"), f"{ef.sdk_label()} {ef.python_label()}")
+        self.assertEqual(ef._build_ua("custom", ""), f"{ef.sdk_label()} {ef.python_label()}")
 
     def test_custom_token_replacement(self):
-        with self._setting({"express_ua_custom": "{node} myclient/1.0"}):
-            ua = ef._build_ua("custom")
-            # {node} 替换后，SDK 标签缺失 → 整体前置（对齐 append_library_version_headers）
-            self.assertTrue(ua.startswith(ef.sdk_label() + " " + ef.python_label()))
-            self.assertIn(ef.node_label(), ua)
-            self.assertIn("myclient/1.0", ua)
+        ua = ef._build_ua("custom", "{node} myclient/1.0")
+        # {node} 替换后，SDK 标签缺失 → 整体前置（对齐 append_library_version_headers）
+        self.assertTrue(ua.startswith(ef.sdk_label() + " " + ef.python_label()))
+        self.assertIn(ef.node_label(), ua)
+        self.assertIn("myclient/1.0", ua)
 
     def test_custom_already_labeled_passthrough(self):
         raw = f"{ef.sdk_label()} {ef.python_label()} edge/2.0"
-        with self._setting({"express_ua_custom": raw}):
-            self.assertEqual(ef._build_ua("custom"), raw)
+        self.assertEqual(ef._build_ua("custom", raw), raw)
 
 
 class EnsureSdkLabelsTests(unittest.TestCase):
@@ -126,25 +121,20 @@ class EnsureSdkLabelsTests(unittest.TestCase):
 class ChannelOverridesTests(unittest.TestCase):
     """SDK 通道默认不覆盖身份；custom/gcloud 才注入双头。"""
 
-    def _setting(self, values):
-        return mock.patch.object(
-            app_state, "get_setting",
-            side_effect=lambda key, default=None: values.get(key, default))
-
     def test_sdk_and_node_leave_sdk_identity_alone(self):
         for profile in ("sdk", "node"):
-            with self._setting({"express_ua_profile": profile}):
+            with label_settings({"express_ua_profile": profile}):
                 self.assertEqual(ef.build_sdk_channel_overrides(), {})
 
     def test_custom_profile_overrides_both_headers(self):
-        with self._setting({"express_ua_profile": "custom",
+        with label_settings({"express_ua_profile": "custom",
                             "express_ua_custom": "myclient/1.0"}):
             overrides = ef.build_sdk_channel_overrides()
             ua = f"{ef.sdk_label()} {ef.python_label()} myclient/1.0"
             self.assertEqual(overrides, {"user-agent": ua, "x-goog-api-client": ua})
 
     def test_direct_headers_shape(self):
-        with self._setting({"express_ua_profile": "sdk"}):
+        with label_settings({"express_ua_profile": "sdk"}):
             headers = ef.build_direct_headers("k-1")
             self.assertEqual(headers["x-goog-api-key"], "k-1")
             self.assertEqual(headers["Content-Type"], "application/json")
@@ -154,13 +144,13 @@ class ChannelOverridesTests(unittest.TestCase):
             self.assertNotIn("x-goog-api-key", ef.build_direct_headers())
 
     def test_describe_current_profile_branches(self):
-        with self._setting({"express_ua_profile": "sdk"}):
+        with label_settings({"express_ua_profile": "sdk"}):
             self.assertIn("官方", ef.describe_current_profile())
-        with self._setting({"express_ua_profile": "node"}):
+        with label_settings({"express_ua_profile": "node"}):
             self.assertIn("Node", ef.describe_current_profile())
-        with self._setting({"express_ua_profile": "custom", "express_ua_custom": ""}):
+        with label_settings({"express_ua_profile": "custom", "express_ua_custom": ""}):
             self.assertIn("官方形态", ef.describe_current_profile())
-        with self._setting({"express_ua_profile": "gcloud"}):
+        with label_settings({"express_ua_profile": "gcloud"}):
             self.assertIn("gcloud", ef.describe_current_profile())
 
 

@@ -141,3 +141,39 @@ func TestSetupSocketHandoffJoinsConcurrentInterrupt(t *testing.T) {
 		}
 	})
 }
+
+type failingSetupDeadline struct {
+	net.Conn
+	failClear bool
+	err       error
+}
+
+func (c *failingSetupDeadline) SetDeadline(d time.Time) error {
+	if d.IsZero() == c.failClear {
+		return c.err
+	}
+	return c.Conn.SetDeadline(d)
+}
+
+func TestSetupDeadlineFailurePreventsHandoff(t *testing.T) {
+	for _, phase := range []string{"set", "clear"} {
+		t.Run(phase, func(t *testing.T) {
+			conn, peer := net.Pipe()
+			defer conn.Close()
+			defer peer.Close()
+			want := errors.New("deadline unavailable")
+			release, err := withTimeout(t.Context(), &failingSetupDeadline{conn, phase == "clear", want})
+			if phase == "clear" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = release()
+			} else if release != nil {
+				t.Fatal("failed setup returned a handoff function")
+			}
+			if !errors.Is(err, want) {
+				t.Fatalf("deadline error = %v, want %v", err, want)
+			}
+		})
+	}
+}

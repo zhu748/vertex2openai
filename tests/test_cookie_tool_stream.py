@@ -18,7 +18,7 @@ import httpx
 import config
 from logger import ProxyStats
 from models import OpenAIRequest
-from proxy_failover import ProxyChain, is_proxy_failure
+from proxy_failover import ProxyChain, classify_proxy_failure
 from response_validation import IncompleteResponseError, ToolStreamError
 from runtime_state import app_state
 from upstreams import cookie_delivery, cookie_native, cookie_proxy, cookie_request, cookie_response, cookie_transport
@@ -112,7 +112,7 @@ class DirectWireParsingTests(unittest.TestCase):
     def test_parser_502_is_not_a_proxy_failure(self):
         chain = ProxyChain(candidates=["http://a.test:80", "http://b.test:80"])
         error = ToolStreamError("上游工具参数流：函数调用分片字段无效。")
-        self.assertFalse(is_proxy_failure(error))
+        self.assertFalse(classify_proxy_failure(error).retry)
         self.assertFalse(chain.advance(error))
         self.assertEqual(chain.index, 0)
 

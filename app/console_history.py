@@ -8,6 +8,7 @@ from threading import Lock
 
 from config import state_dir
 from metrics_store import MetricsStore
+from usage import map_usage, NATIVE_USAGE_COUNTERS
 
 
 def trace_seconds(timings, key):
@@ -16,17 +17,22 @@ def trace_seconds(timings, key):
 
 
 def token_counts(usage):
-    def read(*keys):
-        value = next((usage[key] for key in keys if key in usage), 0)
+    """Return prompt (including tools), cached, reasoning and visible output counts."""
+    if "prompt_tokens" not in usage and "input_tokens" not in usage and any(
+        field in usage for field in NATIVE_USAGE_COUNTERS.values()
+    ):
+        usage = map_usage(usage)
+
+    def count(value):
         return min(max(0, int(value)), 2**40) if type(value) in (int, float) else 0
 
-    prompt = read("prompt_tokens", "promptTokenCount", "input_tokens")
-    cache = read("cachedContentTokenCount", "cache_read_input_tokens")
-    cache = max(cache, (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
-    thoughts = max(read("thoughtsTokenCount"), (usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0))
-    output = read("candidatesTokenCount", "output_tokens")
+    prompt = count(usage.get("prompt_tokens", usage.get("input_tokens")))
+    cache = max(count(usage.get("cache_read_input_tokens")),
+                count((usage.get("prompt_tokens_details") or {}).get("cached_tokens")))
+    thoughts = count((usage.get("completion_tokens_details") or {}).get("reasoning_tokens"))
+    output = count(usage.get("output_tokens"))
     if "completion_tokens" in usage:
-        output = max(0, read("completion_tokens") - thoughts)
+        output = max(0, count(usage["completion_tokens"]) - thoughts)
     return prompt, min(cache, prompt), thoughts, output
 
 

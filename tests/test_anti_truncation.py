@@ -1,5 +1,6 @@
 """Offline transport tests: native incremental delivery, real tools, both channels."""
 from settings_fixture import saved_settings
+from response_harness import cookie_record_patch
 from sse_payloads import chunks, content
 import asyncio
 from contextlib import asynccontextmanager
@@ -695,8 +696,7 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(200, json={"results": [{"data": {"candidates": [{
                     "content": {"parts": [{"text": "ordinary answer"}]}, "finishReason": "STOP"}]}}]})
             yield SimpleNamespace(post=post)
-        with mock.patch.object(cookie_proxy, "_get_cookie_string", return_value="SAPISID=test"), \
-             mock.patch.object(cookie_proxy, "_get_project_id", return_value="test-project"), \
+        with cookie_record_patch("test-project"), \
              mock.patch.object(cookie_delivery, "open_upstream_client", open_client):
             for model in (MODEL, "gemini-3.8-flash", "gemini-4-argon"):
                 for legacy in (None, "stream", "nonstream"):
@@ -860,8 +860,7 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
                                           "thought_signature": "cmVhbC1zaWduYXR1cmU="}
             if not interrupted:
                 yield "finish", "STOP"
-        with mock.patch.object(cookie_proxy, "_get_cookie_string", return_value="SAPISID=test"), \
-             mock.patch.object(cookie_proxy, "_get_project_id", return_value="test-project"), \
+        with cookie_record_patch("test-project"), \
              mock.patch.object(cookie_delivery, "open_upstream_client", open_client), \
              mock.patch.object(cookie_delivery, "stream_events", events):
             result = await cookie_proxy.CookieProxyUpstream().chat_completions(req, self.http_request)

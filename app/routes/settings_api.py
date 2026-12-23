@@ -17,8 +17,6 @@ from model_loader import get_express_models, get_models_config
 from model_resource import parse_google_model_resource
 from model_settings import ModelSettingsBase, model_override_lookup_keys, model_override_receipt
 from runtime_state import app_state, SettingsConflictError
-from request_connection import BodyTooLargeError
-from request_ingress import IngressError
 from settings_validation import validate_global_settings_patch, validate_settings_patch
 
 
@@ -92,16 +90,22 @@ async def get_settings_api(_auth: bool = Depends(require_auth)):
     return JSONResponse(content=app_state.get_settings(), headers={"Cache-Control": "no-store"})
 
 
-@router.post("/api/settings")
-async def update_settings_api(request: Request, _auth: bool = Depends(require_auth)):
+async def _read_settings_patch(request: Request) -> dict | JSONResponse:
+    """Only decoding failures belong to the settings 400 response."""
     try:
         patch = await request.json()
-    except (BodyTooLargeError, IngressError):
-        raise
-    except Exception:
+    except (ValueError, RecursionError):
         return JSONResponse(status_code=400, content={"error": "请求体必须是合法 JSON 对象。"})
     if not isinstance(patch, dict):
         return JSONResponse(status_code=400, content={"error": "请求体必须是 JSON 对象。"})
+    return patch
+
+
+@router.post("/api/settings")
+async def update_settings_api(request: Request, _auth: bool = Depends(require_auth)):
+    patch = await _read_settings_patch(request)
+    if isinstance(patch, JSONResponse):
+        return patch
     error = validate_global_settings_patch(patch)
     if error:
         return JSONResponse(status_code=400, content=error)
@@ -129,10 +133,7 @@ async def update_settings_api(request: Request, _auth: bool = Depends(require_au
 
 @router.get("/api/capabilities")
 async def get_capabilities_api(_auth: bool = Depends(require_auth)):
-    try:
-        models = await get_express_models()
-    except Exception:
-        models = []
+    models = await get_express_models()
     # 能力摘要要反映该模型生效的采样策略，否则控制台提示与实际下发不一致
     # （设置基底只取一次：旧实现每个模型都全量 deepcopy 整个设置树）
     settings_base, saved_overrides = app_state.get_model_editor_settings()
@@ -175,14 +176,9 @@ async def list_model_overrides(_auth: bool = Depends(require_auth)):
 @router.post("/api/model-overrides/{model_name:console_model_id}")
 async def save_model_override(model_name: str, request: Request, _auth: bool = Depends(require_auth)):
     await _require_editable_model(model_name)
-    try:
-        patch = await request.json()
-    except (BodyTooLargeError, IngressError):
-        raise
-    except Exception:
-        return JSONResponse(status_code=400, content={"error": "请求体必须是合法 JSON 对象。"})
-    if not isinstance(patch, dict):
-        return JSONResponse(status_code=400, content={"error": "请求体必须是 JSON 对象。"})
+    patch = await _read_settings_patch(request)
+    if isinstance(patch, JSONResponse):
+        return patch
     # Explicit removals preserve the existing flat patch API and null semantics.
     inherit = patch.get("_inherit", [])
     if (not isinstance(inherit, list)

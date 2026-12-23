@@ -1129,12 +1129,8 @@ class ExactCountTokensTests(unittest.IsolatedAsyncioTestCase):
             count_call = count_call or mock.AsyncMock(return_value=SimpleNamespace(total_tokens=123))
             sdk_client = SimpleNamespace(aio=SimpleNamespace(
                 models=SimpleNamespace(count_tokens=count_call)))
-            wrapper = SimpleNamespace(client=sdk_client)
-            # side_effect 优先于 return_value：有异常则抛、无异常则返回 wrapper
-            wrapper.prepare = mock.AsyncMock(side_effect=prepare_error, return_value=wrapper)
             patches.append(mock.patch.object(
-                claude_api, "FailoverSDKClient", mock.MagicMock(return_value=wrapper)))
-            patches.append(mock.patch.object(claude_api, "ProxyChain", mock.MagicMock()))
+                claude_api, "get_pooled_express_client", side_effect=prepare_error, return_value=sdk_client))
         with contextlib.ExitStack() as stack:
             for patch in patches:
                 stack.enter_context(patch)

@@ -35,32 +35,17 @@ DEFAULT_CLIENT_VERSION = "boq_cloud-boq-clientweb-vertexaistudio_20260609.06_p0"
 
 def get_graphql_settings() -> tuple[str, str]:
     """Read query signature and client version from the same committed settings."""
-    try:
-        from runtime_state import app_state
-        settings = app_state.get_committed_settings("cookie_query_signature", "cookie_client_version")
-    except Exception:
-        settings = {}
+    from runtime_state import app_state
+    settings = app_state.get_committed_settings("cookie_query_signature", "cookie_client_version")
     signature = str(settings.get("cookie_query_signature") or "").strip()
     version = str(settings.get("cookie_client_version") or "").strip()
     return signature or STREAM_GENERATE_QUERY_SIGNATURE, version or DEFAULT_CLIENT_VERSION
 
 
-def get_stream_query_signature() -> str:
-    return get_graphql_settings()[0]
-
-
-def get_client_version() -> str:
-    return get_graphql_settings()[1]
-
-
 def get_authuser() -> str:
     """x-goog-authuser 头取值（多账号浏览器导出非默认账号时按需修改）。"""
-    try:
-        from runtime_state import app_state
-        value = str(app_state.get_setting("cookie_authuser", "0") or "0").strip()
-    except Exception:
-        value = "0"
-    return value or "0"
+    from runtime_state import app_state
+    return str(app_state.get_setting("cookie_authuser", "0") or "0").strip() or "0"
 
 # SAPISIDHASH 计算使用的 origin
 SAPISIDHASH_ORIGIN = "https://console.cloud.google.com"

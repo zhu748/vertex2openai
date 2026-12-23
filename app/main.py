@@ -93,8 +93,7 @@ async def _body_too_large_error_handler(request, exc: BodyTooLargeError):
     # StatsMiddleware 之前把它转成 Starlette 默认形状（{"detail": ...}），
     # 中间件里的 except 分支永远不会命中（2026-10 修复）。在此注册显式
     # 处理器渲染错误形状，客户端不再拿到两套不一致的 413 文案。
-    path = getattr(getattr(request, "url", None), "path", "") or ""
-    return body_too_large_response(path, exc.limit)
+    return body_too_large_response(request.url.path, exc.limit)
 
 
 @app.exception_handler(IngressError)

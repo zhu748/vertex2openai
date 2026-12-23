@@ -34,7 +34,7 @@ from json_encoding import (
 from upstreams import cookie_delivery, cookie_proxy
 from upstreams.cookie_response import extract_events
 
-from response_harness import SAFETY_RATINGS, MODEL, request, response, DualChannelHarness
+from response_harness import image_generation, SAFETY_RATINGS, MODEL, request, response, DualChannelHarness
 
 
 class ExpressContentFilterFlushTests(DualChannelHarness):
@@ -297,9 +297,7 @@ class ImageCollectDisconnectTests(DualChannelHarness):
 
     async def test_disconnect_result_carries_499_code(self):
         fr = SimpleNamespace(is_disconnected=mock.AsyncMock(return_value=True))
-        result = await cookie_delivery.collect_full_response(
-            "test-project", MODEL, request(), "SAPISID=test; ", {},
-            retry_max=1, backoff_sec=0, jitter_sec=0, fastapi_request=fr)
+        result = await cookie_delivery.collect_image_response(image_generation(request(), fr, retry_max=1))
         self.assertEqual(result["kind"], "error")
         self.assertEqual(result["code"], 499)  # 旧实现缺 code → 消费方按 502 呈现
 
@@ -315,7 +313,7 @@ class ImageCollectDisconnectTests(DualChannelHarness):
             client_kwargs={}, prefill_active=False, force_builtin_search=False,
             prefill_text="", strip_thoughts=False, want_usage=False, resolved_thinking=None,
         )
-        with mock.patch.object(cookie_delivery, "collect_full_response", collect):
+        with mock.patch.object(cookie_delivery, "collect_image_response", collect):
             frames = [f async for f in cookie_delivery.deliver_image_frames(gen)]
         body = "".join(frames)
         self.assertIn('"code": 499', body)

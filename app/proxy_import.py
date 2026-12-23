@@ -22,6 +22,65 @@ def proxy_identity(uri):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def _load_json(value):
+    try:
+        return json.loads(value, object_pairs_hook=unique_json_object)
+    except (ValueError, RecursionError):
+        raise ProxyFormatError("JSON 无效，请检查括号、引号与重复字段。") from None
+
+
+# Expand containers before validation, so one bad ICE URL/node does not
+# discard its siblings. Every returned row keeps a source position.
+def _expand_ice(value, source):
+    if isinstance(value, dict) and set(value) == {"iceServers"} and isinstance(value["iceServers"], list):
+        for index, server in enumerate(value["iceServers"]):
+            if isinstance(server, dict) and "iceServers" in server:
+                yield source + f".iceServers[{index + 1}]", server
+            else:
+                yield from _expand_ice(server, source + f".iceServers[{index + 1}]")
+    elif (isinstance(value, dict) and isinstance(value.get("urls"), list)
+          and not set(value) - {"urls", "username", "credential", "credentialType"}):
+        if not value["urls"]:
+            yield source, value
+        for index, url in enumerate(value["urls"]):
+            yield source + f".urls[{index + 1}]", {**value, "urls": url}
+    else:
+        yield source, value
+
+
+def _preview_row(candidate, location, index, default_scheme, saved, seen):
+    """Validate a single expanded node. Only ready nodes reserve an identity."""
+    row = {"id": str(index), "source": location, "status": "invalid", "label": "无法识别的代理"}
+    ice_url = candidate.get("urls", candidate.get("url", "")) if isinstance(candidate, dict) else ""
+    if isinstance(ice_url, str) and re.match(r"^stuns?:", ice_url.strip(), re.I):
+        return {**row, "status": "skipped", "label": "STUN 节点", "message": "STUN 不能转发请求，已跳过。"}
+
+    try:
+        uris = parse_proxy_list(candidate, default_scheme=default_scheme)
+        if len(uris) != 1:
+            raise ProxyFormatError("请填写一条完整代理地址。")
+        uri = uris[0]
+        if error := validate_proxy_uri(uri):
+            raise ProxyFormatError(error)
+        if classify_proxy_uri(uri) == "direct":
+            return {**row, "status": "skipped", "label": "强制直连", "message": "请在代理池顺序或凭证行单独选择直连。"}
+        identity = proxy_identity(uri)
+        fields = proxy_fields(uri)
+        row.update(url=uri, identity=identity, label=mask_proxy_uri(uri), type=fields["type"], name=fields.get("name", ""))
+    except ProxyFormatError as exc:
+        return {**row, "message": str(exc)}
+    except (ValueError, TypeError):
+        # Generic parser messages can echo credentials.
+        return {**row, "message": "代理格式无效，请检查地址、端口和协议参数。"}
+
+    if identity in saved or identity in seen:
+        row.update(status="duplicate", message="当前列表已存在" if identity in saved else "本次输入重复")
+    else:
+        seen.add(identity)
+        row.update(status="ready", message="格式正确，尚未测试")
+    return row
+
+
 def preview_proxy_import(text, *, default_scheme="socks5", existing=()):
     size = len(text) if type(text) is str and text.isascii() else len(text.encode("utf-8"))
     if size > MAX_IMPORT_BYTES:
@@ -31,41 +90,17 @@ def preview_proxy_import(text, *, default_scheme="socks5", existing=()):
     if not (stripped if type(text) is str else text.strip()):
         raise ProxyFormatError("请先粘贴代理地址。")
 
-    def load_json(value):
-        try:
-            return json.loads(value, object_pairs_hook=unique_json_object)
-        except (ValueError, RecursionError):
-            raise ProxyFormatError("JSON 无效，请检查括号、引号与重复字段。") from None
-
-    # Expand containers before validation, so one bad ICE URL/node does not
-    # discard its siblings. Every returned row keeps a source position.
-    def expand(value, source):
-        if isinstance(value, dict) and set(value) == {"iceServers"} and isinstance(value["iceServers"], list):
-            for index, server in enumerate(value["iceServers"]):
-                if isinstance(server, dict) and "iceServers" in server:
-                    yield source + f".iceServers[{index + 1}]", server
-                else:
-                    yield from expand(server, source + f".iceServers[{index + 1}]")
-        elif (isinstance(value, dict) and isinstance(value.get("urls"), list)
-              and not set(value) - {"urls", "username", "credential", "credentialType"}):
-            if not value["urls"]:
-                yield source, value
-            for index, url in enumerate(value["urls"]):
-                yield source + f".urls[{index + 1}]", {**value, "urls": url}
-        else:
-            yield source, value
-
     if type(text) is not str:  # Keep both original calls and their lifetimes for non-builtin sources.
         stripped = text.strip()
     entries = []
     mixed_lines = None
     if stripped.startswith("[") and not re.match(r"^\[[0-9a-fA-F:]+\]:", stripped):
-        values = load_json(stripped)
+        values = _load_json(stripped)
         entries = ((f"JSON 第 {index + 1} 项", value) for index, value in enumerate(values))
     elif stripped.startswith("{"):
         # Multiple one-line node objects are accepted alongside URI lines.
         try:
-            value = load_json(stripped)
+            value = _load_json(stripped)
         except ProxyFormatError:
             if type(text) is str:
                 mixed_lines = stripped.splitlines()
@@ -95,42 +130,13 @@ def preview_proxy_import(text, *, default_scheme="socks5", existing=()):
     for source, value in entries:
         if isinstance(value, str) and value.lstrip().startswith("{"):
             try:
-                value = load_json(value)
+                value = _load_json(value)
             except ProxyFormatError:
                 pass  # The strict parser below reports this row's error.
-        for location, candidate in expand(value, source):
+        for location, candidate in _expand_ice(value, source):
             if len(items) >= MAX_IMPORT_ITEMS:
                 raise ProxyFormatError("每次最多预览 200 条候选代理，请分批导入。")
-            row = {"id": str(len(items)), "source": location, "status": "invalid", "label": "无法识别的代理"}
-            ice_url = candidate.get("urls", candidate.get("url", "")) if isinstance(candidate, dict) else ""
-            if isinstance(ice_url, str) and re.match(r"^stuns?:", ice_url.strip(), re.I):
-                row.update(status="skipped", label="STUN 节点", message="STUN 不能转发请求，已跳过。")
-                items.append(row)
-                continue
-            try:
-                uris = parse_proxy_list(candidate, default_scheme=default_scheme)
-                if len(uris) != 1:
-                    raise ProxyFormatError("请填写一条完整代理地址。")
-                uri = uris[0]
-                error = validate_proxy_uri(uri)
-                if error:
-                    raise ProxyFormatError(error)
-                if classify_proxy_uri(uri) == "direct":
-                    row.update(status="skipped", label="强制直连", message="请在代理池顺序或凭证行单独选择直连。")
-                else:
-                    identity = proxy_identity(uri)
-                    fields = proxy_fields(uri)
-                    row.update(url=uri, identity=identity, label=mask_proxy_uri(uri), type=fields["type"], name=fields.get("name", ""))
-                    if identity in saved or identity in seen:
-                        row.update(status="duplicate", message="当前列表已存在" if identity in saved else "本次输入重复")
-                    else:
-                        seen.add(identity)
-                        row.update(status="ready", message="格式正确，尚未测试")
-            except (ValueError, TypeError) as exc:
-                # Validation messages are authored by the shared parser; no raw
-                # input is included in the row label (it may contain passwords).
-                row["message"] = str(exc) if isinstance(exc, ProxyFormatError) else "代理格式无效，请检查地址、端口和协议参数。"
-            items.append(row)
+            items.append(_preview_row(candidate, location, len(items), default_scheme, saved, seen))
     if not items:
         raise ProxyFormatError("没有识别到代理节点。")
     return {"items": items, "limit": MAX_IMPORT_ITEMS, "save_limit": MAX_IMPORT_ITEMS}

@@ -182,8 +182,7 @@ class RequestBoundaryTests(unittest.IsolatedAsyncioTestCase):
             {"messages": [{"role": "user", "content": [{"type": "text", "text": 123}]}]},
             {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": 123}}]}]},
         ]
-        with mock.patch.object(cookie_proxy.credential_manager, "get_cookie_record", return_value=None), \
-             mock.patch.object(cookie_proxy, "_get_cookie_string", return_value=""):
+        with mock.patch.object(cookie_proxy.credential_manager, "get_cookie_record", return_value=None):
             for upstream in (express_sdk.ExpressSDKUpstream(), cookie_proxy.CookieProxyUpstream()):
                 for patch in invalid:
                     with self.subTest(upstream=type(upstream).__name__, patch=patch):

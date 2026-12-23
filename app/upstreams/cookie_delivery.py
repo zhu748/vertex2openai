@@ -206,7 +206,7 @@ class RequestBodyCache:
 
 def _body_cache_for(gen: "CookieGeneration") -> RequestBodyCache:
     """四条交付路径共用的请求体缓存构造（QUA-P1-2：流式/非流式两处
-    五参构造逐字重复收敛；生图整取（collect_full_response）走单形态
+    五参构造逐字重复收敛；生图整取（collect_image_response）走单形态
     构建不带降级）。"""
     return RequestBodyCache(
         gen.project_id,
@@ -214,7 +214,7 @@ def _body_cache_for(gen: "CookieGeneration") -> RequestBodyCache:
         gen.request_obj,
         prefill_active=gen.prefill_active,
         force_search=gen.force_builtin_search,
-        resolved_thinking=gen.resolved_thinking, sampling_settings=gen.sampling_settings, real_stream=gen.is_stream,
+        resolved_thinking=gen.resolved_thinking, sampling_settings=gen.sampling_settings, real_stream=gen.mode == "stream",
     )
 
 
@@ -351,163 +351,85 @@ def _stream_usage_fragments(prefix: str, ordinary: list) -> Iterator[str]:
             yield text
 
 
-async def collect_full_response(
-    project_id: str,
-    base_model_name: str,
-    request_obj: "OpenAIRequest",
-    cookie_str: str,
-    client_kwargs: dict,
-    retry_max: int,
-    backoff_sec: float,
-    jitter_sec: float,
-    fastapi_request: "Request",
-    *,
-    prefill_active: bool=False,
-    force_search: bool=False,
-    strip_thoughts: bool=False,
-    resolved_thinking: dict | None = None,
-    account_id: str | None = None,
-    record: Optional[dict]=None,
-) -> dict:
-    """非流式地完整取回一次响应（供生图假流式复用）。返回 dict。
+def _image_error(gen: "CookieGeneration", code: int, message: str, hint: str | None) -> dict:
+    if code in (401, 403) and gen.account_id:
+        credential_manager.record_cookie_auth_failure(gen.account_id, credential=gen.record)
+    return {"kind": "error", "code": code, "message": message, "retry_after": hint}
 
-    account_id / record：凭据记账句柄（由 image_frames 传入）。鉴权失败
-    （HTTP 401/403 或 GraphQL 权限类错误）时向 credential_manager 记账，
-    触发坏账号冷却隔离（2026-11 P1 修复：旧实现两个鉴权失败出口都直接
-    return，生图流量下的失效账号会被反复选中烧满全部重试预算，完全
-    绕过健康隔离——与同通道流式/非流式路径行为分叉）。
-    """
-    # 请求体只构建一次：构建内部含远程图片下载 + PIL 压缩，旧实现每次
-    # 重试都重建一遍 = 反复下载同一批图片。重试发同一个 body 本就是重试语义。
-    if await fastapi_request.is_disconnected():
+
+def _image_result(st: "_WholeBodyState") -> dict:
+    if not _has_reply_text(st.full_text):
+        detail = _no_body_detail(st.finish_raw, st.blocked_msg)
+        log.info(f"🔎 [Studio 诊断] 生图无正文（{detail}）：\n{st.sampler.dump()}")
+        return {"kind": "error", "message": f"上游未返回图片/正文（{detail}）。{_NO_BODY_HINT}"}
+
+    require_finish_reason(st.finish_raw)
+    extra = st.message_extra
+    if extra is not None or st.partial_file_link:
+        if extra is None:
+            extra = {"google": {}}
+        extra["google"]["ordinary_parts"] = st.ordinary_metadata
+    if st.partial_projection:
+        extra = mark_partial_projection(extra)
+    return {
+        "kind": "ok",
+        "extra_content": extra,
+        "full_text": st.full_text + st.safety_html,
+        "reasoning_text": st.reasoning_text,
+        "finish_reason": map_finish_reason_to_openai(st.finish_raw),
+        "usage_meta": st.usage_meta,
+    }
+
+
+async def collect_image_response(gen: "CookieGeneration") -> dict:
+    """Build media once per generation and refresh timestamped headers on each attempt."""
+    if await gen.fastapi_request.is_disconnected():
         return dict(_CLIENT_GONE_RESULT)
     body = await build_request_body_async(
-        project_id,
-        base_model_name,
-        request_obj,
-        prefill_active=prefill_active,
-        force_search=force_search,
-        resolved_thinking=resolved_thinking,
+        gen.project_id, gen.base_model_name, gen.request_obj,
+        prefill_active=gen.prefill_active, force_search=gen.force_builtin_search,
+        resolved_thinking=gen.resolved_thinking,
     )
-    backoff = _BackoffPolicy(fastapi_request, retry_max, backoff_sec, jitter_sec)
-    for attempt in range(retry_max + 1):
-        if await fastapi_request.is_disconnected():
+    backoff = _BackoffPolicy.from_gen(gen)
+    for attempt in range(gen.retry_max + 1):
+        if await gen.fastapi_request.is_disconnected():
             return dict(_CLIENT_GONE_RESULT)
         if attempt:
             stats.add_retry()
         try:
-            # cookie_str 一律是完整 Cookie 字符串（2026-11 审查收敛：曾保留
-            # 兼容旧测试桩直传 headers dict 的分支，测试桩已改为传字符串，
-            # 拒绝整包 headers 直传的防御逻辑随之并入下方统一的 None 判定）。
-            req_headers = build_headers(cookie_str)
-            if not req_headers:
-                return {
-                    "kind": "error",
-                    "code": 401,
-                    "message": "Cookie 中未找到 SAPISID，无法计算认证头。",
-                }
-            response = await _post_whole_response(base_model_name, client_kwargs, req_headers, body)
-
+            headers = build_headers(gen.cookie_str)
+            if not headers:
+                return {"kind": "error", "code": 401, "message": "Cookie 中未找到 SAPISID，无法计算认证头。"}
+            response = await _post_whole_response(gen.base_model_name, gen.client_kwargs, headers, body)
             hint = response_retry_after(response)
-            if backoff.allows_status(response.status_code, attempt, hint):
-                if not await backoff.wait(
-                    attempt,
-                    retry_after=hint,
-                    error=f"HTTP {response.status_code}: {response.text[:200]}",
-                    label=f"HTTP {response.status_code}（生图）",
-                ):
-                    return dict(_CLIENT_GONE_RESULT)
-                continue
-            if response.status_code != 200:
-                # 鉴权失败记账（2026-11 P1）：与流式/非流式路径同口径，
-                # 401/403 要进账号健康隔离，不能只返回错误字典。
-                if response.status_code in (401, 403) and account_id is not None:
-                    credential_manager.record_cookie_auth_failure(
-                        account_id, credential=record
-                    )
-                return {
-                    "kind": "error",
-                    "code": response.status_code,
-                    "retry_after": hint,
-                    "message": f"HTTP {response.status_code}: {_http_error_detail(response, 300)}",
-                }
+            status = response.status_code
+            if status != 200:
+                if not backoff.allows_status(status, attempt, hint):
+                    return _image_error(gen, status, f"HTTP {status}: {_http_error_detail(response, 300)}", hint)
+                message = f"HTTP {status}: {response.text[:200]}"
+                label = f"HTTP {status}（生图）"
+                del response
+            else:
+                # Release the large byte buffer before decoding image data.
+                text = response.text
+                del response
+                st = await _collect_whole_body(gen.request_obj, gen.strip_thoughts, text, None)
+                del text
+                if st.api_error is None:
+                    return _image_result(st)
+                status, message = st.api_error_status, st.api_error
+                if not message or not backoff.allows_status(status, attempt, hint):
+                    return _image_error(gen, status, message, hint)
+                label = "生图 429/限流"
+                del st
+        except Exception as exc:
+            if not is_retryable_exception(exc) or attempt >= gen.retry_max:
+                code, _ = extract_upstream_error(exc)
+                return {"kind": "error", "code": code, "message": f"batchGraphql proxy error: {exc}"}
+            message, label, hint = str(exc), "生图异常", None
 
-            # 生图内存（2026-11 第三轮）：状态码/重试判断完成后立即释放
-            # 响应对象——httpx 整取会同时持有 content bytes 与 .text 解码
-            # 出的 str（4K 单图各 ~30-50MB），旧实现解析全程两者并存，
-            # 叠加 JSON 解出的 data 串、markdown 与 full_text 后收集期
-            # 4-5 份全量。text 提前取本地引用，bytes 缓冲即可回收。
-            response_text = response.text
-            response = None
-
-            # 解析与 Chat/Responses 整取共用 _collect_whole_body（游标 + 片段表
-            # join + 媒体线程分流 + 诊断样本即停留存）；生图只取正文/思考/
-            # 签名/用量槽位。
-            st = await _collect_whole_body(request_obj, strip_thoughts, response_text, None)
-            del response_text
-            full_text, reasoning_text = st.full_text, st.reasoning_text
-            api_error_status, api_error = st.api_error_status, st.api_error
-            finish_raw, blocked_msg = st.finish_raw, st.blocked_msg
-            usage_meta, safety_html = st.usage_meta, st.safety_html
-            ordinary_metadata = st.ordinary_metadata
-            signature_extra = st.message_extra
-            partial_projection, partial_file_link = st.partial_projection, st.partial_file_link
-
-            if api_error and backoff.allows_status(api_error_status, attempt, hint):
-                if not await backoff.wait(
-                    attempt, retry_after=hint, error=api_error, label="生图 429/限流",
-                ):
-                    return dict(_CLIENT_GONE_RESULT)
-                continue
-            if api_error is not None:
-                # 鉴权失败记账：api_error_details 已含文本兜底（权限类文案
-                # → 403），无 code 字段的 GraphQL 错误块同样进健康隔离。
-                if api_error_status in (401, 403) and account_id is not None:
-                    credential_manager.record_cookie_auth_failure(
-                        account_id, credential=record
-                    )
-                return {"kind": "error", "code": api_error_status, "message": api_error, "retry_after": hint}
-
-            if not _has_reply_text(full_text):
-                # 无正文：给出可见的诊断信息，而不是静默空回复
-                detail = _no_body_detail(finish_raw, blocked_msg)
-                log.info(
-                    f"🔎 [Studio 诊断] 生图无正文（{detail}）：\n{st.sampler.dump()}"
-                )
-                return {
-                    "kind": "error",
-                    "message": f"上游未返回图片/正文（{detail}）。{_NO_BODY_HINT}",
-                }
-
-            require_finish_reason(finish_raw)
-            if signature_extra is not None or partial_file_link:
-                if signature_extra is None:
-                    signature_extra = {"google": {}}
-                signature_extra["google"]["ordinary_parts"] = ordinary_metadata
-            if partial_projection:
-                signature_extra = mark_partial_projection(signature_extra)
-            return {
-                "kind": "ok",
-                "extra_content": signature_extra,
-                "full_text": full_text + safety_html,
-                "reasoning_text": reasoning_text,
-                "finish_reason": map_finish_reason_to_openai(finish_raw),
-                "usage_meta": usage_meta,
-            }
-        except Exception as e:
-            em = str(e)
-            if is_retryable_exception(e) and attempt < retry_max:
-                if not await backoff.wait(
-                    attempt, error=em, label="生图异常",
-                ):
-                    return dict(_CLIENT_GONE_RESULT)
-                continue
-            code, _ = extract_upstream_error(e)
-            return {
-                "kind": "error",
-                "code": code,
-                "message": f"batchGraphql proxy error: {em}",
-            }
+        if not await backoff.wait(attempt, retry_after=hint, error=message, label=label):
+            return dict(_CLIENT_GONE_RESULT)
     return {"kind": "error", "message": "重试多次仍失败。"}
 
 
@@ -521,25 +443,7 @@ async def deliver_image_frames(gen: "CookieGeneration") -> AsyncIterator[str]:
     # 生图和重试等待期间也持续发心跳，避免前端或中间层按空闲超时断开。
     # 首心跳行为与 stream_frames / buffered_frames 保持一致。
     yield HEARTBEAT_FRAME
-    collect_task = asyncio.create_task(
-        collect_full_response(
-            gen.project_id,
-            gen.base_model_name,
-            gen.request_obj,
-            gen.cookie_str,
-            gen.client_kwargs,
-            gen.retry_max,
-            gen.backoff_sec,
-            gen.jitter_sec,
-            gen.fastapi_request,
-            prefill_active=gen.prefill_active,
-            force_search=gen.force_builtin_search,
-            strip_thoughts=gen.strip_thoughts,
-            resolved_thinking=gen.resolved_thinking,
-            account_id=gen.account_id,
-            record=gen.record,
-        )
-    )
+    collect_task = asyncio.create_task(collect_image_response(gen))
     try:
         while True:
             done, _pending = await asyncio.wait({collect_task}, timeout=10.0)
@@ -774,14 +678,7 @@ def _error_done_frames(code: int, message: str) -> list:
 
 
 def _safety_before_error_frames(gen: "CookieGeneration", st: "_StreamAttemptState") -> list:
-    """错误终点前冲刷已暂存的安全分块（REQ-P3-6，2026-11 收敛）。
-
-    安全分与 finish 同块到达、先暂存等去重尾段；若上游随后直接报错
-    （transport / api_error / cookie_error / retryable-fatal），旧实现
-    把暂存的安全分静默丢弃——安全拦截诊断线索就此丢失，且重放/监控
-    都看不到该次拦截的评分。与正常收尾同口径：正文 → 安全分 → 结束/
-    错误帧；安全分需内容帧形态，未建连时先补 role 帧（同 _finalize）。
-    """
+    """终止前依次发送预填充和暂存的安全评分，避免错误帧吞掉评分。"""
     if not st.pending_safety_html:
         return []
     frames = []
@@ -793,59 +690,71 @@ def _safety_before_error_frames(gen: "CookieGeneration", st: "_StreamAttemptStat
     return frames
 
 
-def _apply_stream_meta_event(gen: "CookieGeneration", st: _StreamAttemptState, status: str, data: Any) -> bool:
+def _stream_failure_frames(gen: "CookieGeneration", st: _StreamAttemptState,
+                           status: str, data: Any) -> Iterator[str]:
+    """调用方已排除重试。保留各类错误的通知和鉴权副作用，统一结束帧顺序。"""
+    if status == "api_error_text":
+        yield from _ensure_role_frames(gen, st, announce=True)
+        yield from _ensure_prefill_frames(gen, st)
+    stats.add_error()
+    code = 502
+    if status == "transport_error":
+        log.error(f"[抗截断] {data}")
+    elif status == "api_error_text":
+        yield _choice_frame(gen, content=f"\n[Studio API 错误] {data}")
+    elif status == "cookie_error":
+        credential_manager.record_cookie_auth_failure(gen.account_id, credential=gen.record)
+        code = getattr(data, "status_code", None) or 403
+    else:
+        default_code = 429 if status == "retryable_error" else 502
+        code = getattr(data, "status_code", None) or default_code
+        log.error(f"[Studio] HTTP {code} | {str(data)[:300]}")
+    yield from _safety_before_error_frames(gen, st)
+    yield from _error_done_frames(code, data)
+    st.terminated = True
+
+
+def _apply_stream_meta_event(gen: "CookieGeneration", st: _StreamAttemptState, status: str, data: Any) -> None:
     if status == "finish":
         st.finish_raw = data
-        return True
-    if status == "safety":
-        # 安全分与 finish 同块到达（最后一块）：先暂存，等去重器
-        # flush 完尾段再输出。旧实现在循环内即时 yield，预填充 +
-        # 短回复场景下会插在去重器攒住的正文尾段**之前**，把安全块
-        # 嵌进正文中间（2026-10 修复）。
+    elif status == "safety":
+        # 去重器吐出最后一段正文后再发布安全评分。
         st.pending_safety_html = safety_ratings_presentation(
             data, structured_output=wants_json_output(gen.request_obj)
         )
-        return True
-    if status == "usage":
+    elif status == "usage":
         st.usage_meta = merge_usage_metadata(st.usage_meta, data)
-        return True
-    if status == "tag_stop_cutoff":
+    elif status == "tag_stop_cutoff":
         st.tag_stopped = True
-        return True
-    return False
 
 
 async def _stream_attempt_frames(gen: "CookieGeneration", events: AsyncIterator, st: _StreamAttemptState, attempt: int):
-    """单次尝试的事件消费循环：原始事件 → OpenAI 帧（QUA-P1-1 拆分）。
-
-    只负责「事件→帧」与计量；重试与收尾决策经 st 交回编排壳：
-    - st.retry_error 非空：应重试（此处已判定未输出且 attempt < retry_max）；
-    - st.terminated：已发错误帧 + [DONE]，整个交付就此结束；
-    - 两者皆否：流自然结束，调用方进入正常收尾。
-    """
+    """消费单次尝试。首帧前可交回重试，发出错误终帧后跳过正常收尾。"""
     source_kind: str | None = None
     async for status, data in events:
         preceding_kind, source_kind = source_kind, None
-        if status == "transport_error":
-            stats.add_error()
-            log.error(f"[抗截断] {data}")
-            for frame in _safety_before_error_frames(gen, st):
+        if status in ("transport_error", "api_error_text", "cookie_error", "retryable_error", "fatal_error"):
+            if (status == "retryable_error" and not st.has_yielded and attempt < gen.retry_max
+                    and advisory_fits(getattr(data, "retry_after", None), gen.fastapi_request)):
+                st.retry_error = data
+                return
+            for frame in _stream_failure_frames(gen, st, status, data):
                 yield frame
-            for frame in _error_done_frames(502, data):
-                yield frame
-            st.terminated = True
             return
+
         # 思考剥离：batchGraphql 忽略 includeThoughts，这里按解析出的配置主动丢弃思考块
         if status in ("thought", "thought_image", "hidden_thought"):
             st.got_thought = True
             if gen.strip_thoughts or status == "hidden_thought":
                 continue  # 不建连、不输出，等真正的正文
 
-        if status == "function_call":
+        if status in ("function_call", "text", "thought", "image", "thought_image"):
             for frame in _ensure_role_frames(gen, st, announce=True):
                 yield frame
             for frame in _ensure_prefill_frames(gen, st):
                 yield frame
+
+        if status == "function_call":
             tool_payload = openai_tool_call(
                 gen.response_id, st.tool_call_index, data
             )
@@ -878,35 +787,17 @@ async def _stream_attempt_frames(gen: "CookieGeneration", events: AsyncIterator,
                 part_kind = "signature_only"
             extra = thought_signature_extra(signature, part_kind)
             if extra:
-                # 签名事件只携带签名与 part 类型（2026-11 P2-2 修复）：
-                # 旧实现每个签名事件都内嵌「至今全部普通 part（含全部
-                # 思考全文）」快照，P 个带签名 part 的响应线上传输 O(P²)
-                # （Express 通道已修复过同一问题，见 express_response.py
-                # 的终帧快照注释）；完整拓扑改由收尾帧一次性携带。
+                # 完整拓扑只在收尾时发送，避免逐帧重复全部历史。
                 for frame in _ensure_role_frames(gen, st, announce=False):
                     yield frame
                 yield _choice_frame(gen, extra_content=extra)
 
-        elif status in ("text", "thought", "image", "thought_image", "api_error_text"):
-            for frame in _ensure_role_frames(gen, st, announce=True):
-                yield frame
-            for frame in _ensure_prefill_frames(gen, st):
-                yield frame
-
+        elif status in ("text", "thought", "image", "thought_image"):
             if status in ("thought", "thought_image"):
                 st.record_ordinary(status, data)
                 source_kind = "image" if status == "thought_image" else "thought"
                 for piece in iter_giant_content(data):
                     yield _choice_frame(gen, reasoning_content=piece)
-            elif status == "api_error_text":
-                stats.add_error()
-                yield _choice_frame(gen, content=f"\n[Studio API 错误] {data}")
-                for frame in _safety_before_error_frames(gen, st):
-                    yield frame
-                for frame in _error_done_frames(502, data):
-                    yield frame
-                st.terminated = True
-                return
             elif status == "image":
                 st.got_text = True
                 st.record_ordinary("image", "")
@@ -924,8 +815,6 @@ async def _stream_attempt_frames(gen: "CookieGeneration", events: AsyncIterator,
                 if out:
                     yield _choice_frame(gen, content=out)
 
-        elif _apply_stream_meta_event(gen, st, status, data):
-            continue
         elif status == "blocked":
             st.note_block(data)
             if gen.text_transport and type(data) is StreamPromptBlock and data.before_generation:
@@ -933,38 +822,8 @@ async def _stream_attempt_frames(gen: "CookieGeneration", events: AsyncIterator,
                 # candidate was received, so there is no private call to finish.
                 return
 
-        elif status == "cookie_error":
-            stats.add_error()
-            credential_manager.record_cookie_auth_failure(
-                gen.account_id, credential=gen.record
-            )
-            code = getattr(data, "status_code", None) or 403
-            for frame in _safety_before_error_frames(gen, st):
-                yield frame
-            for frame in _error_done_frames(code, data):
-                yield frame
-            st.terminated = True
-            return
-
-        elif status in ("retryable_error", "fatal_error"):
-            if (
-                not st.has_yielded
-                and status == "retryable_error"
-                and attempt < gen.retry_max
-                and advisory_fits(getattr(data, "retry_after", None), gen.fastapi_request)
-            ):
-                st.retry_error = data
-                return
-            stats.add_error()
-            default_code = 429 if status == "retryable_error" else 502
-            code = getattr(data, "status_code", None) or default_code
-            log.error(f"[Studio] HTTP {code} | {str(data)[:300]}")
-            for frame in _safety_before_error_frames(gen, st):
-                yield frame
-            for frame in _error_done_frames(code, data):
-                yield frame
-            st.terminated = True
-            return
+        else:
+            _apply_stream_meta_event(gen, st, status, data)
 
 
 async def _finalize_cookie_stream(gen: "CookieGeneration", st: _StreamAttemptState):
@@ -1220,7 +1079,7 @@ def _discard_responses_direct_text(st: _WholeBodyState) -> None:
 
 
 def _apply_whole_body_event(request_obj: "OpenAIRequest", st: _WholeBodyState, event_type: str, data: Any) -> None:
-    """单个解析事件 → 整取状态（deliver_collect_response / collect_full_response 共用）。
+    """单个解析事件 → 整取状态（deliver_collect_response / collect_image_response 共用）。
 
     与流式路径的 _stream_attempt_frames 同口径的事件族；差异在整取
     只积累不输出（除错误外），结束时由调用方装配结果。

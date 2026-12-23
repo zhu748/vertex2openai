@@ -102,11 +102,10 @@ class MediaRouteIsolationTests(DualChannelHarness):
         self.settings["fake_streaming"] = False
         sdk = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(
             count_tokens=mock.AsyncMock(return_value=SimpleNamespace(total_tokens=123)))))
-        wrapper = SimpleNamespace(prepare=mock.AsyncMock(return_value=SimpleNamespace(client=sdk)))
         with ThreadPoolExecutor(1, "route-prep") as light, ThreadPoolExecutor(1, "route-media") as heavy, \
                 mock.patch.object(media_tasks, "_prep_executor", light), \
                 mock.patch.object(media_tasks, "_media_executor", heavy), \
-                mock.patch.object(claude_api, "FailoverSDKClient", return_value=wrapper), \
+                mock.patch.object(claude_api, "get_pooled_express_client", return_value=sdk), \
                 mock.patch.object(translated_catalog, "get_express_models", mock.AsyncMock(return_value=[MODEL])), \
                 mock.patch.object(cookie_delivery, "open_upstream_client", client):
             for route in ("express", "count", "cookie"):

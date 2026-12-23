@@ -41,7 +41,11 @@ def binding_for(state, record):
 
 
 def available(host, record):
-    state = getattr(host, "committed_state", {})
+    return available_in(getattr(host, "committed_state", {}), record)
+
+
+def available_in(state, record):
+    """Check the binding against the same publication as the credential."""
     binding = binding_for(state, record)
     nodes = state.get("proxy_pool", {})
     if binding and binding["mode"] in ("fixed", "random"):
@@ -211,8 +215,8 @@ class NodeIndex:
                 raise ValueError("代理池存在重复配置或无效标识。")
             self.ids[identity] = key
 
-    def include(self, uri, name=""):
-        if uri == "direct":
+    def include(self, uri, name="", *, allow_direct=False):
+        if allow_direct and uri == "direct":
             return "direct"
         identity = proxy_identity(_validated(uri))
         if identity not in self.ids:
@@ -227,26 +231,20 @@ class NodeIndex:
         return key
 
     def import_account(self, urls):
-        first = [self.include(uri) for uri in urls][0]
+        first = [self.include(uri, allow_direct=True) for uri in urls][0]
         if first == "direct":
             return {"mode": "direct", "node": ""}
         return {"mode": "fixed", "node": first}
 
 
-def migration_draft(state, repo):
-    """Prepare a detached upgrade, including first-run environment imports."""
+def migration_draft(state, keys, cookies):
+    """Move the detached credential records and legacy proxy lists into one pool."""
     draft = copy.deepcopy(state)
-    keys = repo._express_records(draft)
-    if not keys and not draft.get("express_keys_initialized"):
-        keys = repo._clean_express_records(config.ENV_EXPRESS_KEYS)
-    cookies = repo._clean_cookie_accounts(
-        repo._cookie_records(draft), reject_duplicates=isinstance(draft.get("cookie_accounts"), list)
-    )
     nodes = draft.setdefault("proxy_pool", {})
     old_nodes = list(nodes)
     index = NodeIndex(nodes, [])
     for uri in _globals(draft):
-        key = index.include(uri)
+        key = index.include(uri, allow_direct=True)
         if key == "direct" and key not in index.order:
             index.order.append(key)
     original_order = set(index.order)
@@ -340,10 +338,6 @@ class ProxyPool:
     def __init__(self, host):
         self.host = host
 
-    def _records(self, state):
-        repo = self.host._credentials
-        return {account_ref(r): r for r in [*repo._express_records(state), *repo._cookie_records(state)]}
-
     @staticmethod
     def _revision(state, records):
         # Leave automatically rotated cookie values out of the comparison.
@@ -353,7 +347,7 @@ class ProxyPool:
 
     def snapshot(self, state=None):
         state = self.host.committed_state if state is None else state
-        records = self._records(state)
+        records = self.host.proxy_accounts(state)
         nodes = state.get("proxy_pool", {})
         order = state.get("proxy_order", list(nodes))
         accounts = []
@@ -380,7 +374,7 @@ class ProxyPool:
 
     def test_uri(self, node_id, ref, revision):
         state = self.host.committed_state
-        records = self._records(state)
+        records = self.host.proxy_accounts(state)
         if revision != self._revision(state, records):
             raise PoolConflict("代理配置已变化，请刷新后重测。")
         if node_id:
@@ -487,7 +481,7 @@ class ProxyPool:
         saved = []
         with self.host.write_transaction(on_saved=saved.append) as commit:
             current = self.host.live_state
-            records = self._records(current)
+            records = self.host.proxy_accounts(current)
             if body.revision != self._revision(current, records):
                 raise PoolConflict("另一窗口已更新代理或账号，请核对后重试。")
             # Validate a detached draft before touching live state. An exception
@@ -503,7 +497,7 @@ class ProxyPool:
                 index = NodeIndex(nodes, order)
                 before = len(nodes)
                 for uri in uris:
-                    index.include(_validated(uri), body.name)
+                    index.include(uri, body.name)
                 if len(nodes) == before:
                     raise ValueError("所有节点均已存在，未重复添加。")
             elif op == "edit":

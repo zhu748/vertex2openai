@@ -7,7 +7,7 @@ from functools import partial
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import runtime_state
@@ -412,8 +412,8 @@ class TranslatedPinRetryMemoryTests(NativeSDKHarness):
         pinned = f"projects/{PROJECT}/locations/{REGION}/publishers/google/models/{MODEL}"
         target = (new_client, pinned, MODEL)
         self.assertEqual(await express_pipeline._select_sdk_retry_target(
-            lambda: target, None, object(), MODEL, MODEL, {pinned},
+            AsyncMock(return_value=target), None, object(), MODEL, MODEL, {pinned},
         ), (new_client, MODEL, MODEL))
         self.assertEqual(await express_pipeline._select_sdk_retry_target(
-            lambda: target, None, new_client, MODEL, MODEL, set(),
+            AsyncMock(return_value=target), None, new_client, MODEL, MODEL, set(),
         ), (new_client, MODEL, MODEL))

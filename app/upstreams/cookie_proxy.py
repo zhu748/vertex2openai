@@ -9,6 +9,7 @@ CookieGeneration、装配函数与路由适配器）。
 import time
 import uuid
 from dataclasses import dataclass, field
+from typing import Literal
 import config as app_config
 import model_capabilities as mc
 from anti_truncation import TextTransport, prepare_transport
@@ -57,7 +58,7 @@ class CookieGeneration:
 
     request_obj: OpenAIRequest
     fastapi_request: Request
-    record: dict | None
+    record: dict
     account_id: str
     cookie_str: str
     project_id: str
@@ -77,7 +78,7 @@ class CookieGeneration:
     strip_thoughts: bool
     want_usage: bool
     cookie_debug: bool
-    is_stream: bool
+    mode: Literal["json", "stream", "fake_stream"]
     is_image: bool
     resolved_thinking: dict | None = None
     sampling_settings: dict | None = None
@@ -94,48 +95,29 @@ class CookieGeneration:
 
     async def response(self) -> Response:
         """按请求形态分发到 cookie_delivery 的四条交付路径。"""
-        if self.is_stream and self.is_image:
-            return StreamingResponse(
-                deliver_image_frames(self), media_type="text/event-stream"
-            )
-        if self.is_stream:
-            return StreamingResponse(
-                deliver_stream_frames(self), media_type="text/event-stream"
-            )
-        if self.request_obj.stream:
-            return StreamingResponse(
-                deliver_buffered_frames(self), media_type="text/event-stream"
-            )
-        return await deliver_collect_response(self)
+        if self.mode == "json":
+            return await deliver_collect_response(self)
+        if self.mode == "stream":
+            frames = deliver_stream_frames(self)
+        elif self.is_image:
+            frames = deliver_image_frames(self)
+        else:
+            frames = deliver_buffered_frames(self)
+        return StreamingResponse(frames, media_type="text/event-stream")
 
-
-def _get_cookie_string() -> str:
-    return app_state.get_google_cookie() or ""
-
-
-def _get_project_id() -> str:
-    return app_state.get_project_id() or ""
 
 
 def _cookie_credentials(
     request_obj: OpenAIRequest, credential_record: dict | None
-) -> tuple[dict | None, str, str, str] | JSONResponse:
-    """校验凭据与 Project ID（_prepare_cookie_generation 第 1–2 步）。
-
-    返回 (record, cookie_str, project_id, account_id)；校验失败返回 400/401 JSONResponse。
-    """
+) -> dict | JSONResponse:
+    """One selected row owns the Cookie, project, health and proxy binding."""
     scope = cookie_model_scope(request_obj.model)
     try:
         record = credential_record or credential_manager.get_cookie_record(scope=scope)
     except CookieModelScopeError as exc:
         return JSONResponse(status_code=400, content=create_openai_error_response(
             400, str(exc), "invalid_request_error"))
-    # For a full resource, do not resurrect a different row through a separate
-    # legacy read if the credential snapshot has no enabled account.
-    cookie_str = record["cookie"] if record else ""
-    if record is None and scope is None:
-        cookie_str = _get_cookie_string()
-    if not cookie_str:
+    if record is None or not record["cookie"]:
         return JSONResponse(
             status_code=401,
             content=create_openai_error_response(
@@ -149,7 +131,7 @@ def _cookie_credentials(
             ),
         )
 
-    project_id = record["project_id"] if record else _get_project_id()
+    project_id = record["project_id"]
     track_configure(project_id=project_id, credential_target=credential_target("cookie", record))
     if not project_id:
         return JSONResponse(
@@ -166,7 +148,7 @@ def _cookie_credentials(
         )
 
     # 认证头包含实时时间戳、每次出站都重算；这里只做一次字段校验。
-    if not build_headers(cookie_str):
+    if not build_headers(record["cookie"]):
         return JSONResponse(
             status_code=401,
             content=create_openai_error_response(
@@ -179,22 +161,24 @@ def _cookie_credentials(
             ),
         )
 
-    # 账号健康隔离钩子：鉴权类失败累计冷却、成功清零（credential_manager）。
-    account_id = (record or {}).get("id", "")
-    return record, cookie_str, project_id, account_id
+    return record
 
 
-def _tool_selection(request_obj: OpenAIRequest) -> tuple[bool, bool, bool, bool, bool]:
-    """决定内建搜索与自定义函数的取舍并打印说明（_prepare_cookie_generation 第 2.5 步）。
+@dataclass(frozen=True, slots=True)
+class _ToolSelection:
+    builtin_search: bool
+    native_custom_tools: bool
+    has_tools: bool
 
-    返回 (force_builtin_search, search_selected, native_custom_tools, forced_search, has_tools)。
-    """
-    _tool_info = classify_tool_traffic(request_obj.messages, request_obj.tools)
-    force_builtin_search = bool(_tool_info["builtin_search"])
-    _forced_search = is_forced_builtin_search(request_obj)
-    search_selected = _forced_search or search_suffix_has_priority(request_obj)
-    native_custom_tools = bool(_tool_info["custom_names"] or _tool_info["history"]) and not search_selected
-    if (force_builtin_search or search_selected) and _tool_info["custom_names"]:
+
+def _tool_selection(request_obj: OpenAIRequest) -> _ToolSelection:
+    """Explicit search takes precedence over custom tools and tool history."""
+    tool_info = classify_tool_traffic(request_obj.messages, request_obj.tools)
+    force_builtin_search = bool(tool_info["builtin_search"])
+    forced_search = is_forced_builtin_search(request_obj)
+    search_selected = forced_search or search_suffix_has_priority(request_obj)
+    native_custom_tools = bool(tool_info["custom_names"] or tool_info["history"]) and not search_selected
+    if (force_builtin_search or search_selected) and tool_info["custom_names"]:
         if search_selected:
             log.info(
                 "🔎 [Studio 搜索] batchGraphql 不支持内建搜索与自定义函数混用；"
@@ -206,13 +190,13 @@ def _tool_selection(request_obj: OpenAIRequest) -> tuple[bool, bool, bool, bool,
             )
     elif force_builtin_search:
         log.info("[Studio] 请求声明了搜索类工具，已映射为 Studio 内建 googleSearch。")
-    if _tool_info["custom_names"] and not search_selected:
+    if tool_info["custom_names"] and not search_selected:
         log.info(
-            f"🛠️ [Studio] 原生函数调用：{'、'.join(_tool_info['custom_names'][:5])}"
-            f"{' 等' if len(_tool_info['custom_names']) > 5 else ''}。"
+            f"🛠️ [Studio] 原生函数调用：{'、'.join(tool_info['custom_names'][:5])}"
+            f"{' 等' if len(tool_info['custom_names']) > 5 else ''}。"
         )
-    has_tools = bool(_tool_info["declared"] or _tool_info["history"])
-    return force_builtin_search, search_selected, native_custom_tools, _forced_search, has_tools
+    has_tools = bool(tool_info["declared"] or tool_info["history"])
+    return _ToolSelection(force_builtin_search or forced_search, native_custom_tools, has_tools)
 
 
 def _prepare_cookie_generation(
@@ -235,12 +219,12 @@ def _prepare_cookie_generation(
             ),
         )
 
-    credentials = _cookie_credentials(request_obj, credential_record)
-    if isinstance(credentials, JSONResponse):
-        return credentials
-    record, cookie_str, project_id, account_id = credentials
+    record = _cookie_credentials(request_obj, credential_record)
+    if isinstance(record, JSONResponse):
+        return record
+    project_id = record["project_id"]
 
-    force_builtin_search, search_selected, native_custom_tools, _forced_search, has_tools = _tool_selection(request_obj)
+    tools = _tool_selection(request_obj)
 
     # ===== 3. 解析模型名 =====
     model_display = request_obj.model
@@ -255,7 +239,7 @@ def _prepare_cookie_generation(
             400, str(exc), "invalid_request_error"))
     # Persist the parsed selection for every delivery/retry path. Inspecting the
     # raw request model later misses whitespace and combined transport aliases.
-    force_builtin_search = force_builtin_search or is_grounded_search or _forced_search
+    force_builtin_search = tools.builtin_search or is_grounded_search
 
     _profile = mc.get_profile(base_model_name)
     _inj_settings = app_state.get_model_settings(cookie_settings_model(model_display, project_id, base_model_name))
@@ -263,7 +247,7 @@ def _prepare_cookie_generation(
         request_obj,
         _profile,
         _inj_settings,
-        has_tools=has_tools,
+        has_tools=tools.has_tools,
     )
 
     request_obj, text_transport = prepare_transport(
@@ -283,11 +267,12 @@ def _prepare_cookie_generation(
     # 间隔为固定值 + 抖动（backoff ± jitter/2，不随次数放大）
     retry_max, backoff_sec, jitter_sec = get_retry_settings()
 
-    buffer_text = not _profile["is_image"] and (
-        (text_transport and text_transport.mode == "nonstream")
-        or app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED)
-    )
-    is_stream = request_obj.stream and not buffer_text
+    is_image = _profile["is_image"]
+    mode = "json"
+    if request_obj.stream:
+        buffered = (is_image or (text_transport and text_transport.mode == "nonstream")
+                    or app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED))
+        mode = "fake_stream" if buffered else "stream"
     start_time = time.time()
     response_id = f"chatcmpl-studio-{int(start_time)}-{uuid.uuid4().hex[:8]}"
     want_usage = wants_usage(request_obj)
@@ -312,28 +297,15 @@ def _prepare_cookie_generation(
             "🔎 [Studio 调试] 已启用响应侧思考剥离（batchGraphql 不支持 includeThoughts=false）。"
         )
 
-    # 打印请求日志
-    msg_count = len(request_obj.messages)
-    log.info(
-        f"→ [Studio] {base_model_name} | {msg_count} 条消息 | {'流式' if is_stream else '非流式'}"
-    )
-
-    is_image = _profile["is_image"]
-    track_configure(
-        mode="fake_stream"
-        if request_obj.stream and (buffer_text or is_image)
-        else "stream"
-        if request_obj.stream
-        else "json",
-        thinking_level=thinking.get("level"),
-    )
+    log.info(f"→ [Studio] {base_model_name} | {len(request_obj.messages)} 条消息 | {mode}")
+    track_configure(mode=mode, thinking_level=thinking.get("level"))
 
     return CookieGeneration(
         request_obj=request_obj,
         fastapi_request=fastapi_request,
         record=record,
-        account_id=account_id,
-        cookie_str=cookie_str,
+        account_id=record.get("id", ""),
+        cookie_str=record["cookie"],
         project_id=project_id,
         base_model_name=base_model_name,
         model_display=model_display,
@@ -346,14 +318,14 @@ def _prepare_cookie_generation(
         prefill_text=prefill_text,
         prefill_active=prefill_active,
         force_builtin_search=force_builtin_search,
-        native_custom_tools=native_custom_tools,
+        native_custom_tools=tools.native_custom_tools,
         text_transport=text_transport,
         strip_thoughts=strip_thoughts,
         resolved_thinking=thinking,
         sampling_settings=None if is_image else text_sampling_settings(_inj_settings),
         want_usage=want_usage,
         cookie_debug=cookie_debug,
-        is_stream=is_stream,
+        mode=mode,
         is_image=is_image,
     )
 
@@ -366,7 +338,7 @@ class CookieProxyUpstream(BaseUpstream):
         request_obj: OpenAIRequest,
         fastapi_request: Request,
         *,
-        credential_record: dict=None,
+        credential_record: dict | None = None,
     ) -> Response:
         prepared = _prepare_cookie_generation(
             request_obj, fastapi_request, credential_record

@@ -22,6 +22,24 @@ def request(**kwargs):
     return OpenAIRequest(model=MODEL, messages=[{"role": "user", "content": "hello"}], **kwargs)
 
 
+def cookie_record_patch(project_id):
+    record = {"cookie": "SAPISID=test", "project_id": project_id, "id": "test"}
+    return mock.patch.object(cookie_proxy.credential_manager, "get_cookie_record", return_value=record)
+
+
+def image_generation(obj, http_request, *, model=None, retry_max=0, account_id="", record=None):
+    """Image collector tests share the same request context as the delivery code."""
+    name = model or obj.model
+    return cookie_proxy.CookieGeneration(
+        request_obj=obj, fastapi_request=http_request, base_model_name=name, model_display=name,
+        record=record if record is not None else {}, account_id=account_id, cookie_str="SAPISID=test",
+        project_id="p", response_id="chatcmpl-test", client_kwargs={}, retry_max=retry_max,
+        backoff_sec=0, jitter_sec=0, start_time=0, prefill_text="", prefill_active=False,
+        force_builtin_search=False, native_custom_tools=False, text_transport=None, strip_thoughts=False,
+        want_usage=False, cookie_debug=False, mode="fake_stream", is_image=True,
+    )
+
+
 def response(*parts, finish="STOP", usage=False):
     return types.GenerateContentResponse(
         candidates=[types.Candidate(content=types.Content(role="model", parts=list(parts)), finish_reason=finish)],
@@ -76,8 +94,7 @@ class DualChannelHarness(unittest.IsolatedAsyncioTestCase):
         async def open_client(*args, **kwargs):
             yield SimpleNamespace()
 
-        with mock.patch.object(cookie_proxy, "_get_cookie_string", return_value="SAPISID=test"), \
-             mock.patch.object(cookie_proxy, "_get_project_id", return_value="test-project"), \
+        with cookie_record_patch("test-project"), \
              mock.patch.object(cookie_delivery, "open_upstream_client", open_client), \
              mock.patch.object(cookie_delivery, "stream_events", events):
             result = await cookie_proxy.CookieProxyUpstream().chat_completions(req, self.http_request)

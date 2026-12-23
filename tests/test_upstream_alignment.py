@@ -187,52 +187,44 @@ class KeyIsolationTests(unittest.TestCase):
             self.assertNotEqual(rec["key"], "k-good-2")
 
 
-class RetryFactoryErrorPropagationTests(unittest.TestCase):
-    """_call_retry_factory：新式工厂收到 error，旧式无参工厂仍可调用。"""
+class RetryFactoryErrorPropagationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_factory_receives_last_error_once(self):
+        from upstreams.express_pipeline import _select_sdk_retry_target
+        for error in (None, _api_error(401), _api_error(403)):
+            factory = mock.AsyncMock(return_value=None)
+            result = await _select_sdk_retry_target(factory, error, object(), "model", None, set())
+            self.assertIsNone(result)
+            factory.assert_awaited_once_with(error=error)
 
-    def test_factory_receives_error_keyword(self):
-        seen = {}
-
-        def factory(error=None):
-            seen["error"] = error
-
-        err = _api_error(401)
-        chat_api  # noqa: B018 - 确认模块可导入
-        from upstreams.express_pipeline import _call_retry_factory
-        _call_retry_factory(factory, err)
-        self.assertIs(seen["error"], err)
-
-    def test_legacy_no_arg_factory_still_works(self):
-        # 测试桩常用的无参工厂不能因为新参数而 TypeError
-        from upstreams.express_pipeline import _call_retry_factory
-        self.assertIsNone(_call_retry_factory(lambda: None, _api_error(401)))
-        self.assertEqual(_call_retry_factory(lambda: "x", _api_error(401)), "x")
-
-    def test_var_keyword_factory_receives_error(self):
-        seen = {}
-
-        def factory(**kwargs):
-            seen.update(kwargs)
-
-        from upstreams.express_pipeline import _call_retry_factory
-        err = _api_error(403)
-        _call_retry_factory(factory, err)
-        self.assertIs(seen.get("error"), err)
-
-    def test_none_error_uses_plain_call(self):
-        seen = []
-
-        def factory(error=None):
-            seen.append(error)
-            return "ok"
-
-        from upstreams.express_pipeline import _call_retry_factory
-        self.assertEqual(_call_retry_factory(factory, None), "ok")
-        self.assertEqual(seen, [None])
+    async def test_factory_errors_and_cancellation_propagate_without_retry(self):
+        from upstreams.express_pipeline import _select_sdk_retry_target
+        for failure in (TypeError("inside factory"), asyncio.CancelledError()):
+            factory = mock.AsyncMock(side_effect=failure)
+            with self.assertRaises(type(failure)) as raised:
+                await _select_sdk_retry_target(factory, None, object(), "model", None, set())
+            self.assertIs(raised.exception, failure)
+            factory.assert_awaited_once_with(error=None)
 
 
 class SSEFrameKindTests(unittest.TestCase):
     """_sse_frame_kind：帧分类是跨通道兜底切换安全线的基础。"""
+
+    def test_keepalive_does_not_commit_a_pending_failure(self):
+        counts = channel_dispatch.StreamCounts()
+        counter = counts.failure = mock.Mock()
+        self.assertFalse(channel_dispatch._commit_pending_stream_error(": ping\n\n", counts, None))
+        counter.add_error.assert_not_called()
+        self.assertTrue(channel_dispatch._commit_pending_stream_error(_err_frame(502, "bad"), counts, None))
+        counts.commit_terminal()
+        counter.add_error.assert_called_once_with()
+
+    def test_terminal_proof_rejects_errors_and_unrecognized_frame_types(self):
+        for frame in (": ping\n\n", "data: [DONE]\n\n", 'data: {"choices":[]}\n\n'):
+            self.assertTrue(channel_dispatch._allows_terminal_proof(frame))
+            self.assertTrue(channel_dispatch._allows_terminal_proof(frame.encode()))
+        error = _err_frame(502, "bad")
+        for frame in (error, error.encode(), object()):
+            self.assertFalse(channel_dispatch._allows_terminal_proof(frame))
 
     def test_large_canonical_content_is_classified_without_copying_the_frame(self):
         text = "中😀" * 49152

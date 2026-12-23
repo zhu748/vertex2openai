@@ -92,11 +92,25 @@ class CredentialsRepository:
         with self._host.state_lock:
             return self._express_records(self._host.committed_state)
 
-    def _cookie_records(self, state: dict) -> list:
+    def cookie_records(self, state: dict) -> list:
         return [rec for item in self._cookie_items(state) if (rec := self._normalize_cookie_record(item))]
 
+    def proxy_accounts(self, state: dict) -> dict:
+        """Build the proxy editor's index from the supplied draft or committed state."""
+        return {account_ref(r): r for r in [*self._express_records(state), *self.cookie_records(state)]}
+
+    def migration_accounts(self, state: dict) -> tuple[list, list]:
+        """Normalize detached records, importing first-run defaults only during migration."""
+        keys = self._express_records(state)
+        if not keys and not state.get("express_keys_initialized"):
+            keys = self._clean_express_records(app_config.ENV_EXPRESS_KEYS)
+        cookies = self._clean_cookie_accounts(
+            self.cookie_records(state), reject_duplicates=isinstance(state.get("cookie_accounts"), list)
+        )
+        return keys, cookies
+
     def _snapshot_from(self, state: dict, kind: str) -> tuple[list, str]:
-        records = self._express_records(state) if kind == "keys" else self._cookie_records(state)
+        records = self._express_records(state) if kind == "keys" else self.cookie_records(state)
         revision_data = records
         if kind == "cookies":
             # Automatic rotation leaves metadata drafts valid; a manual edit increments the epoch.
@@ -247,7 +261,7 @@ class CredentialsRepository:
 
     def get_cookie_accounts(self, *, committed=True) -> list:
         with self._host.state_lock:
-            return self._cookie_records(self._host.committed_state if committed else self._host.live_state)
+            return self.cookie_records(self._host.committed_state if committed else self._host.live_state)
 
     def _enabled_cookie_by_id(self, state: dict, account_id: str) -> dict | None:
         if account_id:
@@ -291,7 +305,7 @@ class CredentialsRepository:
     def _store_cookie_accounts(self, clean: list, submitted=None) -> None:
         """Replace records and their revision together inside a write transaction."""
         state = self._host.live_state
-        reconcile_accounts(state, self._cookie_records(state), clean, submitted or [])
+        reconcile_accounts(state, self.cookie_records(state), clean, submitted or [])
         state["cookie_accounts"] = clean
         epoch = self._host.live_state.get("cookie_accounts_revision", 0)
         self._host.live_state["cookie_accounts_revision"] = (epoch if isinstance(epoch, int) else 0) + 1

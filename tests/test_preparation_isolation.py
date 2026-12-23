@@ -3,6 +3,7 @@
 import asyncio
 import threading
 import unittest
+import weakref
 from unittest import mock
 
 from admission import GenerationCapacityError
@@ -10,6 +11,21 @@ import media_tasks
 
 
 class PreparationIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_completed_job_releases_inputs_before_executor_discards_callback(self):
+        class Payload:
+            pass
+
+        # A worker may still own its callback after publishing the result.
+        executor = media_tasks._media_executor
+        with mock.patch.object(executor, "submit", wraps=executor.submit) as submit:
+            first, second = Payload(), Payload()
+            refs = weakref.ref(first), weakref.ref(second)
+            result = await media_tasks.run_media_task(lambda a, *, b: a is b, first, b=second)
+            del first, second
+            self.assertFalse(result)
+            submit.assert_called_once()
+            self.assertEqual([ref() for ref in refs], [None, None])
+
     async def test_full_executor_only_rejects_its_own_workload(self):
         for heavy in (False, True):
             with self.subTest(heavy=heavy):

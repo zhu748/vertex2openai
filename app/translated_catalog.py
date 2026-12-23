@@ -50,8 +50,8 @@ def exact_translated_root(models: Iterable[str], availability: CatalogAvailabili
 async def available_models() -> list[str]:
     """An unavailable catalog leaves Claude alias resolution on its existing defaults."""
     try:
-        return list(await get_express_models() or [])
-    except Exception:
+        return await get_express_models()
+    except (OSError, ValueError):
         return []
 
 

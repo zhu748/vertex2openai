@@ -71,8 +71,7 @@ class CookieErrorShapeTests(unittest.TestCase):
     def test_missing_cookie_returns_four_field_error(self):
         async def run():
             with mock.patch.object(cookie_proxy.credential_manager, "get_cookie_record",
-                                   return_value=None), \
-                    mock.patch.object(cookie_proxy, "_get_cookie_string", return_value=""):
+                                   return_value=None):
                 return await cookie_proxy.CookieProxyUpstream().chat_completions(
                     _request(), SimpleNamespace())
         response = asyncio.run(run())

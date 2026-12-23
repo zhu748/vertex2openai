@@ -1,5 +1,6 @@
 """Offline regressions for quiet streams, hot settings and tool/error contracts."""
 from settings_fixture import saved_settings
+from response_harness import cookie_record_patch, image_generation
 import asyncio
 from contextlib import asynccontextmanager
 import json
@@ -216,20 +217,20 @@ class SettingsTests(unittest.TestCase):
              mock.patch.object(config, "GOOGLE_PROJECT_ID", "env-project"), \
              mock.patch.object(cookie_proxy, "app_state", state), \
              mock.patch.object(express_endpoint, "app_state", state):
-            self.assertEqual(cookie_proxy._get_cookie_string(), "SAPISID=env-test")
-            self.assertEqual(cookie_proxy._get_project_id(), "env-project")
+            self.assertEqual(state.get_google_cookie(), "SAPISID=env-test")
+            self.assertEqual(state.get_project_id(), "env-project")
             state.set_google_cookie("SAPISID=console-test")
             state.set_project_id("console-project")
-            self.assertEqual(cookie_proxy._get_cookie_string(), "SAPISID=console-test")
-            self.assertEqual(cookie_proxy._get_project_id(), "console-project")
+            self.assertEqual(state.get_google_cookie(), "SAPISID=console-test")
+            self.assertEqual(state.get_project_id(), "console-project")
             path = express_endpoint.resolve_express_model_path(MODEL, {"express_location": "global"})
             self.assertIn("projects/console-project/", path)
             owned = express_endpoint.resolve_express_model_path(MODEL, {"express_location": "global"}, "key-project")
             self.assertIn("projects/key-project/", owned)
             state.set_google_cookie("")
             state.set_project_id("")
-            self.assertEqual(cookie_proxy._get_cookie_string(), "")
-            self.assertEqual(cookie_proxy._get_project_id(), "")
+            self.assertEqual(state.get_google_cookie(), "")
+            self.assertEqual(state.get_project_id(), "")
 
     def test_partial_model_patch_preserves_explicit_antitruncation_preference(self):
         state = self.state()
@@ -293,8 +294,7 @@ class CookieStreamTests(unittest.IsolatedAsyncioTestCase):
         for patch in (
             saved_settings(app_state, self.settings),
             mock.patch.object(app_state, "get_model_settings", side_effect=lambda m, base=None: (self.settings.copy() if base is None else dict(base))),
-            mock.patch.object(cookie_proxy, "_get_cookie_string", return_value="SAPISID=test"),
-            mock.patch.object(cookie_proxy, "_get_project_id", return_value="project"),
+            cookie_record_patch("project"),
             mock.patch.object(cookie_proxy, "build_headers"),
             mock.patch.object(cookie_delivery, "build_headers", return_value={"authorization": "test"}),
             mock.patch.object(cookie_delivery, "stats", self.stats),
@@ -449,8 +449,8 @@ class CookieStreamTests(unittest.IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(
                 200, json={"results": [{"data": {"candidates": [{"content": {"parts": [{"text": "partial"}]}}]}}]}))) as client:
             self.pool(client)
-            result = await cookie_delivery.collect_full_response(
-                "project", "gemini-3.1-flash-image", req(), "SAPISID=test", {}, 0, 0, 0, self.request)
+            result = await cookie_delivery.collect_image_response(
+                image_generation(req(), self.request, model="gemini-3.1-flash-image"))
         self.assertEqual(result["kind"], "error")
         self.assertEqual(result["code"], 502)
 
@@ -516,12 +516,10 @@ class SignatureTopologyTests(unittest.IsolatedAsyncioTestCase):
         for patch in (
             saved_settings(app_state, self.settings),
             mock.patch.object(app_state, "get_model_settings", side_effect=lambda m, base=None: (self.settings.copy() if base is None else dict(base))),
-            mock.patch.object(cookie_proxy, "_get_cookie_string", return_value="SAPISID=test"),
-            mock.patch.object(cookie_proxy, "_get_project_id", return_value="project"),
+            cookie_record_patch("project"),
             mock.patch.object(cookie_proxy, "build_headers"),
             mock.patch.object(cookie_delivery, "build_headers", return_value={"authorization": "test"}),
             mock.patch.object(cookie_delivery, "stats", self.stats),
-            mock.patch.object(cookie_proxy, "credential_manager"),
         ):
             patch.start()
             self.addCleanup(patch.stop)

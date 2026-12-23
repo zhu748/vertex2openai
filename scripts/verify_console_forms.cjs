@@ -61,6 +61,8 @@ async function main(beforeBootstrap){
    const results=cookies.filter(rec=>rec.enabled!==false&&(!body.id||rec.id===body.id)).map(rec=>({id:rec.id,label:rec.note,status:'unchanged',changed:[],detail:'无新令牌 <img src=x onerror="window.refreshInjected=true">'}));
    result={results,total:results.length,refreshed:0,unchanged:results.length,errors:0};
   }
+  else if(target.pathname==='/api/live')result={summary,active:[]};
+  else if(target.pathname==='/api/records')result={total:0,version:1,models:[],records:[]};
   else if(target.pathname==='/api/console/overview')result={total:3,success:1,error:1,retries:0,requests:summary,prompt_tokens:100,completion_tokens:200,uptime:50};
   else if(target.pathname==='/api/recent-metrics')result={sample_count:3,success:1,error:1,active:1,reply_samples:2,first_reply_p50_ms:100,first_reply_p95_ms:900,channels:{express:{success:1,error:1,active:1}}};
   else if(target.pathname==='/api/requests'){
@@ -99,6 +101,37 @@ async function main(beforeBootstrap){
   assert.equal(el('keys-list').querySelector('details').open,false);
   assert.equal(el('key-0').type,'password');
   check('Navigation, initial clean state, account masking/collapse, recent metrics');
+
+  // Recover without a new revision, and ignore stale results from a previous range.
+  const statsUrl = '/api/console/overview';
+  const statsReply = total => Response.json({total, success: total, models: []});
+  const notice = el('pollStatus');
+  transport = target => target.pathname === statsUrl ? new Response('', {status: 500}) : undefined;
+  await w.fetchStats();
+  assert.match(notice.textContent, /概览.*HTTP 500/);
+  transport = target => target.pathname === statsUrl ? new Response('{') : undefined;
+  await w.fetchStats();
+  assert.match(notice.textContent, /数据格式错误/);
+  transport = target => target.pathname === statsUrl ? statsReply(17) : undefined;
+  const totalNode = el('kpiTotal');
+  totalNode.id = 'temporarily-unavailable';
+  await w.fetchStats();
+  assert.match(notice.textContent, /页面更新失败/);
+  totalNode.id = 'kpiTotal';
+  await w.fetchStats();
+  assert.equal(totalNode.textContent, '17');
+  assert.equal(notice.textContent, '');
+  let resolveOld;
+  transport = target => target.pathname === statsUrl ? new Promise(resolve => { resolveOld = resolve; }) : undefined;
+  const previous = w.fetchStats();
+  transport = target => target.pathname === statsUrl ? statsReply(18) : undefined;
+  await w.fetchStats();
+  resolveOld(statsReply(12));
+  await previous;
+  assert.equal(totalNode.textContent, '18');
+  transport = null;
+  await w.fetchStats();
+  check('Overview recovers from HTTP, decoding and render failures and ignores older requests');
 
   assert.equal(el('proxy-input'),null);
   assert.equal(d.querySelector('.k-proxy,.c-proxy,.k-fallback,.c-fallback'),null);

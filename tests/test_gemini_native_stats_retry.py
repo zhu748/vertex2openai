@@ -240,8 +240,9 @@ class NativeStatsRetryTests(unittest.TestCase):
             with self.subTest(action=action):
                 self.requests.clear()
                 self.responder = lambda _: httpx.Response(503, headers={"retry-after": "45"}, json=payload)
-                with mock.patch("proxy_failover.get_effective_proxy_uris_for_account",
-                                return_value=["http://first.test", "http://second.test"]):
+                with mock.patch("runtime_state.get_effective_proxy_route_for_account",
+                                return_value=([{"uri": uri, "node_id": "", "version": ""}
+                                               for uri in ("http://first.test", "http://second.test")], None)):
                     response = self.post(action, headers={"x-goog-api-key": "client-key", "x-resumable": "0"})
                 self.assertEqual((response.status_code, response.json(), response.headers["retry-after"]),
                                  (503, payload, "45"))
@@ -773,7 +774,6 @@ class NativeResponseLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: upstream)) as client:
                     with mock.patch.object(native_passthrough, "get_retry_settings", return_value=(retries, 0, 0)), \
                          mock.patch.object(native_catalog, "resolve_upstream_model_path", return_value="gemini-test"), \
-                         mock.patch("proxy_failover.get_effective_proxy_uris_for_account", return_value=[""]), \
                          mock.patch.object(native_passthrough, "passthrough_client_pool", types.SimpleNamespace(get=lambda *args: client)):
                         task = asyncio.create_task(native_passthrough.passthrough_request(
                             request, "gemini-test", "streamGenerateContent", "alt=sse", b"{}"))

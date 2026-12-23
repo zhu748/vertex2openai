@@ -248,7 +248,7 @@
         <span>默认按顺序切换 · 首选 ${esc(preferred())}</span>
         <div class="pm-tools">${!state.order.includes('direct') ? button('append-direct', '添加直连步骤') : ''}${button('allocate', '随机固定分配')}</div>
       </div>
-      <p class="pm-muted">未指定节点的账号依次尝试所有启用节点，包括其他账号已绑定的节点。固定账号只使用指定节点。</p>
+      <p class="pm-muted">未指定节点的账号依次尝试所有启用节点，包括其他账号已绑定的节点。固定账号从绑定节点开始，运行时自动停用可能改变绑定。</p>
       ${poolHTML()}`;
     if (!standalone) {
       window.AP2A_THEMES?.renderHeroStages?.(
@@ -289,7 +289,7 @@
               })
               .join('')
           : '<div class="pm-empty"><h2>尚未添加代理</h2><p>代理池为空，未绑定的账号将直连。</p></div>'
-      }</div><p class="pm-muted">停用的节点仍可测速。默认分配会跳过该节点，固定绑定的账号暂停使用，重新启用后恢复。</p>`;
+      }</div><p class="pm-muted">手动停用会保留绑定并暂停相关账号，重新启用后恢复。自动停用会保存新的分配。手动固定转为随机固定，无可用节点时等待分配。随机固定转为跟随代理池。重新启用旧节点不会撤销自动改绑。停用的节点仍可测速。</p>`;
   }
 
   function show(title, content, action, confirmText = '保存') {

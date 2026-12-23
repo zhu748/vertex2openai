@@ -304,22 +304,22 @@ def _build_tool_config(tool_choice: Any, function_names: list[str]) -> Optional[
     return {"functionCallingConfig": config}
 
 
+def _text_parts(content: Any) -> list[str]:
+    if isinstance(content, str):
+        return [content]
+    parts = (normalize_content_part(part) for part in content or [])
+    return [part.get("text") or "" for part in parts if isinstance(part, dict) and part.get("type") == "text"]
+
+
 def _plain_text_of(content: Any) -> str:
-    """取消息的纯文本（用于把工具往返渲染成可读文本）。"""
     if content is None:
         return ""
-    if isinstance(content, str):
-        return content
-    out = []
-    for p in content or []:
-        p = normalize_content_part(p)
-        if isinstance(p, dict) and p.get("type") == "text":
-            out.append(p.get("text") or "")
+    out = _text_parts(content)
     if out:
         return "\n".join(out)
     try:
         return json.dumps(content, ensure_ascii=False)
-    except Exception:
+    except (TypeError, ValueError, RecursionError):
         return str(content)
 
 
@@ -394,6 +394,25 @@ def _merge_cookie_turns(contents: list[dict]) -> list[dict]:
     return merged
 
 
+def _tool_result_parts(content: Any, model: str, call_id: str, name: str | None,
+                       native: bool, error_content: bool | None) -> list[dict]:
+    """Preserve tool output media in both native and text fallback formats."""
+    output, media = tool_response_with_media(content, model, error_content=error_content)
+    media_parts = [
+        {"inlineData": {"mimeType": mime, "data": base64.b64encode(raw).decode("ascii"), "displayName": display}}
+        for raw, mime, display in media
+    ]
+    if native and name:
+        response = {"name": name, "response": output}
+        if media_parts:
+            response["parts"] = media_parts
+        if call_id:
+            response["id"] = call_id
+        return [{"functionResponse": response}]
+    body = tool_observation_json(output, media, error_content) or _plain_text_of(content)
+    return [{"text": f"[工具执行结果 · {name or 'tool'}]\n{body}"}, *media_parts]
+
+
 def _convert_messages_to_contents(messages: list, model_name: str = "", native_tools: bool = True, *,
                                   destination: bytes | None = None, literal_text: bool = False) -> tuple:
     """OpenAI messages → batchGraphql contents.
@@ -421,48 +440,15 @@ def _convert_messages_to_contents(messages: list, model_name: str = "", native_t
                     call_names[tc_id] = fn_name
                     call_names[replay_tool_call_id(tc_id, literal_ids)] = fn_name
 
-        # developer 与 system 同语义（OpenAI 新约定的最高优先级指令）：
-        # 统一收集进 system_parts，不降级为 user 轮混进对话。
         if role in ("system", "developer"):
-            if isinstance(content, str):
-                system_parts.append(content)
-            else:
-                for p in content or []:
-                    p = normalize_content_part(p)
-                    if isinstance(p, dict) and p.get("type") == "text":
-                        # or 兑底：text:null 的分段以原始 dict 留存，
-                        # get("text", "") 返回 None 会污染 system 文本拼接。
-                        system_parts.append(p.get("text") or "")
+            system_parts.extend(_text_parts(content))
             continue
-
-        # 旧版 functions 协议的结果消息是 role="function"（与 Express 通道的
-        # message_processing 保持同一兼容口径），漏掉会被当成 model 自述文本。
         if role in ("tool", "function"):
             call_id = replay_tool_call_id(msg.tool_call_id or "", literal_ids)
             name = msg.name or call_names.get(msg.tool_call_id or "") or call_names.get(call_id)
-            error_content = anthropic_tool_result_is_error(msg)
-            output, media = tool_response_with_media(content, model_name, error_content=error_content)
-            media_parts = [{"inlineData": {"mimeType": mime,
-                           "data": base64.b64encode(raw).decode("ascii"), "displayName": display}}
-                           for raw, mime, display in media]
-            if native_tools and name:
-                response = {"name": name, "response": output}
-                if media_parts:
-                    response["parts"] = media_parts
-                if call_id:
-                    response["id"] = call_id
-                contents.append(
-                    {
-                        "role": "user",
-                        "parts": [{"functionResponse": response}],
-                    }
-                )
-            else:
-                body = tool_observation_json(output, media, error_content) or _plain_text_of(content)
-                contents.append(
-                    {"role": "user", "parts": [{"text": f"[工具执行结果 · {name or 'tool'}]\n{body}"},
-                        *media_parts]}
-                )
+            parts = _tool_result_parts(content, model_name, call_id, name, native_tools,
+                                       anthropic_tool_result_is_error(msg))
+            contents.append({"role": "user", "parts": parts})
             continue
 
         tool_calls = getattr(msg, "tool_calls", None)

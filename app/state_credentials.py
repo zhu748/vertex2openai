@@ -30,6 +30,9 @@ class CredentialsMixin:
     def get_express_keys(self) -> list:
         return self._credentials.get_express_keys()
 
+    def proxy_accounts(self, state: dict) -> dict:
+        return self._credentials.proxy_accounts(state)
+
     def credential_snapshot(self, kind: str, *, committed=True) -> tuple[list, str]:
         return self._credentials.credential_snapshot(kind, committed=committed)
 

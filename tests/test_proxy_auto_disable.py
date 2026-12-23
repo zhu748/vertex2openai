@@ -2,9 +2,9 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import httpx
@@ -14,10 +14,10 @@ import proxy_failover
 import runtime_state
 from first_reply import FirstReplyTimeout
 from impersonate import open_upstream_client
-from proxy_failover import FailoverSDKClient, ProxyChain, is_node_disable_failure
+from proxy_failover import FailoverSDKClient, ProxyChain, classify_proxy_failure
 from proxy_pool import ProxyPool, account_ref
 from proxy_resolver import ProxyResolveError
-from response_validation import ToolStreamError
+from response_validation import AntiTruncationError, IncompleteResponseError, ToolStreamError
 from routes.proxy_api import Binding, EditNode, PoolSettings
 from upstreams import cookie_transport
 
@@ -282,6 +282,7 @@ def test_non_proxy_errors_and_suppressed_callers_never_disable(env):
 
     for err, status, hint, disable_status in [
         (FirstReplyTimeout("timeout", seconds=1.0), None, None, True),
+        (AntiTruncationError("truncated"), None, None, True),
         (ToolStreamError("bad tool"), None, None, True),
         (httpx.PoolTimeout("busy"), None, None, True),
         (httpx.ReadTimeout("slow model"), None, None, True),
@@ -293,8 +294,8 @@ def test_non_proxy_errors_and_suppressed_callers_never_disable(env):
         (None, 502, "5", True),
         (None, 502, None, False),
     ]:
-        should, _ = is_node_disable_failure(err, status=status, retry_after=hint, disable_on_status=disable_status)
-        assert not should, (err, status, hint, disable_status)
+        failure = classify_proxy_failure(err, status=status, retry_after=hint, disable_on_status=disable_status)
+        assert not failure.disable_reason, (err, status, hint, disable_status)
 
     # HTTP 503 still switches within a multi-candidate chain without disabling A.
     async def op_503(raw, resolved):
@@ -441,3 +442,122 @@ def test_express_key_proxy_validation_error_has_single_prefix(env, monkeypatch):
     finally:
         client.close()
         console_auth.revoke_session(token)
+
+
+def test_paused_cookie_is_neither_advertised_nor_reselected(env, monkeypatch):
+    from catalog_availability import CatalogAvailability
+    from models import OpenAIRequest
+    from upstreams import cookie_proxy
+
+    state, pool = env
+    state.set_channel_mode("web_proxy")
+    state.set_project_id("legacy")
+    monkeypatch.setattr("credential_manager.app_state", state)
+    monkeypatch.setattr(cookie_proxy, "app_state", state)
+    records = state.get_cookie_accounts()
+    a, _ = _add_nodes(pool, ["http://a.invalid:80", "http://b.invalid:80"])["order"]
+    _bind(pool, [account_ref(r) for r in records], "fixed", a)
+    model = "gemini-3.6-flash"
+    request = OpenAIRequest(model=model, messages=[])
+    keys = SimpleNamespace(get_total_keys=lambda: 0)
+
+    def toggle(enabled):
+        pool.change("edit", EditNode(revision=pool.snapshot()["revision"], enabled=enabled), a)
+        return CatalogAvailability.read(state, keys)
+
+    catalog = toggle(False)
+    result = cookie_proxy._cookie_credentials(request, None)
+    assert result.status_code == 401
+    assert not catalog.supports_translated(model)
+    assert not catalog.native_methods(model)
+
+    assert toggle(True).supports_translated(model)
+    record = cookie_proxy._cookie_credentials(request, None)
+    assert record["project_id"] == "proj"
+    assert record["id"] in {r["id"] for r in records}
+    assert ProxyChain(record).candidates == ("http://a.invalid:80",)
+
+
+def test_local_502_does_not_move_or_disable_a_node(env):
+    state, pool = env
+    a, _ = _add_nodes(pool, ["http://a.invalid:80", "http://b.invalid:80"])["order"]
+    record = state.get_express_keys()[0]
+    _bind(pool, [account_ref(record)], "fixed", a)
+    before = pool.snapshot()["revision"]
+    calls = []
+
+    async def invalid_content(raw, resolved):
+        calls.append(raw)
+        raise IncompleteResponseError("invalid SSE")
+
+    with pytest.raises(IncompleteResponseError):
+        asyncio.run(ProxyChain(record).run(invalid_content))
+    assert calls == ["http://a.invalid:80"]
+    state.reload()
+    assert pool.snapshot()["revision"] == before
+    assert _binding_of(state, record) == {"mode": "fixed", "node": a}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_cancel_during_failure_write_releases_acquired_response(env, monkeypatch, stream):
+    from proxy_failover import FailoverHTTPClient
+
+    state, pool = env
+    _add_nodes(pool, ["http://a.invalid:80", "http://b.invalid:80"])
+    chain = ProxyChain(state.get_express_keys()[0])
+    release = Event()
+    calls, closed = [], []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        started, closing, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        def write(*args):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5)
+
+        monkeypatch.setattr(proxy_failover, "_record_failure_for_target", write)
+
+        async def close():
+            closed.append(True)
+            closing.set()
+            await finish.wait()
+
+        async def get(*args):
+            calls.append(True)
+            return SimpleNamespace(status_code=502, headers={}, aclose=close)
+
+        @asynccontextmanager
+        async def opened():
+            try:
+                yield await get()
+            finally:
+                await close()
+
+        async def request():
+            if stream:
+                client = FailoverHTTPClient(chain, lambda *_: SimpleNamespace(stream=opened))
+                async with client.stream():
+                    pytest.fail("failed response must not be delivered")
+            else:
+                await chain.run(get)
+
+        task = asyncio.create_task(request())
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            task.cancel()
+            await asyncio.wait_for(closing.wait(), 2)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            finish.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2)
+            assert len(calls) == len(closed) == 1
+            assert chain.index == 0
+        finally:
+            release.set()
+            finish.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())

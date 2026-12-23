@@ -8,7 +8,8 @@ from fastapi.testclient import TestClient
 
 import config
 from channel_dispatch import cookie_upstream, express_upstream
-from console_history import history
+from console_history import history, token_counts
+from usage import map_usage
 from generation_policy import retry_settings_snapshot
 from main import app
 from metrics_store import MetricsStore
@@ -309,3 +310,12 @@ def test_console_retry_only_ends_an_eligible_local_backoff(monkeypatch):
         trace.end_connection()
         current_trace.reset(token)
         client.close()
+
+
+def test_native_and_translated_history_count_tool_prompts_once():
+    native = {"promptTokenCount": 10, "toolUsePromptTokenCount": 3, "cachedContentTokenCount": 6,
+              "thoughtsTokenCount": 4, "candidatesTokenCount": 8}
+    assert token_counts(native) == token_counts(map_usage(native)) == (13, 6, 4, 8)
+    assert token_counts({"toolUsePromptTokenCount": 3}) == (3, 0, 0, 0)
+    assert token_counts({"prompt_tokens": 13, "toolUsePromptTokenCount": 3}) == (13, 0, 0, 0)
+    assert token_counts({"input_tokens": 10, "cache_read_input_tokens": 3, "output_tokens": 7}) == (10, 3, 0, 7)

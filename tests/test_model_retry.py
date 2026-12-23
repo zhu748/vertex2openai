@@ -1,5 +1,6 @@
 """模型请求与重试边界回归：模拟 SDK、HTTP 和 Key 池，无外网调用。"""
 from settings_fixture import saved_settings
+from response_harness import image_generation
 import asyncio
 from contextlib import asynccontextmanager
 import json
@@ -173,11 +174,89 @@ class StreamRetryTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(retry_policy.is_retryable_exception(api_error(code, "quota model-429")))
 
     async def test_no_enabled_key_stops_retry_without_counting_unsent_attempts(self):
-        self.settings["retry_max"] = 5
-        factory = mock.AsyncMock(side_effect=api_error(429))
-        body = await self.stream(factory, retry_target_factory=lambda: None)
-        self.assertEqual(factory.await_count, 1)
-        self.assertIn('"code": 429', body)
+        for mode in ("json", "stream", "fake"):
+            with self.subTest(mode=mode):
+                self.settings.update(retry_max=5, fake_streaming=mode == "fake")
+                error = api_error(429)
+                generate = mock.AsyncMock(side_effect=error)
+                select = mock.AsyncMock(return_value=None)
+                models = SimpleNamespace(generate_content=generate, generate_content_stream=generate)
+                client = SimpleNamespace(aio=SimpleNamespace(models=models))
+                obj = api_helpers.OpenAIRequest(model="gemini-3.6-flash", messages=[], stream=mode != "json")
+                call = api_helpers.execute_gemini_call(
+                    client, obj.model, lambda _: [], {}, obj, retry_target_factory=select)
+                if obj.stream:
+                    response = await call
+                    body = "".join([chunk async for chunk in response.body_iterator])
+                    self.assertIn('"code": 429', body)
+                    self.assertEqual(body.count("[DONE]"), 1)
+                else:
+                    with self.assertRaises(type(error)) as raised:
+                        await call
+                    self.assertIs(raised.exception, error)
+                self.assertEqual(generate.await_count, 1)
+                select.assert_awaited_once_with(error=error)
+                self.assertEqual(self.stats.retry_counts, 0)
+
+    async def test_failed_key_preparation_spends_budget_but_does_not_count_a_send(self):
+        for mode in ("json", "stream", "fake"):
+            for limit in (1, 2):
+                with self.subTest(mode=mode, limit=limit):
+                    self.settings.update(retry_max=limit, fake_streaming=mode == "fake")
+                    before = self.stats.retry_counts
+                    obj = api_helpers.OpenAIRequest(model="gemini-3.6-flash", messages=[], stream=mode != "json")
+                    generate = mock.AsyncMock(side_effect=[api_error(429), text_response()])
+
+                    async def stream(**kwargs):
+                        response = await generate(**kwargs)
+
+                        async def chunks():
+                            yield response
+                        return chunks()
+
+                    models = SimpleNamespace(generate_content=generate, generate_content_stream=stream)
+                    client = SimpleNamespace(aio=SimpleNamespace(models=models))
+                    setup_error = httpx.ConnectError("temporary connection failure")
+                    select = mock.AsyncMock(side_effect=[setup_error, (client, obj.model, None)])
+                    call = api_helpers.execute_gemini_call(
+                        client, obj.model, lambda _: [], {}, obj, retry_target_factory=select)
+                    if obj.stream:
+                        result = await call
+                        body = "".join([frame async for frame in result.body_iterator])
+                        self.assertIn('"error"' if limit == 1 else "answer", body)
+                        self.assertEqual(body.count("[DONE]"), 1)
+                    elif limit == 1:
+                        with self.assertRaises(httpx.ConnectError) as raised:
+                            await call
+                        self.assertIs(raised.exception, setup_error)
+                    else:
+                        self.assertEqual((await call).status_code, 200)
+                    self.assertEqual(select.await_count, limit)
+                    self.assertEqual(generate.await_count, limit)
+                    self.assertEqual(self.stats.retry_counts - before, limit - 1)
+
+    async def test_closing_fake_stream_at_heartbeat_joins_inflight_call(self):
+        self.settings.update(fake_streaming=True, fake_streaming_interval=1)
+        started, finished = asyncio.Event(), asyncio.Event()
+
+        async def generate(**kwargs):
+            try:
+                started.set()
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                finished.set()
+
+        client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+        obj = api_helpers.OpenAIRequest(model="gemini-3.6-flash", messages=[], stream=True)
+        response = await api_helpers.execute_gemini_call(client, obj.model, lambda _: [], {}, obj)
+        frames = response.body_iterator
+        try:
+            self.assertEqual(await anext(frames), api_helpers.HEARTBEAT_FRAME)
+            await asyncio.wait_for(started.wait(), 2)
+        finally:
+            await frames.aclose()
+        self.assertTrue(finished.is_set())
         self.assertEqual(self.stats.retry_counts, 0)
 
     async def test_failed_stream_is_closed_before_backoff(self):
@@ -262,7 +341,7 @@ class StreamRetryTests(unittest.IsolatedAsyncioTestCase):
         token = current_trace.set(trace)
         generation = api_helpers.SDKGeneration(
             current_client=client, model_to_call=obj.model, gen_config_dict={}, request_obj=obj,
-            actual_prompt_for_call=[], is_auto_attempt=False, fastapi_request=None, prefill_text="",
+            actual_prompt_for_call=[], fastapi_request=None, prefill_text="",
             fallback_model=None, fallback_client_factory=None, retry_target_factory=None,
             text_transport=None, credential_describer=None,
         )
@@ -430,8 +509,8 @@ class CookieRetryTests(unittest.IsolatedAsyncioTestCase):
 
         for patch in (
             mock.patch.object(cookie_delivery, "stats", self.stats),
-            mock.patch.object(cookie_proxy, "_get_cookie_string", return_value="test-cookie"),
-            mock.patch.object(cookie_proxy, "_get_project_id", return_value="test-project"),
+            mock.patch.object(cookie_proxy.credential_manager, "get_cookie_record",
+                              return_value={"cookie": "test-cookie", "project_id": "test-project", "id": "test"}),
             mock.patch.object(cookie_proxy, "build_headers", return_value={"authorization": "test-auth"}),
             mock.patch.object(cookie_delivery, "build_headers", return_value={"authorization": "test-auth"}),
             mock.patch.object(cookie_delivery, "open_upstream_client", side_effect=open_client),
@@ -463,7 +542,7 @@ class CookieRetryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_image_collection_reports_exhausted_api_error(self):
         obj = api_helpers.OpenAIRequest(model="gemini-3.1-flash-image", messages=[])
-        result = await cookie_delivery.collect_full_response("p", obj.model, obj, "SAPISID=test", {}, 0, 0, 0, self.request)
+        result = await cookie_delivery.collect_image_response(image_generation(obj, self.request))
         self.assertEqual(result["kind"], "error")
         self.assertEqual(result["code"], 429)
 
@@ -474,9 +553,8 @@ class CookieRetryTests(unittest.IsolatedAsyncioTestCase):
         self.client.post = mock.AsyncMock(return_value=httpx.Response(401, text="unauthenticated"))
         record = object()
         with mock.patch.object(cookie_proxy.credential_manager, "record_cookie_auth_failure") as fail:
-            result = await cookie_delivery.collect_full_response(
-                "p", obj.model, obj, "SAPISID=test", {}, 0, 0, 0, self.request,
-                account_id="acct-1", record=record)
+            result = await cookie_delivery.collect_image_response(
+                image_generation(obj, self.request, account_id="acct-1", record=record))
         self.assertEqual(result["kind"], "error")
         self.assertEqual(result["code"], 401)
         fail.assert_called_once_with("acct-1", credential=record)
@@ -489,9 +567,8 @@ class CookieRetryTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(cookie_delivery, "extract_events",
                                return_value=[("error", {"message": "Request failed: permission denied for project"})]), \
              mock.patch.object(cookie_proxy.credential_manager, "record_cookie_auth_failure") as fail:
-            result = await cookie_delivery.collect_full_response(
-                "p", obj.model, obj, "SAPISID=test", {}, 0, 0, 0, self.request,
-                account_id="acct-2", record=record)
+            result = await cookie_delivery.collect_image_response(
+                image_generation(obj, self.request, account_id="acct-2", record=record))
         self.assertEqual(result["kind"], "error")
         self.assertEqual(result["code"], 403)
         fail.assert_called_once_with("acct-2", credential=record)
@@ -501,7 +578,7 @@ class CookieRetryTests(unittest.IsolatedAsyncioTestCase):
         obj = api_helpers.OpenAIRequest(model="gemini-3.1-flash-image", messages=[])
         self.client.post = mock.AsyncMock(return_value=httpx.Response(403, text="forbidden"))
         with mock.patch.object(cookie_proxy.credential_manager, "record_cookie_auth_failure") as fail:
-            result = await cookie_delivery.collect_full_response("p", obj.model, obj, "SAPISID=test", {}, 0, 0, 0, self.request)
+            result = await cookie_delivery.collect_image_response(image_generation(obj, self.request))
         self.assertEqual(result["kind"], "error")
         self.assertEqual(result["code"], 403)
         fail.assert_not_called()

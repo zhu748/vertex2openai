@@ -187,14 +187,17 @@ class TrueStreamSetupCancellation(SchemaRouteHarness):
             with self.subTest(first_reply=first_reply):
                 self.calls.clear()
                 self.chains.clear()
-                self.settings.update(request_timeout_seconds=10 if first_reply else .25,
+                # The total deadline includes cold SDK setup. Give it time to
+                # reach the pending read whose cancellation this case verifies.
+                self.settings.update(request_timeout_seconds=10 if first_reply else 1,
                                      first_reply_timeout_seconds=.25 if first_reply else 0)
                 self.source = source = BeforeFirstOutput(read_error=True, close_error=True)
                 peer = self.peer()
                 sender = asyncio.create_task(peer.run())
                 try:
-                    await asyncio.wait_for(source.closing.wait(), 3)
-                    self.assertTrue(source.reading.is_set())
+                    async with asyncio.timeout(3):
+                        await source.reading.wait()
+                        await source.closing.wait()
                     self.assertEqual((len(self.calls), generation_limiter.active), (1, 1))
                     source.release.set()
                     await asyncio.wait_for(asyncio.shield(sender), 2)

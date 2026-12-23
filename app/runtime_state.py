@@ -92,7 +92,8 @@ class AppState(ChannelModeMixin, CredentialsMixin, SettingsMixin, ModelOverrides
                 return None
             if "proxy_schema_version" in state:
                 raise ValueError("不支持的代理配置版本，未改动状态文件。")
-            draft, summary = migration_draft(state, self._credentials)
+            keys, cookies = self._credentials.migration_accounts(state)
+            draft, summary = migration_draft(state, keys, cookies)
             if preview:
                 return summary
             if state and os.path.isfile(STATE_FILE):

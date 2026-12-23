@@ -131,30 +131,29 @@ func (c config) dialTURN(ctx context.Context, peer *net.TCPAddr, tlsConfig *tls.
 	if err != nil {
 		return nil, err
 	}
-	stopData := context.AfterFunc(ctx, func() { data.Close() })
-	defer stopData()
-	// 绑定期 deadline 下限（2026-11 G-3，对齐匿名路径）：ctx 无 Deadline 时，
-	// 静默服务器会让 DialTCPWithConn 无限挂起；给 10 秒下限。
-	data.SetDeadline(minDeadline(ctx, 10*time.Second))
+	// The binding needs a finite deadline even when the caller has none.
+	// Join the cancellation callback before handing off the data connection.
+	releaseData, err := withTimeout(ctx, data)
+	if err != nil {
+		data.Close()
+		return nil, protocolError{"turn_setup_deadline_failed", err}
+	}
 	adapter := &turnDataConn{TCPConn: tcp, stream: data, binding: true}
 	bound, err := allocation.DialTCPWithConn(adapter, "tcp", peer)
-	if err != nil || ctx.Err() != nil {
+	releaseErr := releaseData()
+	if err != nil {
 		data.Close()
-		// 具体错误保留在受控格式里（2026-11 G-3）：诊断只打印 code 前缀，
-		// cause 经 Unwrap 供调用方排障，不再被统一错误码吞掉。
 		return nil, protocolError{"turn_connect_failed_check_peer_policy", err}
 	}
-	adapter.binding = false
-	data.SetDeadline(time.Time{})
-	// Cancel/success race: if the dial context fired while DialTCPWithConn
-	// was completing, the AfterFunc callbacks already closed control and
-	// data (stop reports false). Fail instead of handing the caller a dead
-	// connection that the cleanup path would close a second time.
-	if ctx.Err() != nil || !stop() || !stopData() {
-		success = false
+	if ctx.Err() != nil || !stop() {
 		data.Close()
 		return nil, errors.New("turn_dial_cancelled")
 	}
+	if releaseErr != nil {
+		data.Close()
+		return nil, protocolError{"turn_setup_deadline_failed", releaseErr}
+	}
+	adapter.binding = false
 	success = true
 	return &managedConn{Conn: bound, cleanup: func() {
 		allocation.Close()

@@ -5,7 +5,7 @@ import json
 import re
 from typing import Any
 
-from models import normalize_content_part
+from models import OpenAIRequest, normalize_content_part
 
 # CJK 字符集（公开导出）：粗估 1 字 ≈ 1 token；其余按 4 字符 ≈ 1 token。
 # 取 claude_protocol 与本模块旧定义的并集（部首/注音 + 假名 + 汉字 + 谚文 +
@@ -209,14 +209,9 @@ def merge_usage_metadata(previous: dict | None, metadata: Any) -> dict:
     return merged
 
 
-def wants_usage(request_obj: Any) -> bool:
-    """客户端是否通过 stream_options.include_usage 要求在流末尾附带用量（P1-8）。"""
-    opts = getattr(request_obj, "stream_options", None)
-    if opts is None and getattr(request_obj, "model_extra", None):
-        opts = request_obj.model_extra.get("stream_options")
-    if isinstance(opts, dict):
-        return bool(opts.get("include_usage"))
-    return False
+def wants_usage(request_obj: OpenAIRequest) -> bool:
+    """Whether to include the final SSE usage chunk."""
+    return bool(request_obj.stream_options and request_obj.stream_options.get("include_usage"))
 
 
 def make_usage_chunk(response_id: str, model: str, usage: dict, *, created: int) -> str:

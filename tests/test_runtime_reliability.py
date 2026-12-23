@@ -437,7 +437,6 @@ class ImageFetchTests(unittest.TestCase):
         client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(
             200, headers={"content-type": "image/png"}, stream=ImageStream())))
         with mock.patch.object(image_processing.httpx, "Client", return_value=client), \
-             mock.patch.object(image_processing, "_is_blocked_host", return_value=False), \
              mock.patch.object(image_processing, "_public_image_addresses", return_value=["93.184.216.34"]), \
              mock.patch.object(image_processing, "get_effective_proxy_urls", return_value=[]), \
              mock.patch.object(image_processing, "MAX_REMOTE_IMAGE_BYTES", 64 * 1024):

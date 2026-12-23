@@ -217,14 +217,6 @@ def _public_image_addresses(host: str) -> list[str]:
     return list(dict.fromkeys(str(address) for address in addresses))
 
 
-def _is_blocked_host(host: str) -> bool:
-    try:
-        _public_image_addresses(host)
-        return False
-    except (OSError, ValueError):
-        return True
-
-
 _image_clients = ImageClientPool(capacity=16)
 
 

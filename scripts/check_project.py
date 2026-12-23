@@ -65,11 +65,9 @@ def main() -> int:
             "app/first_reply.py", "app/streaming.py", "app/tool_stream.py",
             "app/message_processing.py", "app/usage.py",
             "--select", "ANN001,ANN201"]),
-        # QUA-P3-2 复杂度闸：max-complexity=40（R14 起零基线——四个超标
-        # 函数全部拆分完毕），只挡新增；后续目标 35（extract_events 40 /
-        # _claude_stream_response 37 待拆）。
-        _Check("复杂度闸（C901≤40）", ["-m", "ruff", "check", "app", "--select", "C901",
-                                "--config", "lint.mccabe.max-complexity=40"]),
+        # 为新增分支设置上限，拆分长函数后再逐步下调。
+        _Check("复杂度闸（C901≤35）", ["-m", "ruff", "check", "app", "--select", "C901",
+                                "--config", "lint.mccabe.max-complexity=35"]),
         _Check("工作流", [".github/scripts/check_workflows.py"]),
         _Check("模块边界", ["scripts/check_architecture.py"]),
         # QUA-P2-10：裸 print 只降不升（基线化存量 262 处，新代码用 logger.log）。

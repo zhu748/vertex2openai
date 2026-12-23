@@ -327,7 +327,7 @@ async def _validate_native_request(model_action: str, request: Request) -> Respo
         return _native_error(413, f"请求体超过 {MAX_NATIVE_BODY_BYTES // (1024 * 1024)}MiB 上限。")
     try:
         parsed = json.loads(raw_body)
-    except Exception:
+    except (ValueError, RecursionError):
         return _native_error(400, "请求体必须是 JSON 对象（Gemini 原生格式）。")
     if not isinstance(parsed, dict):
         return _native_error(400, "请求体必须是 JSON 对象（Gemini 原生格式）。")

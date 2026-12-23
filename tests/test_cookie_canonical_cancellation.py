@@ -54,8 +54,9 @@ class CanonicalCancellation(NativeSDKHarness):
         self.store.set_enabled(True)
         self.enterContext(patch.object(app_state, "failed_request_bodies", self.store))
         self.auth_failure = self.enterContext(patch.object(cookie_native.credential_manager, "record_cookie_auth_failure"))
-        self.enterContext(patch("proxy_failover.get_effective_proxy_uris_for_account",
-                                return_value=("http://first.invalid:80", "http://second.invalid:80")))
+        self.enterContext(patch("runtime_state.get_effective_proxy_route_for_account",
+                                return_value=([{"uri": uri, "node_id": "", "version": ""}
+                                               for uri in ("http://first.invalid:80", "http://second.invalid:80")], None)))
         self.calls = 0
 
         def wire(_):

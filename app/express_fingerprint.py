@@ -68,29 +68,13 @@ def _normalize_custom(raw: object) -> str:
     return str(raw or "").strip()
 
 
-def get_express_ua_profile() -> str:
-    """读取当前档案（热生效）。非法值回退到 SDK 默认行为。"""
-    try:
-        return _normalize_profile(app_state.get_setting("express_ua_profile", "sdk"))
-    except Exception:
-        return "sdk"
-
-
-def get_express_ua_custom() -> str:
-    try:
-        return _normalize_custom(app_state.get_setting("express_ua_custom", ""))
-    except Exception:
-        return ""
-
-
 def sdk_label_settings() -> tuple[str, str]:
-    """Use one committed label pair for the SDK pool signature and its HTTP options."""
+    """请求头与连接池签名使用同一次提交的配置，避免混用新旧档案。"""
     try:
         values = app_state.get_committed_settings("express_ua_profile", "express_ua_custom")
-        return _normalize_profile(values.get("express_ua_profile")), _normalize_custom(values.get("express_ua_custom"))
-    except Exception:
-        # Preserve the existing per-field fallback for damaged legacy state.
-        return get_express_ua_profile(), get_express_ua_custom()
+    except RuntimeError:
+        return "sdk", ""
+    return _normalize_profile(values.get("express_ua_profile")), _normalize_custom(values.get("express_ua_custom"))
 
 
 def _ensure_sdk_labels(ua: str) -> str:
@@ -112,7 +96,7 @@ def _ensure_sdk_labels(ua: str) -> str:
     return ua
 
 
-def _build_ua(profile: str, custom: str | None = None) -> str:
+def _build_ua(profile: str, custom: str = "") -> str:
     """按档案构造 UA 串（x-goog-api-client 与它同值，官方 SDK 本来就同值）。"""
     if profile == "node":
         # 仅供裸 REST 出站点的兼容标签；SDK 主通道不采用此覆盖。
@@ -122,10 +106,9 @@ def _build_ua(profile: str, custom: str | None = None) -> str:
         # command/<子命令> + gccl/<ver> 是 GCP 官方 CLI 的合法标签组合。
         return f"{sdk_label()} {python_label()} {_GCLOUD_LABEL} {_GCLOUD_COMMAND} {_GCCL_LABEL}"
     if profile == "custom":
-        raw = get_express_ua_custom() if custom is None else custom
-        if not raw:
+        if not custom:
             return f"{sdk_label()} {python_label()}"   # 空自定义 = 退回官方形态
-        ua = raw
+        ua = custom
         for token, real in (("{sdk}", sdk_label()), ("{python}", python_label()),
                             ("{node}", node_label())):
             ua = ua.replace(token, real)
@@ -136,7 +119,7 @@ def _build_ua(profile: str, custom: str | None = None) -> str:
 
 def build_sdk_channel_overrides(labels: tuple[str, str] | None = None) -> Dict[str, str]:
     """Leave SDK identity alone by default; custom labels preserve its version tags."""
-    profile, custom = labels if labels is not None else (get_express_ua_profile(), None)
+    profile, custom = labels if labels is not None else sdk_label_settings()
     if profile in ("sdk", "node"):
         return {}
     ua = _build_ua(profile, custom)
@@ -145,7 +128,7 @@ def build_sdk_channel_overrides(labels: tuple[str, str] | None = None) -> Dict[s
 
 def build_direct_headers(api_key: str = "") -> Dict[str, str]:
     """Build explicit HTTP labels for direct REST requests (not a TLS fingerprint)."""
-    ua = _build_ua(get_express_ua_profile())
+    ua = _build_ua(*sdk_label_settings())
     headers: Dict[str, str] = {"Content-Type": "application/json"}
     if api_key:
         headers["x-goog-api-key"] = api_key
@@ -156,12 +139,12 @@ def build_direct_headers(api_key: str = "") -> Dict[str, str]:
 
 def describe_current_profile() -> str:
     """启动横幅 / 排障日志用的一句话描述。"""
-    profile = get_express_ua_profile()
+    profile, custom = sdk_label_settings()
     if profile == "sdk":
         return "官方 Python SDK 原生形态（SDK 自动管理）"
     if profile == "node":
         return ("Node 兼容标签（仅裸出站点：透传/探测/模型配置）；"
                 "SDK 主通道保持纯 python 形态（避免 gl-node+gl-python 混合标签）")
-    if profile == "custom" and not get_express_ua_custom():
+    if profile == "custom" and not custom:
         return "自定义（当前为空 → 官方形态）"
-    return f"{profile} 兼容标签：{_build_ua(profile)}"
+    return f"{profile} 兼容标签：{_build_ua(profile, custom)}"

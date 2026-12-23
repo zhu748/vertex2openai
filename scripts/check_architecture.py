@@ -62,8 +62,7 @@ def _is_private(name):
 def private_imports(trees):
     """跨模块引用下划线私有名即封装泄漏：`from m import _x` 与 `m._x` 属性访问都算。
 
-    规则：被模块外（生产代码或测试）引用的顶层名一律去掉下划线；测试可以照常
-    patch 公开名。该闸基线为零，新增泄漏直接失败。
+    只检查 app 内的模块级导入与模块属性。测试替身和实例私有属性不在扫描范围内。
     """
     errors = []
     for module, tree in trees.items():

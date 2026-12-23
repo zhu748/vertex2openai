@@ -305,10 +305,7 @@ def _byte_limit(key: str, default: int) -> int:
 
 
 def _setting(key: str) -> Any:
-    try:
-        return generation_setting(app_state, key, app_config.DEFAULT_SETTINGS.get(key))
-    except Exception:
-        return app_config.DEFAULT_SETTINGS.get(key)
+    return generation_setting(app_state, key, app_config.DEFAULT_SETTINGS.get(key))
 
 
 def is_enabled() -> bool:

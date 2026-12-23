@@ -23,8 +23,7 @@ from cookie_auth import (  # noqa: E402
     DEFAULT_CLIENT_VERSION,
     STREAM_GENERATE_QUERY_SIGNATURE,
     get_authuser,
-    get_client_version,
-    get_stream_query_signature,
+    get_graphql_settings,
 )
 
 
@@ -122,16 +121,14 @@ class HotConfigTests(unittest.TestCase):
     def test_signature_defaults(self):
         with mock.patch("runtime_state.app_state.get_committed_settings", return_value={}), \
              mock.patch("runtime_state.app_state.get_setting", return_value=""):
-            self.assertEqual(get_stream_query_signature(), STREAM_GENERATE_QUERY_SIGNATURE)
-            self.assertEqual(get_client_version(), DEFAULT_CLIENT_VERSION)
+            self.assertEqual(get_graphql_settings(), (STREAM_GENERATE_QUERY_SIGNATURE, DEFAULT_CLIENT_VERSION))
             self.assertEqual(get_authuser(), "0")
 
     def test_signature_override_wins(self):
         with mock.patch("runtime_state.app_state.get_committed_settings", return_value={
             "cookie_query_signature": "NEW/SIGNATURE==", "cookie_client_version": "version-override",
         }), mock.patch("runtime_state.app_state.get_setting", return_value="1"):
-            self.assertEqual(get_stream_query_signature(), "NEW/SIGNATURE==")
-            self.assertEqual(get_client_version(), "version-override")
+            self.assertEqual(get_graphql_settings(), ("NEW/SIGNATURE==", "version-override"))
             self.assertEqual(get_authuser(), "1")
 
     def test_probe_body_uses_hot_signature(self):

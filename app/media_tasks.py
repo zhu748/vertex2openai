@@ -122,10 +122,16 @@ async def run_media_task(function, *args, heavy=True, **kwargs):
         raise
 
     def run():
-        check_media_budget()
-        result = function(*args, **kwargs)
-        check_media_budget()
-        return result
+        nonlocal function, args, kwargs
+        try:
+            check_media_budget()
+            result = function(*args, **kwargs)
+            check_media_budget()
+            return result
+        finally:
+            # The executor can retain this closure after the waiter resumes.
+            # Release large inputs before publishing the result.
+            del function, args, kwargs
 
     executor = _media_executor if heavy else _prep_executor
     try:

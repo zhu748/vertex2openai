@@ -70,16 +70,15 @@ from logger import log, stats
 from json_encoding import LargeJSONResponse
 from media_tasks import prompt_needs_media_pool, run_media_task
 from message_processing import create_gemini_prompt
-from proxy_failover import FailoverSDKClient, ProxyChain, ProxyResolveError
+from proxy_failover import ProxyChain, ProxyResolveError
 from proxy_resolver import ProxyUsage, current_proxy_usage
 from replay_event import ReplayEvent
 from client_pool import get_pooled_express_client
 from request_tracking import configure as track_configure
 from request_tracking import current_trace
 from response_validation import IncompleteResponseError
-from request_connection import BodyTooLargeError, ClientConnection
+from request_connection import ClientConnection
 from stream_cleanup import await_owned_close
-from request_ingress import IngressError
 from channel_dispatch import call_upstream
 from runtime_state import app_state
 from streaming import ByteBoundedQueue, SSE_NO_BUFFER_HEADERS, sse_frames
@@ -107,9 +106,7 @@ async def _parse_json_body(fastapi_request: Request, *, cache_decoded: bool = Tr
         # when Messages will discard parts of it during translation.
         body = (await fastapi_request.json() if cache_decoded
                 else json.loads(await fastapi_request.body()))
-    except (BodyTooLargeError, IngressError):
-        raise
-    except Exception:
+    except (ValueError, RecursionError):
         raise ClaudeRequestError("invalid JSON request body") from None
     if not isinstance(body, dict):
         raise ClaudeRequestError("request body must be a JSON object")
@@ -534,6 +531,7 @@ async def claude_messages(fastapi_request: Request, api_key: str = Depends(get_c
 # 方法约束：非 POST 访问 /v1/messages 系列端点 → 405 Anthropic 形状
 # ============================================================
 
+@router.api_route("/v1/messages/count_tokens", methods=["GET", "PUT", "DELETE", "PATCH", "OPTIONS"])
 @router.api_route("/v1/messages", methods=["GET", "PUT", "DELETE", "PATCH", "OPTIONS"])
 async def claude_messages_method_guard(fastapi_request: Request):
     """对齐 vertex-master 的方法检查：非 POST 一律 405 invalid_request_error。
@@ -541,11 +539,6 @@ async def claude_messages_method_guard(fastapi_request: Request):
     不挂鉴权依赖：405 语义与凭据无关（官方 API 同样未授权也回 405），
     且避免在方法错误的请求上多吐一条鉴权日志。
     """
-    return claude_error(405, "invalid_request_error", "method not allowed: use POST")
-
-
-@router.api_route("/v1/messages/count_tokens", methods=["GET", "PUT", "DELETE", "PATCH", "OPTIONS"])
-async def claude_count_tokens_method_guard(fastapi_request: Request):
     return claude_error(405, "invalid_request_error", "method not allowed: use POST")
 
 
@@ -626,29 +619,17 @@ async def _count_exact_input_tokens(request_obj, fastapi_request: Request,
         settings = app_state.get_model_settings(base_model)
         model_path = resolve_express_model_path(
             base_model, settings, key_project_id=str(record.get("project_id") or ""))
-        client_wrapper = await FailoverSDKClient(
-            ProxyChain(record).bind_to_generation(),
-            lambda raw, resolved: get_pooled_express_client(record["key"], raw),
-        ).prepare()
+        chain = ProxyChain(record).bind_to_generation()
         config = types.CountTokensConfig(
             system_instruction=system_instruction(request_obj) or None,
             tools=function_tools(request_obj) or None,
         )
 
-        async def call_count(sdk_client):
-            count_tokens_call = getattr(getattr(sdk_client, "aio", None), "models", None)
-            count_tokens_call = getattr(count_tokens_call, "count_tokens", None)
-            if not callable(count_tokens_call):
-                return None
-            return await count_tokens_call(model=model_path, contents=contents, config=config)
+        async def call_count(raw, _resolved):
+            client = get_pooled_express_client(record["key"], raw)
+            return await client.aio.models.count_tokens(model=model_path, contents=contents, config=config)
 
-        chain = getattr(client_wrapper, "chain", None)
-        if chain is not None:
-            response = await chain.run(lambda raw, _resolved: call_count(get_pooled_express_client(record["key"], raw)))
-        else:
-            response = await call_count(getattr(client_wrapper, "client", None))
-        if response is None:
-            return None
+        response = await chain.run(call_count)
         total = getattr(response, "total_tokens", None)
         if isinstance(total, bool) or not isinstance(total, int) or total < 0:
             return None

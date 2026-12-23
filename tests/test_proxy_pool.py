@@ -260,6 +260,7 @@ def test_redaction_auth_and_saved_probe(pool):
 def test_order_edit_enable_delete_and_no_implicit_direct(pool):
     client, state = pool
     first, second = add(client, 2)["order"]
+    change(client, text="direct", status=400)
     change(client, text="http://user:test-secret@proxy0.invalid:8888#same", status=400)
     link = change(client, method="PATCH", order=[first, second, "direct"])
     reorder = change(client, method="PATCH", order=[second, first, "direct"])

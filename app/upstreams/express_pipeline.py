@@ -7,13 +7,12 @@ wait_for_retry / timeout_seconds / track_configure 等）一律打到本模块�
 
 import asyncio
 import gc
-import inspect
 import json
 import time
 import uuid
-from contextlib import aclosing, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterator, List, Optional
 
 import config as app_config
 import model_capabilities as mc
@@ -177,24 +176,6 @@ def _failed_pin_key(model: str, pin_route_identity: Optional[Callable[[], object
     return model if pin_route_identity is None else (pin_route_identity(), model)
 
 
-def _call_retry_factory(factory: Callable, error: Optional[Exception]):
-    """调用重试目标工厂；兼容旧的无参工厂（测试桩等），仅在工厂声明接受 error 时传递。
-
-    坏凭证（鉴权/欠费）需要随错误一起交给工厂做隔离标记；用签名探测而非
-    try/except TypeError，避免把工厂内部的真实 TypeError 误当参数不匹配。
-    """
-    if error is not None:
-        try:
-            params = inspect.signature(factory).parameters
-        except (TypeError, ValueError):
-            params = {}
-        if "error" in params or any(
-            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-        ):
-            return factory(error=error)
-    return factory()
-
-
 def _warn_bad_credential(
     describer: Optional[Callable[[], str]], error: Exception, warned: set
 ) -> bool:
@@ -219,18 +200,18 @@ def _warn_bad_credential(
 
 def _response_has_giant_content(openai_response_dict: Optional[Dict[str, Any]]) -> bool:
     """响应任一 choice 的 content 超过巨帧阈值（4K 生图 base64）。"""
-    try:
-        for choice in (openai_response_dict or {}).get("choices") or []:
-            content = ((choice.get("message") or {}).get("content"))
-            if isinstance(content, str) and len(content) > GIANT_CONTENT_THRESHOLD:
-                return True
-    except Exception:
-        pass
+    for choice in (openai_response_dict or {}).get("choices") or []:
+        content = (choice.get("message") or {}).get("content")
+        if isinstance(content, str) and len(content) > GIANT_CONTENT_THRESHOLD:
+            return True
     return False
 
 
+RetryTargetFactory = Callable[..., Awaitable[tuple[Any, str, str | None] | None]]
+
+
 async def _select_sdk_retry_target(
-    retry_target_factory: Callable,
+    retry_target_factory: RetryTargetFactory,
     last_error: Optional[Exception],
     client: Any,
     model: str,
@@ -240,9 +221,7 @@ async def _select_sdk_retry_target(
     backup_locations: tuple[str, ...] = (),
 ) -> tuple[Any, str, str | None] | None:
     """Select another route and skip a pin that already failed for that credential."""
-    target = _call_retry_factory(retry_target_factory, last_error)
-    if inspect.isawaitable(target):
-        target = await target
+    target = await retry_target_factory(error=last_error)
     if target is None:
         return None
     new_client, new_model, new_fallback = target
@@ -254,20 +233,6 @@ async def _select_sdk_retry_target(
             lambda path: _failed_pin_key(path, pin_route_identity) in failed_pin_paths,
         )
     return new_client, new_model, new_fallback
-
-
-def _sdk_retry_allowed(error: Exception, request: Any, *, bad_credential: bool,
-                       attempt: int, max_retries: int) -> bool:
-    return (attempt < max_retries and (is_retryable_exception(error) or bad_credential)
-            and advisory_fits(exception_retry_after(error), request))
-
-
-def _sdk_retry_delay(error: Exception, backoff: float, attempt: int, jitter: float, *,
-                     bad_credential: bool) -> float | None:
-    """None means rotate a rejected credential without a delay advisory."""
-    if bad_credential and not advisory_headers(error):
-        return None
-    return exception_retry_delay(error, backoff, attempt, jitter, identity_rotates=False)
 
 
 def _sdk_stream_error_payload(e: Exception) -> str:
@@ -569,38 +534,67 @@ def _arg_stream_rejected(exc: Exception, gen_config_dict: Dict[str, Any]) -> boo
     )
 
 
-def _retry_wait_time(
-    exc: Exception,
-    *,
-    bad_credential: bool,
-    backoff_sec: float,
-    attempt: int,
-    jitter_sec: float,
-    attempt_started: float,
-) -> float:
-    """可重试失败的退避时长（0.0 = 坏凭证立即切换，对齐上游隔离语义）。"""
-    wait_time = _sdk_retry_delay(exc, backoff_sec, attempt, jitter_sec, bad_credential=bad_credential)
-    if wait_time is None:
-        print(
-            f"⚠️ [凭证隔离] 检测到坏凭证（{type(exc).__name__}），"
-            f"跳过退避等待，立即切换下一个 Express Key。"
-        )
-        return 0.0
-    code, _ = extract_upstream_error(exc)
-    elapsed = time.monotonic() - attempt_started
-    # 首回复超时等有完整中文说明的异常直接展示 message，与 429 重试
-    # 日志一致可读，不再只报英文类名。
-    detail = (
-        str(exc).rstrip("。")
-        if isinstance(exc, FirstReplyTimeout)
-        else type(exc).__name__
-    )
-    print(
-        f"⚠️ [自动重试] Agent Platform Express Mode 流式请求失败（HTTP {code}，"
-        f"{detail}，本次已等待 {elapsed:.1f} 秒）。"
-        f"第 {attempt + 1} 次退避重试，等待 {wait_time:.1f} 秒。"
-    )
-    return wait_time
+class _SDKRetries:
+    """One retry budget per generation. Local adaptations keep the current key."""
+
+    def __init__(self, generation: "SDKGeneration") -> None:
+        self.generation = generation
+        self.limit, self.backoff, self.jitter = get_retry_settings()
+        self.attempt = 0
+        self.pending: Exception | None = None
+        self.no_targets = False
+        self.delay: float | None = None
+
+    async def start(self) -> None:
+        # Select only after backoff and the caller's disconnect check.
+        if self.pending is not None:
+            # Preparing a new proxy can itself fail. Bound these attempts,
+            # but increment the dashboard only when a request can be sent.
+            self.attempt += 1
+            if not await self.generation.select_retry_target(self.pending):
+                self.no_targets = True
+                raise self.pending
+            self.pending = None
+            stats.add_retry()
+        upstream_attempt()
+
+    def schedule(self, error: Exception, *, stream: bool = False, committed: bool = False) -> bool:
+        """Plan the next attempt. A zero-second backoff still checks for disconnect."""
+        if self.no_targets:
+            return False
+        self.delay = None
+        gen = self.generation
+        if not committed:
+            if stream and _arg_stream_rejected(error, gen.gen_config_dict):
+                config = gen.gen_config_dict["tool_config"]["function_calling_config"]
+                config.pop("stream_function_call_arguments")
+                log.info("[工具参数流] 上游不支持增量参数流，退回完整参数。")
+                return True
+            if gen.retry_with_supported_thinking(error) or gen.retry_without_pin(error):
+                return True
+
+        bad_key = _warn_bad_credential(gen.credential_describer, error, gen.warned_credentials)
+        if committed or self.attempt >= self.limit or not (bad_key or is_retryable_exception(error)):
+            return False
+        if not advisory_fits(exception_retry_after(error), gen.fastapi_request):
+            return False
+
+        self.pending = error
+        if bad_key and not advisory_headers(error):
+            log.warn("[凭证隔离] 当前凭证不可用，立即切换下一个 Express Key。")
+            return True
+        delay = exception_retry_delay(error, self.backoff, self.attempt, self.jitter, identity_rotates=False)
+        detail = str(error).rstrip("。") if isinstance(error, FirstReplyTimeout) else type(error).__name__
+        log.warn(f"[自动重试] Express 请求失败（{detail}），第 {self.attempt + 1} 次重试前等待 {delay:.1f} 秒。")
+        self.delay = delay
+        return True
+
+
+def _sdk_error_frames(error: Exception, model: str) -> tuple[str, str]:
+    log.error(f"[Express] {model} 流式交付失败（{type(error).__name__}）。")
+    stats.add_error()
+    return f"data: {_sdk_stream_error_payload(error)}\n\n", DONE_FRAME
+
 
 @dataclass
 class _AttemptFrameState:
@@ -632,12 +626,11 @@ class SDKGeneration:
     gen_config_dict: Dict[str, Any]
     request_obj: OpenAIRequest
     actual_prompt_for_call: List[types.Content]
-    is_auto_attempt: bool
     fastapi_request: Any
     prefill_text: str
     fallback_model: Optional[str]
     fallback_client_factory: Optional[Callable[[], Any]]
-    retry_target_factory: Optional[Callable]
+    retry_target_factory: RetryTargetFactory | None
     text_transport: Optional[TextTransport]
     credential_describer: Optional[Callable[[], str]]
     signature_replay: Optional[SDKSignatureReplay] = None
@@ -759,196 +752,102 @@ class SDKGeneration:
         log.info("[上游思考] Express 拒绝当前思考配置，调整该请求后重试。")
         return True
 
+    async def _whole_call(self, route: _SDKAttempt) -> Any:
+        return await timed_call(
+            self.request_obj.model,
+            route.send(self.current_client, self.model_to_call, self.actual_prompt_for_call, self.gen_config_dict),
+            whole_call=True,
+        )
+
+    @asynccontextmanager
+    async def _background_call(self, route: _SDKAttempt) -> AsyncIterator[asyncio.Task]:
+        """A consumer can disconnect or close the iterator while paused at a heartbeat."""
+        task = asyncio.create_task(self._whole_call(route))
+        try:
+            yield task
+        finally:
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await task
+            elif not task.cancelled():
+                task.exception()
+
     async def _fake_stream_frames(self) -> AsyncIterator[str]:
-        log.info(
-            f"🌊 [假流式] 已开始调用 Gemini 模型 {self.model_to_call}，客户端请求模型名为 {self.request_obj.model}。"
-        )
-        fake_stream_started = time.monotonic()
-        warned_credentials: set = set()
-
-        # P1-6：不再使用 tenacity 的硬编码 20 次，改为与真流式/非流式一致的手写退避，
-        # 读取控制台的 retry_max / retry_backoff_seconds / retry_jitter_seconds
-        # （固定间隔 + 抖动，不随次数放大），并在等待期间检测客户端断开。
-        # 注：整取路径不参与首回复计时（2026-11 语义，见 first_reply.timed_call），
-        # 此处无需预读首回复窗口。
-        max_retries, backoff_sec, jitter_sec = get_retry_settings()
-
-        outer_keep_alive_interval = app_state.get_setting(
-            "fake_streaming_interval", app_config.FAKE_STREAMING_INTERVAL_SECONDS
-        )
-
-        api_call_task = None
-        raw_gemini_response = None
-        last_error = None
-        retry_pending = False
+        """Wait for a whole SDK response, keeping heartbeats on one clock across retries."""
+        started = time.monotonic()
+        retries = _SDKRetries(self)
+        interval = app_state.get_setting("fake_streaming_interval", app_config.FAKE_STREAMING_INTERVAL_SECONDS)
         heartbeat_due = 0.0
         route = _SDKAttempt(self.signature_replay)
-
         try:
-            attempt = 0
-            while attempt <= max_retries:
+            while True:
                 if await _request_disconnected(self.fastapi_request):
-                    print(
-                        f"ℹ️ [客户端断开] 假流式请求前检测到客户端已断开，停止调用模型 {self.model_to_call}。"
-                    )
                     return
-
-                if retry_pending:
-                    if self.retry_target_factory:
-                        target = await _select_sdk_retry_target(
-                            self.retry_target_factory, last_error, self.current_client, self.model_to_call,
-                            self.fallback_model, self.failed_pin_paths, self.pin_route_identity, self.backup_locations,
-                        )
-                        if target is None:
-                            raise last_error or RuntimeError("没有可用的 Express API Key。")
-                        self.current_client, self.model_to_call, self.fallback_model = target
-                    stats.add_retry()
-                    retry_pending = False
-
-                upstream_attempt()
-                api_call_task = asyncio.create_task(
-                    timed_call(
-                        self.request_obj.model,
-                        route.send(
-                            self.current_client, self.model_to_call, self.actual_prompt_for_call,
-                            self.gen_config_dict,
-                        ),
-                        # 整取（假流式）不参与首回复计时。
-                        whole_call=True,
-                    )
-                )
-
-                # 等待期间持续吐 keep-alive，避免前端因长时间无字节而超时
-                # （REQ-P3-7：改注释帧，与真流式同口径——data 帧会进续传缓冲
-                # 占用事件序号，断线重放时客户端收到大量空 delta；注释帧
-                # 由 pump_stream 过滤，不入库不占序号）
-                while not api_call_task.done():
-                    if outer_keep_alive_interval > 0 and time.monotonic() >= heartbeat_due:
-                        yield HEARTBEAT_FRAME
-                        heartbeat_due = time.monotonic() + outer_keep_alive_interval
-                    await asyncio.wait({api_call_task}, timeout=0.5)
-                    if await _request_disconnected(self.fastapi_request):
-                        print(
-                            "ℹ️ [客户端断开] 假流式等待期间客户端已断开，正在取消上游任务。"
-                        )
-                        api_call_task.cancel()
-                        return
-
                 try:
-                    raw_gemini_response = await api_call_task
-                    upstream_chunk()
+                    await retries.start()
+                    async with self._background_call(route) as task:
+                        while not task.done():
+                            if interval > 0 and time.monotonic() >= heartbeat_due:
+                                yield HEARTBEAT_FRAME
+                                heartbeat_due = time.monotonic() + interval
+                            await asyncio.wait({task}, timeout=0.5)
+                            if await _request_disconnected(self.fastapi_request):
+                                return
+                        response = await task
+                        upstream_chunk()
                     break
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e_call:
-                    last_error = e_call
-                    if self.retry_with_supported_thinking(e_call) or self.retry_without_pin(e_call):
+                except Exception as error:
+                    if not retries.schedule(error):
+                        raise
+                    if retries.delay is None:
                         continue
-                    # 坏凭证（鉴权失效/欠费）：告警 + 隔离 + 立即切换下一把 Key，
-                    # 同一把凭证重试只会得到相同结果（对齐上游坏凭证隔离体系）。
-                    bad_credential = _warn_bad_credential(
-                        self.credential_describer, e_call, warned_credentials
-                    )
-                    if _sdk_retry_allowed(e_call, self.fastapi_request, bad_credential=bad_credential,
-                                          attempt=attempt, max_retries=max_retries):
-                        wait_time = _sdk_retry_delay(e_call, backoff_sec, attempt, jitter_sec, bad_credential=bad_credential)
-                        if wait_time is None:
-                            print(
-                                f"⚠️ [凭证隔离] 假流式检测到坏凭证（{e_call.__class__.__name__}），跳过退避等待，立即切换下一个 Express Key。"
-                            )
-                        else:
-                            print(
-                                f"⚠️ [自动重试] 假流式上游繁忙（{e_call.__class__.__name__}），"
-                                f"第 {attempt + 1} 次退避重试，等待 {wait_time} 秒。"
-                            )
-                            # Yield heartbeat comments during the same wall-clock backoff.
-                            deadline = time.monotonic() + wait_time
-                            while (remaining := deadline - time.monotonic()) > 0 and not retry_expedited():
-                                await asyncio.sleep(min(0.5, remaining))
-                                if await _request_disconnected(self.fastapi_request):
-                                    print(
-                                        "ℹ️ [客户端断开] 假流式退避期间客户端已断开，停止重试。"
-                                    )
-                                    return
-                                if (outer_keep_alive_interval > 0 and time.monotonic() >= heartbeat_due
-                                        and not retry_expedited()):
-                                    yield HEARTBEAT_FRAME
-                                    heartbeat_due = time.monotonic() + outer_keep_alive_interval
-                        attempt += 1
-                        retry_pending = True
-                        continue
-                    raise
+                    deadline = time.monotonic() + retries.delay
+                    while (remaining := deadline - time.monotonic()) > 0 and not retry_expedited():
+                        await asyncio.sleep(min(0.5, remaining))
+                        if await _request_disconnected(self.fastapi_request):
+                            return
+                        if interval > 0 and time.monotonic() >= heartbeat_due and not retry_expedited():
+                            yield HEARTBEAT_FRAME
+                            heartbeat_due = time.monotonic() + interval
 
-            if raw_gemini_response is None:
-                raise last_error or ValueError("上游未返回任何响应（重试已耗尽）。")
-
-            # Give the converting iterator sole ownership of the SDK response.
-            # A local alias or the completed Task's result would retain the image
-            # even after conversion, for as long as the consumer stalls on SSE.
+            if response is None:
+                raise ValueError("上游未返回任何响应（重试已耗尽）。")
             frames = _fake_stream_response_frames(
-                raw_gemini_response,
-                self.request_obj,
-                prefill_text=self.prefill_text,
-                text_transport=self.text_transport,
-                fake_stream_started=fake_stream_started,
-                destination=route.destination,
+                response, self.request_obj, prefill_text=self.prefill_text, text_transport=self.text_transport,
+                fake_stream_started=started, destination=route.destination,
             )
-            raw_gemini_response = None
-            api_call_task = None
+            # Only the frame producer should retain the (possibly large) result.
+            del response, task
             async with aclosing(frames):
                 async for frame in frames:
                     yield frame
-
         except asyncio.CancelledError:
-            log.info(
-                f"ℹ️ [取消归因] {await _cancel_attribution(self.fastapi_request)}，"
-                f"假流式生成器正在清理模型 {self.request_obj.model} 的后台任务。"
-            )
-            # api_call_task 在循环前已无条件初始化为 None；真正完备的清理在
-            # finally（cancel + await），这里只做断连路径的快速取消。
-            if api_call_task is not None and not api_call_task.done():
-                api_call_task.cancel()
+            log.info(f"[取消归因] {await _cancel_attribution(self.fastapi_request)}，假流式任务已清理。")
             raise
-        except Exception as e_outer_gemini:
-            err_msg_detail = f"Gemini 假流式生成器异常（模型：{self.request_obj.model}）：{type(e_outer_gemini).__name__} - {str(e_outer_gemini)}"
-            print(
-                f"❌ [API 错误响应] 假流发生器运行崩溃 (Model: {self.request_obj.model})。错误详情: {err_msg_detail}"
-            )
-            json_payload_error = _sdk_stream_error_payload(e_outer_gemini)
-            if not self.is_auto_attempt:
-                # 流式响应已是 200，中间件按状态码计不到这次失败，这里补记
-                # （auto 模式抛给外层通道接管，由外层统一计数，避免双计）
-                stats.add_error()
-                yield f"data: {json_payload_error}\n\n"
-                yield "data: [DONE]\n\n"
-            if self.is_auto_attempt:
-                raise
+        except Exception as error:
+            for frame in _sdk_error_frames(error, self.request_obj.model):
+                yield frame
+
+    @asynccontextmanager
+    async def _stream_source(self, route: _SDKAttempt, guard: FirstReplyGuard) -> AsyncIterator[Any]:
+        """Both the pooled SDK stream and the failover iterator own an asynchronous close."""
+        source = await guard.wait(route.send(
+            self.current_client, self.model_to_call, self.actual_prompt_for_call,
+            self.gen_config_dict, stream=True,
+        ))
+        try:
+            yield source
         finally:
-            if api_call_task is not None and not api_call_task.done():
-                api_call_task.cancel()
-                with suppress(asyncio.CancelledError, Exception):
-                    await api_call_task
-            elif api_call_task is not None and not api_call_task.cancelled():
-                # A peer can leave while the heartbeat is parked and the SDK call
-                # has already failed. Observe the abandoned result without yielding.
-                api_call_task.exception()
+            # Finish cleanup before backoff, even when the caller closes at a yield.
+            with suppress(Exception):
+                await source.aclose()
 
     async def stream_frames(self) -> AsyncIterator[str]:
-        """Express 真流式交付的编排壳（QUA-P1-1 拆分后只负责重试与错误分类）。
-
-        单次尝试的帧发射在 _emit_attempt_frames（计量经 _StreamMeters）；
-        本层保留：断连检测、换 Key 重选、参数流降级 / 钉定路径回退 /
-        坏凭证立即切换 / 可重试退避、以及已输出内容后的显式错误收尾。
-        """
-        # 路径兜底和换 Key 都更新本次请求持有的模型与客户端。
-        max_retries, backoff_sec, jitter_sec = get_retry_settings()
+        """Only failures before the first upstream frame may replay a stream."""
+        retries = _SDKRetries(self)
         fr_seconds = timeout_seconds(self.request_obj.model)
-        # 是否已向客户端输出过内容：跨尝试不变量（半截答案绝不重发）。
-        # 编排壳按「是否有任何帧经过本生成器」判定，比旧实现（首个真实
-        # 输出帧后置位）略保守一拍，只影响亚毫秒窗口内的重试决策，方向
-        # 更安全（宁可不重试，不可重复输出）。
-        has_yielded = False
-        stream_started = time.monotonic()  # 完成日志耗时统计（对齐上游）
+        stream_started = time.monotonic()
         thinking = self.gen_config_dict.get("thinking_config") or {}
         log.info(
             f"🌊 [流式模式] {self.request_obj.model}：真流式，"
@@ -956,144 +855,46 @@ class SDKGeneration:
             f"回传思考={thinking.get('include_thoughts', '默认')}，"
             f"输出上限={self.gen_config_dict.get('max_output_tokens', '上游默认')}。"
         )
-        # 立即吐一个 SSE 心跳，尽快建立连接（429 重试期间也保活，防前端超时中断）
-        yield ": keep-alive\n\n"
-        # 总尝试次数 = retry_max + 1，retry_max=0 时仍会请求一次
-        attempt = 0
-        retry_pending = False
-        last_error = None
-        while attempt <= max_retries:
-            # 客户端断开则停止重试，避免无谓的上游调用
-            if await _request_disconnected(self.fastapi_request):
-                print(
-                    f"ℹ️ [客户端断开] 真流式请求前检测到客户端已断开，停止调用模型 {self.model_to_call}。"
-                )
-                return
-            stream_gen_obj = None
-            target_unavailable = False
-            attempt_started = time.monotonic()
-            try:
-                if retry_pending:
-                    if not await self.select_retry_target(last_error):
-                        target_unavailable = True
-                        raise last_error or RuntimeError("没有可用的 Express API Key。")
-                    stats.add_retry()
-                    retry_pending = False
-                upstream_attempt()
-                first_reply = FirstReplyGuard(
-                    self.request_obj.model, seconds=fr_seconds
-                )
-                route = _SDKAttempt(self.signature_replay)
-                stream_gen_obj = await first_reply.wait(
-                    route.send(
-                        self.current_client, self.model_to_call, self.actual_prompt_for_call,
-                        self.gen_config_dict, stream=True,
-                    )
-                )
-                async for frame in self._emit_attempt_frames(
-                    first_reply, stream_gen_obj, attempt, attempt_started,
-                    stream_started, route=route,
-                ):
-                    has_yielded = True
-                    try:
-                        yield frame
-                    finally:
-                        del frame
-                return
-
-            except asyncio.CancelledError:
-                log.info(
-                    f"ℹ️ [取消归因] {await _cancel_attribution(self.fastapi_request)}，"
-                    f"真流式请求模型 {self.model_to_call} 已安全终止。"
-                )
-                raise
-            except Exception as e_stream_call:
-                last_error = e_stream_call
-                close = getattr(stream_gen_obj, "aclose", None)
-                if close:
-                    with suppress(Exception):
-                        await close()
-                stream_gen_obj = None
-                # 坏凭证（鉴权失效/欠费）：告警 + 隔离 + 立即切换下一把 Key
-                bad_credential = _warn_bad_credential(
-                    self.credential_describer, e_stream_call, self.warned_credentials
-                )
-
-                # Older endpoints can reject the preview argument-stream
-                # field. Remove only that field, once, before any output.
-                if (
-                    not has_yielded
-                    and _arg_stream_rejected(e_stream_call, self.gen_config_dict)
-                ):
-                    fcc = self.gen_config_dict["tool_config"][
-                        "function_calling_config"
-                    ]
-                    fcc.pop("stream_function_call_arguments", None)
-                    print("↩️ [工具参数流] 上游不支持增量参数流，退回完整参数；首回复超时仍按配置执行。")
-                    continue
-
-                # location 钉定路径不对 → 退回裸模型名再试一次（仅在还没输出内容时）。
-                # REQ-P1-1：记录失败路径；重选到同一把 Key 时 select_retry_target
-                # 会直接用裸模型名，不会再次走到这里。
-                if not has_yielded and (self.retry_with_supported_thinking(e_stream_call)
-                                        or self.retry_without_pin(e_stream_call)):
-                    continue
-
-                # 关键修复：只有在“尚未向客户端输出任何内容”时才重试；
-                # 否则重试会导致整段答案重复输出（前半段 + 完整重发）。
-                # 坏凭证同样必须未输出内容才允许切换（半截答案绝不重发）。
-                if (
-                    not has_yielded
-                    and not target_unavailable
-                    and _sdk_retry_allowed(e_stream_call, self.fastapi_request, bad_credential=bad_credential,
-                                           attempt=attempt, max_retries=max_retries)
-                ):
-                    wait_time = _retry_wait_time(
-                        e_stream_call,
-                        bad_credential=bad_credential,
-                        backoff_sec=backoff_sec,
-                        attempt=attempt,
-                        jitter_sec=jitter_sec,
-                        attempt_started=attempt_started,
-                    )
-                    retry_at = time.monotonic() + wait_time
+        yield HEARTBEAT_FRAME
+        committed = False
+        try:
+            while True:
+                if await _request_disconnected(self.fastapi_request):
+                    return
+                attempt_started = time.monotonic()
+                try:
+                    await retries.start()
+                    guard = FirstReplyGuard(self.request_obj.model, seconds=fr_seconds)
+                    route = _SDKAttempt(self.signature_replay)
+                    async with self._stream_source(route, guard) as source:
+                        async for frame in self._emit_attempt_frames(
+                            guard, source, retries.attempt, attempt_started, stream_started, route=route,
+                        ):
+                            committed = True
+                            try:
+                                yield frame
+                            finally:
+                                del frame
+                    return
+                except Exception as error:
+                    if not retries.schedule(error, stream=True, committed=committed):
+                        raise
+                    if retries.delay is None:
+                        continue
+                    retry_at = time.monotonic() + retries.delay
                     if await _request_disconnected(self.fastapi_request):
-                        print(
-                            f"ℹ️ [客户端断开] 重试前检测到客户端已断开，停止调用模型 {self.model_to_call}。"
-                        )
                         return
-                    # Downstream backpressure while yielding a heartbeat spends
-                    # the same wall-clock backoff; never sleep the interval twice.
                     while (remaining := retry_at - time.monotonic()) > 0 and not retry_expedited():
                         if not await wait_for_retry(self.fastapi_request, min(3.0, remaining)):
-                            print(
-                                f"ℹ️ [客户端断开] 重试等待期间检测到客户端已断开，停止调用模型 {self.model_to_call}。"
-                            )
                             return
                         if time.monotonic() < retry_at and not retry_expedited():
                             yield HEARTBEAT_FRAME
-                    attempt += 1
-                    retry_pending = True
-                    continue
-
-                err_msg_detail_stream = f"Gemini 流式请求异常（模型：{self.model_to_call}）：{type(e_stream_call).__name__} - {str(e_stream_call)}"
-                print(
-                    f"❌ [API 错误响应] 流式连接异常中断 (Model: {self.model_to_call})。错误详情: {err_msg_detail_stream}"
-                )
-                if self.is_auto_attempt:
-                    raise e_stream_call
-                # 流式响应已是 200，中间件按状态码计不到这次失败，
-                # 这里补记（auto 模式抛给外层通道接管，由外层计数）
-                stats.add_error()
-                # 已有内容时不重试，但必须告知失败，不能把半截答案伪装成正常结束。
-                yield f"data: {_sdk_stream_error_payload(e_stream_call)}\n\n"
-                yield "data: [DONE]\n\n"
-                return
-            finally:
-                close = getattr(stream_gen_obj, "aclose", None)
-                if close:
-                    with suppress(Exception):
-                        await close()
+        except asyncio.CancelledError:
+            log.info(f"[取消归因] {await _cancel_attribution(self.fastapi_request)}，真流式请求已终止。")
+            raise
+        except Exception as error:
+            for frame in _sdk_error_frames(error, self.model_to_call):
+                yield frame
 
     async def _drain_tag_stop_usage(
         self, source_iter: Any, text_decoder: Any, meters: _StreamMeters,
@@ -1130,25 +931,14 @@ class SDKGeneration:
         if final_usage is not None:
             meters.note_usage(final_usage)
 
-    async def _emit_attempt_frames(
-        self, first_reply: FirstReplyGuard, stream_gen_obj: Any, attempt: int, attempt_started: float,
-        stream_started: float, *, route: _SDKAttempt,
-    ) -> AsyncIterator[str]:
-        """单次尝试的帧发射（QUA-P1-1 拆分自 stream_frames）。
-
-        逐尝试装配（工具索引 / 参数流合并器 / 去重器 / 预填充先行帧 /
-        元数据暂存门）在此重建；计量经 _StreamMeters；正常路径以 usage
-        块 + [DONE] 收尾；异常原样抛给编排壳做错误分类与重试决策。
-        """
-        # 预填充智能兼容：把预填充文本作为回复开头先发出（仅一次）；
-        # 按真实候选 index 独立裁剪模型可能复述的前缀，重试时重建。
-        # 每次 attempt 都重置 tool_calls 序号（重试会重发整轮）
+    def _new_frame_state(self) -> _AttemptFrameState:
+        """Each attempt owns a fresh tool index, decoder and per-choice prefix state."""
         stream_args_on = bool(
             self.gen_config_dict.get("tool_config", {})
             .get("function_calling_config", {})
             .get("stream_function_call_arguments")
         )
-        st = _AttemptFrameState(
+        return _AttemptFrameState(
             meters=_StreamMeters(),
             tool_indexer=ToolCallIndexer(
                 keep_unsigned_parts=self.text_transport is None
@@ -1166,8 +956,14 @@ class SDKGeneration:
                 if self.prefill_text else None
             ),
         )
+
+    async def _emit_attempt_frames(
+        self, first_reply: FirstReplyGuard, stream_gen_obj: Any, attempt: int, attempt_started: float,
+        stream_started: float, *, route: _SDKAttempt,
+    ) -> AsyncIterator[str]:
+        """Stream one attempt. Only the caller decides whether it is safe to retry."""
+        st = self._new_frame_state()
         meters, text_decoder, tool_assembler = st.meters, st.text_decoder, st.tool_assembler
-        prefills, pending_metadata = st.prefills, st.pending_metadata
         trace = current_trace.get()
         capture_fragments = trace is not None and app_state.get_setting("request_diagnostics", True)
         pending_calls = 0
@@ -1254,6 +1050,15 @@ class SDKGeneration:
                 await self._drain_tag_stop_usage(source_iter, text_decoder, meters)
                 break
 
+        for frame in self._finish_attempt_frames(st, route, stream_started):
+            yield frame
+
+    def _finish_attempt_frames(
+        self, st: _AttemptFrameState, route: _SDKAttempt, stream_started: float,
+    ) -> Iterator[str]:
+        """Validate the terminal before publishing deferred metadata, usage and origins."""
+        meters, text_decoder, tool_assembler = st.meters, st.text_decoder, st.tool_assembler
+        prefills = st.prefills
         if tool_assembler:
             tool_assembler.validate_end()
         if text_decoder:
@@ -1300,14 +1105,9 @@ class SDKGeneration:
                 f"结束原因={reasons}；请检查思考档位和输出 token 上限。"
             )
         stats.add_tokens(meters.final_p_tk, meters.final_c_tk)
-        # REQ-P2-1（2026-11 收敛）：content_filter 等空响应路径首回复从未
-        # 就绪，pending_metadata 里攒的思考签名/元数据帧此前随流结束静默
-        # 丢弃——Gemini 3.x 多轮工具对话强校验签名，丢签名会让下一轮
-        # 请求直接 400。与首回复分支同口径：先按原顺序冲刷暂存元数据，
-        # 再下发延迟的结束帧（此处不补发预填充先行帧：其后没有真实
-        # 正文跟随，正常流此 drain 恒为空，见 first_reply.iterate 的
-        # ready 先于 yield 置位语义）。
-        for metadata in pending_metadata.drain():
+        # A content-filter terminal may leave signed metadata buffered. Preserve
+        # its original position before deferred finish events even without text.
+        for metadata in st.pending_metadata.drain():
             yield f"data: {metadata}\n\n"
         for payload in meters.deferred_finishes:
             yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
@@ -1336,8 +1136,6 @@ class SDKGeneration:
         log.info(
             f"✅ [Express] {self.request_obj.model} | 流式传输顺利完毕 | 耗时 {time.monotonic() - stream_started:.1f}s"
         )
-        return
-
 
     def _emit_candidate_frames(
         self, st: "_AttemptFrameState", chunk_item_call: Any, ci: int, *, attempt: int,
@@ -1470,108 +1268,33 @@ class SDKGeneration:
             max_output_tokens=self.gen_config_dict.get("max_output_tokens"),
         )
         # 手动退避重试循环（替代 tenacity），以便在每次重试前检测客户端断开
-        max_retries, backoff_sec, jitter_sec = get_retry_settings()
-        response_obj_call = None
-        # 总尝试次数 = retry_max + 1，retry_max=0 时仍会请求一次
-        attempt = 0
-        retry_pending = False
-        last_error = None
+        retries = _SDKRetries(self)
         route = _SDKAttempt(self.signature_replay)
-        while attempt <= max_retries:
-            if await _request_disconnected(self.fastapi_request):
-                print(
-                    f"ℹ️ [客户端断开] 非流式请求前检测到客户端已断开，停止调用模型 {self.model_to_call}。"
-                )
-                return JSONResponse(
-                    status_code=499,
-                    content=create_openai_error_response(
-                        499, "客户端已断开连接，请求已取消。", "client_closed_request"
-                    ),
-                )
-            target_unavailable = False
+        while not await _request_disconnected(self.fastapi_request):
             try:
-                if retry_pending:
-                    if not await self.select_retry_target(last_error):
-                        target_unavailable = True
-                        raise last_error or RuntimeError("没有可用的 Express API Key。")
-                    stats.add_retry()
-                    retry_pending = False
-                upstream_attempt()
-                response_obj_call = await timed_call(
-                    self.request_obj.model,
-                    route.send(
-                        self.current_client, self.model_to_call, self.actual_prompt_for_call,
-                        self.gen_config_dict,
-                    ),
-                    # 整取（非流式）不参与首回复计时。
-                    whole_call=True,
-                )
+                await retries.start()
+                response = await self._whole_call(route)
                 upstream_chunk()
-                break
             except asyncio.CancelledError:
-                log.info(
-                    f"ℹ️ [取消归因] {await _cancel_attribution(self.fastapi_request)}，"
-                    f"非流式请求模型 {self.model_to_call} 已安全终止。"
-                )
+                log.info(f"[取消归因] {await _cancel_attribution(self.fastapi_request)}，非流式请求已终止。")
                 raise
-            except SchemaValidationError as exc:
+            except SchemaValidationError as error:
                 return JSONResponse(status_code=400, content=create_openai_error_response(
-                    400, str(exc), "invalid_request_error"))
-            except Exception as e_call:
-                last_error = e_call
-                if self.retry_with_supported_thinking(e_call) or self.retry_without_pin(e_call):
-                    continue
-                # 坏凭证（鉴权失效/欠费）：告警 + 隔离 + 立即切换下一把 Key
-                bad_credential = _warn_bad_credential(
-                    self.credential_describer, e_call, self.warned_credentials
-                )
-                if (
-                    not target_unavailable
-                    and _sdk_retry_allowed(e_call, self.fastapi_request, bad_credential=bad_credential,
-                                           attempt=attempt, max_retries=max_retries)
-                ):
-                    wait_time = _sdk_retry_delay(e_call, backoff_sec, attempt, jitter_sec, bad_credential=bad_credential)
-                    if wait_time is None:
-                        print(
-                            f"⚠️ [凭证隔离] 非流式检测到坏凭证（{e_call.__class__.__name__}），"
-                            f"跳过退避等待，立即切换下一个 Express Key。"
-                        )
-                    else:
-                        detail = (
-                            str(e_call).rstrip("。")
-                            if isinstance(e_call, FirstReplyTimeout)
-                            else e_call.__class__.__name__
-                        )
-                        print(
-                            f"⚠️ [自动重试] 上游繁忙或触发配额限制（{detail}）。第 {attempt + 1} 次退避重试，等待 {wait_time} 秒。"
-                        )
-                        if not await wait_for_retry(self.fastapi_request, wait_time):
-                            return JSONResponse(
-                                status_code=499,
-                                content=create_openai_error_response(
-                                    499,
-                                    "客户端已断开连接，请求已取消。",
-                                    "client_closed_request",
-                                ),
-                            )
-                    attempt += 1
-                    retry_pending = True
-                    continue
-                raise
+                    400, str(error), "invalid_request_error"))
+            except Exception as error:
+                if not retries.schedule(error):
+                    raise
+                if retries.delay is not None and not await wait_for_retry(self.fastapi_request, retries.delay):
+                    break
+                continue
 
-        # 兜底：绝不让 None 流到下游的有效性检查里变成一条误导性的“无有效内容”
-        if response_obj_call is None:
-            log.error(
-                f"❌ [上游无响应] 模型 {self.model_to_call} 在 {max_retries + 1} 次尝试后仍未返回任何响应。"
-            )
-            return JSONResponse(
-                status_code=502,
-                content=create_openai_error_response(
-                    502, "上游未返回任何响应（重试已耗尽）。", "upstream_error"
-                ),
-            )
+            if response is None:
+                return JSONResponse(status_code=502, content=create_openai_error_response(
+                    502, "上游未返回任何响应（重试已耗尽）。", "upstream_error"))
+            return await self._deliver_whole_response(response, route)
 
-        return await self._deliver_whole_response(response_obj_call, route)
+        return JSONResponse(status_code=499, content=create_openai_error_response(
+            499, "客户端已断开连接，请求已取消。", "client_closed_request"))
 
     async def _deliver_whole_response(self, response_obj_call: Any, route: "_SDKAttempt") -> Response:
         """整取成功后的校验、转换与装配：公开协议出口 → 传输还原 → 有效性检查 → 预填充 → 响应体。"""
@@ -1668,12 +1391,11 @@ async def execute_gemini_call(
     prompt_func: Callable[[List[OpenAIMessage]], List[types.Content]],
     gen_config_dict: Dict[str, Any],
     request_obj: OpenAIRequest,
-    is_auto_attempt: bool = False,
     fastapi_request: Optional[Any] = None,
     prefill_text: str = "",
     fallback_model: Optional[str] = None,
     fallback_client_factory: Optional[Callable[[], Any]] = None,
-    retry_target_factory: Optional[Callable] = None,
+    retry_target_factory: RetryTargetFactory | None = None,
     text_transport: Optional[TextTransport] = None,
     credential_describer: Optional[Callable[[], str]] = None,
     bind_signature_replay: bool = False,
@@ -1706,7 +1428,6 @@ async def execute_gemini_call(
         gen_config_dict=gen_config_dict,
         request_obj=request_obj,
         actual_prompt_for_call=actual_prompt_for_call,
-        is_auto_attempt=is_auto_attempt,
         fastapi_request=fastapi_request,
         prefill_text=prefill_text,
         fallback_model=fallback_model,

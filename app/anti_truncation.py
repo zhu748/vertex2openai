@@ -510,7 +510,7 @@ class TextDecoder:
             elif not call_id:
                 self._active_public_nameless = False
 
-    def _call_soliumbra(self, args, partial, will_continue, *, cut_short: bool = False) -> str:
+    def _call_soliumbra(self, args, partial, will_continue) -> str:
         if self.soliumbra_reply is None:
             self.soliumbra_reply = SoliumbraReply(self.soliumbra_schema, self.tag_stop, self.meow_aliases)
         reply = self.soliumbra_reply
@@ -599,7 +599,6 @@ class TextDecoder:
         *,
         call_id: str | None = None,
         allow_public_partial: bool = False,
-        cut_short: bool = False,
     ) -> str | None:
         owned_active = self.seen and not self.closed
         public_continuation = not name and allow_public_partial and self._is_active_public(call_id)
@@ -629,7 +628,7 @@ class TextDecoder:
         self.pending_text.clear()
         self.pending_size = 0
         if self.soliumbra_schema is not None:
-            return self._call_soliumbra(args, partial, will_continue, cut_short=cut_short)
+            return self._call_soliumbra(args, partial, will_continue)
         return self._call_single_field(args, partial, will_continue)
 
     def finish(self, reason) -> list:
@@ -722,7 +721,7 @@ class TextDecoder:
                 clipped.append(part)
         return clipped
 
-    def _restore_sdk_candidate(self, candidate, *, allow_public_partial: bool, buffered: bool):
+    def _restore_sdk_candidate(self, candidate, *, allow_public_partial: bool):
         out = []
         parts = getattr(candidate.content, "parts", None) or []
         raw_reason = candidate.finish_reason
@@ -731,7 +730,6 @@ class TextDecoder:
             if raw_reason and raw_reason is not types.FinishReason.FINISH_REASON_UNSPECIFIED
             else ""
         )
-        cut_short = reason_str in FINISH_TRUNCATING
         # Only Responses supplies a complete buffered candidate here. If it
         # contains no private call, its original Parts are the fallback. Do
         # not move direct text (or its signature) past a real tool/thought.
@@ -765,7 +763,6 @@ class TextDecoder:
                     call.name, call.args, partial, continuing,
                     call_id=getattr(call, "id", None),
                     allow_public_partial=allow_public_partial,
-                    cut_short=cut_short,
                 )
                 if text is None:
                     out.append(part)
@@ -835,7 +832,7 @@ class TextDecoder:
                 ]
                 return response.model_copy(update={"candidates": empty, "usage_metadata": None})
         candidates = [
-            self._restore_sdk_candidate(candidate, allow_public_partial=allow_public_partial, buffered=buffered)
+            self._restore_sdk_candidate(candidate, allow_public_partial=allow_public_partial)
             for candidate in (response.candidates or [])
         ]
         if self.stopped_by_tag and not buffered:

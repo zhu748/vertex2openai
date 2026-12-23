@@ -1,5 +1,6 @@
 """Loopback HTTP disconnect/reconnect tests with a real Uvicorn ASGI server."""
 from settings_fixture import saved_settings
+from response_harness import cookie_record_patch
 import asyncio
 import socket
 from types import SimpleNamespace
@@ -21,7 +22,7 @@ from runtime_state import app_state
 from routes import chat_api
 import channel_dispatch
 from upstreams import native_passthrough
-from upstreams import cookie_delivery, express_sdk, cookie_proxy
+from upstreams import cookie_delivery, express_sdk
 
 
 async def first_event(response):
@@ -105,8 +106,7 @@ class SocketRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     mock.patch.object(target, "chat_completions", side_effect=slow_prepare),
                     mock.patch.object(express_sdk, "get_pooled_express_client", return_value=SimpleNamespace(
                         aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))),
-                    mock.patch.object(cookie_proxy, "_get_cookie_string", return_value="SAPISID=test"),
-                    mock.patch.object(cookie_proxy, "_get_project_id", return_value="project"),
+                    cookie_record_patch("project"),
                     mock.patch.object(cookie_delivery, "open_upstream_client", open_client),
                 ]
                 for patch in patches:

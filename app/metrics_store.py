@@ -247,10 +247,12 @@ class MetricsStore:
                         if isinstance(item, dict):
                             item["id"] = int(r["id"])
                             out.append(item)
-                    except Exception:
+                    except (ValueError, TypeError, RecursionError):
+                        # The physical head still advances past a corrupt summary.
                         continue
                 return version, out
-            except Exception:
+            except sqlite3.Error as exc:
+                log.warn(f"[历史统计] 读取调用记录失败：{type(exc).__name__}")
                 return 0, []
 
     def clear_call_records(self) -> None:
