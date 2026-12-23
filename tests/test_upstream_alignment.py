@@ -541,10 +541,10 @@ class BadCredentialWarningTests(unittest.TestCase):
         from upstreams.express_pipeline import _warn_bad_credential
         warned = set()
         err = _api_error(401, "API_KEY_INVALID")
-        with mock.patch("builtins.print") as fake_print:
+        with mock.patch("upstreams.express_pipeline.log.error") as fake_log:
             self.assertTrue(_warn_bad_credential(lambda: "第 1 个 Key（AIza…abcd | 项目=p1）", err, warned))
             self.assertTrue(_warn_bad_credential(lambda: "第 1 个 Key（AIza…abcd | 项目=p1）", err, warned))
-            calls = [c for c in fake_print.call_args_list if "密钥失效提醒" in str(c)]
+            calls = [c for c in fake_log.call_args_list if "密钥失效提醒" in str(c)]
         self.assertEqual(len(calls), 1)  # 同一把 Key 只告警一次
 
     def test_non_credential_error_returns_false(self):

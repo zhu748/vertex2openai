@@ -1,10 +1,4 @@
 {
-  "app/credential_manager.py": 1,
   "app/lifecycle.py": 24,
-  "app/proxies/protocols.py": 3,
-  "app/request_tracking.py": 1,
-  "app/routes/console.py": 3,
-  "app/thought_signatures.py": 1,
-  "app/upstreams/cookie_request.py": 2,
-  "app/upstreams/express_pipeline.py": 5
+  "app/request_tracking.py": 1
 }

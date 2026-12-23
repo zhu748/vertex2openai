@@ -266,11 +266,11 @@ class LoginHardeningTests(unittest.TestCase):
         self.addCleanup(console_auth._login_failures.clear)
 
     def test_plain_http_login_warns_once(self):
-        with mock.patch("builtins.print") as printed:
+        with mock.patch("routes.console.log.warn") as warned:
             for _ in range(2):
                 response = self.client.post("/api/login", json={"password": "round17-console-pw"})
                 self.assertEqual(response.status_code, 200)
-        warnings = [str(call) for call in printed.call_args_list
+        warnings = [str(call) for call in warned.call_args_list
                     if "明文 HTTP" in str(call)]
         self.assertEqual(len(warnings), 1)  # 进程级一次性
 

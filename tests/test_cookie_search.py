@@ -44,6 +44,9 @@ class CookieSearchTests(unittest.IsolatedAsyncioTestCase):
         facade_patch = mock.patch.object(cookie_proxy.log, "info")
         self.facade_logs = facade_patch.start()
         self.addCleanup(facade_patch.stop)
+        warn_patch = mock.patch.object(cookie_request.log, "warn")
+        self.warn_logs = warn_patch.start()
+        self.addCleanup(warn_patch.stop)
         self.http_request = SimpleNamespace(is_disconnected=mock.AsyncMock(return_value=False))
 
     def request(self, model=MODEL + "-search", **kwargs):
@@ -64,7 +67,7 @@ class CookieSearchTests(unittest.IsolatedAsyncioTestCase):
         )["variables"]
 
     def log_text(self):
-        calls = self.logs.call_args_list + self.facade_logs.call_args_list
+        calls = self.logs.call_args_list + self.facade_logs.call_args_list + self.warn_logs.call_args_list
         return "\n".join(str(call.args[0]) for call in calls if call.args)
 
     async def test_search_reaches_json_stream_and_buffered_upstream_requests(self):

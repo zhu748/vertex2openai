@@ -14,6 +14,7 @@ import threading
 import time
 
 from channel_capabilities import CookieModelScopeError, cookie_scope_matches
+from logger import log
 from model_resource import GoogleModelResource
 from runtime_state import app_state
 from proxy_pool import available as proxy_available
@@ -117,8 +118,8 @@ class CredentialManager:
             if entry["failures"] >= COOKIE_AUTH_FAILURE_THRESHOLD:
                 entry["cooldown_until"] = now + COOKIE_COOLDOWN_SECONDS
                 entry["failures"] = 0  # 冷却结束后重新计数
-                print(f"🚑 [凭证隔离] Cookie 账号 {account_id} 连续 {COOKIE_AUTH_FAILURE_THRESHOLD} 次"
-                      f"鉴权失败，冷却 {COOKIE_COOLDOWN_SECONDS // 60} 分钟内不再选中。")
+                log.warn(f"🚑 [凭证隔离] Cookie 账号 {account_id} 连续 {COOKIE_AUTH_FAILURE_THRESHOLD} 次"
+                         f"鉴权失败，冷却 {COOKIE_COOLDOWN_SECONDS // 60} 分钟内不再选中。")
 
     def record_cookie_success(self, account_id: str, *, credential=None) -> None:
         """一次成功调用：清零失败计数、解除冷却。"""

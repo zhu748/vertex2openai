@@ -158,14 +158,14 @@ def _record_usage(resp: Any) -> dict:
     )
     if traffic_type:
         value = getattr(traffic_type, "value", None) or str(traffic_type)
-        print(f"🚦 [流量等级] 上游实际 traffic_type={value}")
+        log.info(f"🚦 [流量等级] 上游实际 traffic_type={value}")
 
     usage = map_usage(usage_metadata)
     record_usage(usage)
     p_tk, c_tk = usage["prompt_tokens"], usage["completion_tokens"]
     stats.add_tokens(p_tk, c_tk)
     if p_tk or c_tk:
-        print(
+        log.info(
             f"💰 [算力消耗统计] 提示词: {p_tk} | 思考与生成: {c_tk} | 总计: {usage['total_tokens']} Tokens"
         )
     return usage
@@ -190,7 +190,7 @@ def _warn_bad_credential(
         if label not in warned:
             warned.add(label)
             code = error_status(error)
-            print(
+            log.error(
                 f"🔴 [密钥失效提醒] {label} 鉴权或计费失败（HTTP {code or '?'}），"
                 f"本轮请求已自动隔离并跳过该凭证！"
                 f"👉 请及时前往控制台「通道与凭证」页检查、删除或更换。原因：{str(error)[:300]}"
@@ -692,7 +692,7 @@ class SDKGeneration:
             if stream_arguments:
                 fcc = self.gen_config_dict.setdefault("tool_config", {}).setdefault("function_calling_config", {})
                 fcc["stream_function_call_arguments"] = True
-                print("🔧 [工具参数流] 已启用原生参数分片；真实工具输出算首回复，完整调用合并后交付。")
+                log.info("🔧 [工具参数流] 已启用原生参数分片；真实工具输出算首回复，完整调用合并后交付。")
             if self.gen_config_dict.get("tool_config", {}).get("function_calling_config", {}).get("stream_function_call_arguments"):
                 # Native partial arguments and SDK automatic tool execution are
                 # mutually exclusive. Clients own execution in both protocols.
@@ -1073,7 +1073,7 @@ class SDKGeneration:
                 yield frame
 
         if meters.final_p_tk > 0 or meters.final_c_tk > 0:
-            print(
+            log.info(
                 f"💰 [算力消耗统计] 提示词: {meters.final_p_tk} | 思考与生成: {meters.final_c_tk} | 总计: {meters.final_t_tk} Tokens"
             )
         reasons = ",".join(sorted(meters.finish_reasons)) or "无"

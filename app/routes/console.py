@@ -30,7 +30,7 @@ from console_auth import (
 )
 from console_assets import versioned_assets
 from streaming import SSE_NO_BUFFER_HEADERS
-from logger import rt_logger, stats
+from logger import log, rt_logger, stats
 from request_tracking import console_request_actions, request_registry
 from runtime_state import app_state
 
@@ -118,9 +118,9 @@ async def login(body: LoginBody, request: Request):
         global _plain_http_warned
         if not _plain_http_warned and not _request_is_https(request) and not _FORCE_SECURE_COOKIE:
             _plain_http_warned = True
-            print("⚠️ [安全警告] 刚在明文 HTTP 连接上完成控制台登录：登录口令已明文过网，"
-                  "控制台后续传输的 Google Cookie 同样暴露。公网部署请配置 HTTPS 反向代理；"
-                  "反代已终止 TLS 但仍看到本告警时，请设置 FORCE_SECURE_COOKIE=true。")
+            log.warn("⚠️ [安全警告] 刚在明文 HTTP 连接上完成控制台登录：登录口令已明文过网，"
+                     "控制台后续传输的 Google Cookie 同样暴露。公网部署请配置 HTTPS 反向代理；"
+                     "反代已终止 TLS 但仍看到本告警时，请设置 FORCE_SECURE_COOKIE=true。")
         resp = JSONResponse(content={"ok": True})
         resp.set_cookie(
             AUTH_COOKIE,
@@ -138,7 +138,7 @@ async def login(body: LoginBody, request: Request):
         return resp
 
     record_login_failure(ip)
-    print(f"🔐 [登录失败] 来自 {ip} 的密码尝试失败。")
+    log.warn(f"🔐 [登录失败] 来自 {ip} 的密码尝试失败。")
     return JSONResponse(status_code=401, content={"error": "密码错误"})
 
 
@@ -158,7 +158,7 @@ async def revoke_all(_auth: bool = Depends(require_auth)):
     30 天 TTL 自然过期（现已收紧为 7 天 + 2 小时闲置双窗口）。
     """
     revoked = revoke_all_sessions()
-    print(f"🔐 [会话] 管理员已撤销全部控制台会话（共 {revoked} 个）。")
+    log.info(f"🔐 [会话] 管理员已撤销全部控制台会话（共 {revoked} 个）。")
     resp = JSONResponse(content={"ok": True, "revoked": revoked})
     resp.delete_cookie(AUTH_COOKIE, path="/")
     return resp

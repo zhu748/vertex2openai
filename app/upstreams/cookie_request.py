@@ -14,6 +14,7 @@ from cookie_auth import (
     get_graphql_settings,
 )
 from image_history import ManagedImageHistory
+from logger import log
 from media_tasks import prompt_needs_media_pool, run_media_task
 from tool_arguments import parse_tool_arguments
 from tool_history import (current_signature_turn_start, first_wire_call_index, gemini_history_with_ids,
@@ -704,7 +705,7 @@ def _attach_tools(variables: dict, request: OpenAIRequest, model_name: str, prof
         # Key/Express 通道的参数分片由官方 SDK 支持，不受影响。
     elif use_google_search:
         variables["tools"] = [{"googleSearch": {}}]
-        print(f"🔎 [Studio 搜索] {model_name} | 已启用 Google Search 工具（是否执行搜索由模型决定）。")
+        log.info(f"🔎 [Studio 搜索] {model_name} | 已启用 Google Search 工具（是否执行搜索由模型决定）。")
     # With no upstream tools, omitting toolConfig is equivalent to NONE and avoids
     # applying custom functionCallingConfig to the built-in search protocol.
     if _wants_search and not use_google_search:
@@ -714,7 +715,7 @@ def _attach_tools(variables: dict, request: OpenAIRequest, model_name: str, prof
             reason = "batchGraphql 不支持内建搜索与自定义函数混用，本轮优先自定义函数"
         else:
             reason = "当前模型不支持内建搜索"
-        print(f"⚠️ [Studio 搜索] {model_name} | 忽略搜索：{reason}。")
+        log.warn(f"⚠️ [Studio 搜索] {model_name} | 忽略搜索：{reason}。")
 
 
 

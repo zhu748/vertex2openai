@@ -165,17 +165,17 @@ class ProxyShareLinkHardeningTests(unittest.TestCase):
         self.assertEqual(ob["password"], "my:pass")
 
     def test_qs_duplicate_distinct_values_warn_and_take_first(self):
-        with mock.patch("builtins.print") as printed:
+        with mock.patch("proxies.protocols.log.warn") as warned:
             parsed = _qs("path=/a&path=/b&sni=x")
         self.assertEqual(parsed["path"], "/a")
-        self.assertTrue(any("path" in str(call) for call in printed.call_args_list),
+        self.assertTrue(any("path" in str(call) for call in warned.call_args_list),
                         "同名不同值参数应打印告警")
 
     def test_qs_duplicate_identical_values_stay_silent(self):
-        with mock.patch("builtins.print") as printed:
+        with mock.patch("proxies.protocols.log.warn") as warned:
             parsed = _qs("sni=a&sni=a")
         self.assertEqual(parsed["sni"], "a")
-        self.assertFalse(printed.call_args_list, "同值重复参数不应告警")
+        self.assertFalse(warned.call_args_list, "同值重复参数不应告警")
 
 
 class ConsoleScriptSyntaxTests(unittest.TestCase):

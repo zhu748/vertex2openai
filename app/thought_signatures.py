@@ -9,6 +9,7 @@ from typing import Any, List, Optional, Tuple
 import config as app_config
 import model_capabilities as mc
 from google.genai import types
+from logger import log
 from ordinary_history import exact_ordinary_slots
 from schema_validation import SchemaValidationError
 from signature_destination import UNTRUSTED
@@ -447,7 +448,7 @@ def resolve_tool_call_signature(
         # A literal ID or its format hint never carries Google bytes. Preserve
         # the original ID and let Gemini decide whether it needs the signature.
         return real_id, None
-    print("⚠️ [工具调用] 必需的思考签名无法恢复，已使用兼容模式的跳过校验哨兵。")
+    log.warn("⚠️ [工具调用] 必需的思考签名无法恢复，已使用兼容模式的跳过校验哨兵。")
     # Preserve an explicitly selected documented legacy placeholder *only* at
     # the existing compatibility fallback, never as evidence or as a follower.
     return real_id, _PLACEHOLDER_BYTES.get(explicit_signature or legacy_sig, SKIP_VALIDATOR_SENTINEL)
