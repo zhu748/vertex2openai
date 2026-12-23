@@ -237,7 +237,6 @@ func dialResolved(ctx context.Context, target string, ipv4Only bool, dial func(c
 		// （2026-11 G-1：旧实现统一误报 target_dns_failed，误导排障）。
 		return nil, errors.New("target_address_family_unsupported")
 	}
-	err = errors.New("target_dial_failed")
 	for i, ip := range ordered {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

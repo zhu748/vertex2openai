@@ -27,6 +27,7 @@ from upstream_errors import error_status, extract_upstream_error, create_openai_
 from channel_dispatch import call_upstream  # 路由层唯一的上游入口；测试替换 chat_api.call_upstream 隔离上游
 from logger import log, stats
 from streaming import SSE_NO_BUFFER_HEADERS
+from stream_cleanup import stream_response_closer
 from admission import ManagedStreamingResponse, image_limiter as image_limiter, SETUP_FAST_WINDOW_SECONDS
 from response_validation import IncompleteResponseError
 from request_tracking import configure as track_configure
@@ -185,7 +186,7 @@ async def _resumable_stream(fastapi_request: Request, request_obj: OpenAIRequest
         if buf.done:
             if proof is not None:
                 proof.discard()
-            close = getattr(resp, "aclose", None) or getattr(resp.body_iterator, "aclose", None)
+            close = stream_response_closer(resp)
             if close:
                 await close()
             return await json_response_offloop(status_code=buf.status_code, content=buf.payload or
@@ -196,7 +197,7 @@ async def _resumable_stream(fastapi_request: Request, request_obj: OpenAIRequest
         # Close the response owner so nested setup/transport cleanup also runs.
         resumable_store.start_pump(
             buf, lambda: pump_stream(buf, resp.body_iterator, chat_proof=candidate),
-            close=getattr(resp, "aclose", None) or getattr(resp.body_iterator, "aclose", None),
+            close=stream_response_closer(resp),
         )
         print(f"📦 [续传缓冲] {stream_id}（{id_src}）：后台泵已启动，上游读取与前端连接解绑。")
         return resp

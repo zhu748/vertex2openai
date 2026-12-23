@@ -4,7 +4,6 @@
   "app/lifecycle.py": 24,
   "app/message_processing.py": 2,
   "app/proxies/protocols.py": 3,
-  "app/proxy_failover.py": 2,
   "app/proxy_resolver.py": 1,
   "app/request_tracking.py": 1,
   "app/resumable.py": 6,

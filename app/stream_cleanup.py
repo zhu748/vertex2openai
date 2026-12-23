@@ -59,3 +59,10 @@ class AttemptCancellation:
                 error.add_note(f"Abandoned result cleanup also failed ({type(close_error).__name__}).")
             raise
         return result
+
+
+def stream_response_closer(response, body_iterator=None):
+    """Return the response-owned aclose coroutine function, falling back to its iterator."""
+    if body_iterator is None:
+        body_iterator = response.body_iterator
+    return getattr(response, "aclose", None) or getattr(body_iterator, "aclose", None)

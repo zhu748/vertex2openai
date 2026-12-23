@@ -70,7 +70,7 @@ def main() -> int:
                                 "--config", "lint.mccabe.max-complexity=35"]),
         _Check("工作流", [".github/scripts/check_workflows.py"]),
         _Check("模块边界", ["scripts/check_architecture.py"]),
-        # QUA-P2-10：裸 print 只降不升（基线化存量 262 处，新代码用 logger.log）。
+        # 裸 print 只降不升（存量由 check_print_baseline.json 锁定，新代码用 logger.log）。
         _Check("print 基线", ["scripts/check_print_baseline.py"]),
         # GitHub Actions 的 Python 3.12 全量测试曾在 360 秒时仍运行到 96%，
         # 为测试规模增长和共享 runner 的速度波动留出余量。

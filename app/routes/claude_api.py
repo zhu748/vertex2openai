@@ -78,7 +78,7 @@ from request_tracking import configure as track_configure
 from request_tracking import current_trace
 from response_validation import IncompleteResponseError
 from request_connection import ClientConnection
-from stream_cleanup import await_owned_close
+from stream_cleanup import await_owned_close, stream_response_closer
 from channel_dispatch import call_upstream
 from runtime_state import app_state
 from streaming import ByteBoundedQueue, SSE_NO_BUFFER_HEADERS, sse_frames
@@ -113,11 +113,17 @@ async def _parse_json_body(fastapi_request: Request, *, cache_decoded: bool = Tr
     return body
 
 
+def _express_key_manager(request: Request):
+    app = getattr(request, "app", None)
+    state = getattr(app, "state", None)
+    return getattr(state, "express_key_manager", None)
+
+
 async def _resolve_request_model(model: str, request: Request) -> tuple[str, str]:
     if not model.strip().lower().startswith("claude"):
         return resolve_claude_model(model)
     available = await translated_catalog.available_models()
-    manager = getattr(getattr(getattr(request, "app", None), "state", None), "express_key_manager", None)
+    manager = _express_key_manager(request)
     if manager is None:
         return resolve_claude_model(model, available)
     reachable = translated_catalog.reachable_alias_candidates(available, CatalogAvailability.read(app_state, manager))
@@ -136,7 +142,7 @@ def _openai_error_message(payload: Optional[dict], fallback: str) -> str:
 def _json_response_payload(response) -> Optional[dict]:
     try:
         return json.loads(response.body)
-    except Exception:
+    except (AttributeError, TypeError, ValueError, UnicodeError, RecursionError):
         return None
 
 
@@ -347,7 +353,7 @@ class _ClaudeStreamLifecycle:
         await self.cleanup()
 
     async def cleanup(self) -> None:
-        close = getattr(self.response, "aclose", None) or getattr(self.upstream_iterator, "aclose", None)
+        close = stream_response_closer(self.response, self.upstream_iterator)
         if close is not None:
             if self.closing is None:
                 self.closing = asyncio.ensure_future(close())
@@ -586,8 +592,7 @@ async def _count_exact_input_tokens(request_obj, fastapi_request: Request,
     本服务双通道架构下计数通道≠生成通道，计数失败不代表请求无效，
     count_tokens 是辅助端点，可用性优先（Claude Code 上下文管理依赖它）。
     """
-    app_state_obj = getattr(fastapi_request, "app", None)
-    manager = getattr(getattr(app_state_obj, "state", None), "express_key_manager", None)
+    manager = _express_key_manager(fastapi_request)
     get_record = getattr(manager, "get_express_record", None)
     if not callable(get_record):
         return None

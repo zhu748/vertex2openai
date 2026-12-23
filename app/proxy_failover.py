@@ -13,10 +13,21 @@ from typing import NamedTuple
 
 import httpx
 
+import proxy_resolver
 import runtime_state
-from logger import log
-from proxy_resolver import ProxyResolveError, mask_proxy_uri, resolve_proxy_uri_async, resolved_proxy_scope
+from first_reply import FirstReplyTimeout, proxy_attempt, sdk_has_reply
+from logger import log, stats
+from proxy_resolver import (
+    ProxyResolveError,
+    current_proxy_usage,
+    mask_proxy_uri,
+    resolve_proxy_uri_async,
+    resolved_proxy_scope,
+)
+from request_tracking import upstream_attempt
+from response_validation import AntiTruncationError, IncompleteResponseError, ToolStreamError, has_finish_reason
 from retry_policy import exception_retry_after, retry_after_seconds
+from sdk_stream import open_sdk_stream, read_sdk_response
 from stream_cleanup import AttemptCancellation, await_owned_close
 from wire_size import serialized_utf8_size
 
@@ -35,9 +46,6 @@ class ProxyFailure(NamedTuple):
 
 def classify_proxy_failure(error=None, *, status=None, retry_after=None, disable_on_status=True) -> ProxyFailure:
     """Separate request-local failover from evidence for a durable node change."""
-    from first_reply import FirstReplyTimeout
-    from response_validation import AntiTruncationError, IncompleteResponseError, ToolStreamError
-
     if retry_after_seconds(retry_after) or (error is not None and retry_after_seconds(exception_retry_after(error))):
         return ProxyFailure(False)
     if isinstance(error, (FirstReplyTimeout, ToolStreamError, AntiTruncationError)):
@@ -127,10 +135,8 @@ class ProxyChain:
             return binding != self._binding
 
     def log_current(self) -> None:
-        """打印当前出口代理（掩码）——四条通道调用点共用同一日志形态
-        （2026-11 审查收敛：此前 4 处逐字重复同一 print）。"""
-        from proxy_resolver import mask_proxy_uri
-        print(f"🌐 [出站代理] 当前出口：{mask_proxy_uri(self.current)}")
+        """打印当前出口代理（掩码），供各通道复用同一日志形态。"""
+        log.info(f"🌐 [出站代理] 当前出口：{mask_proxy_uri(self.current)}")
 
     def _disable_target(self, failure, failed_index, auto_disable=None):
         enabled = self.auto_disable if auto_disable is None else auto_disable
@@ -182,12 +188,11 @@ class ProxyChain:
             self.index += 1
             current = self.candidates[self.index]
             position, total = self.index + 1, len(self.candidates)
-        from logger import stats
         stats.add_retry()
         reason = f"HTTP {status}" if status is not None else type(error).__name__
-        print(f"🔀 [代理切换] {mask_proxy_uri(previous) or '直连'} 失败（{reason}），"
-              f"按顺序尝试 {position}/{total}："
-              f"{mask_proxy_uri(current) or '直连'}")
+        log.info(f"🔀 [代理切换] {mask_proxy_uri(previous) or '直连'} 失败（{reason}），"
+                 f"按顺序尝试 {position}/{total}："
+                 f"{mask_proxy_uri(current) or '直连'}")
         return True
 
     def advance(self, error=None, *, status=None, failed_index=None, retry_after=None,
@@ -269,11 +274,9 @@ class ProxyChain:
         while True:
             index, raw = self._snapshot()
             try:
-                from first_reply import proxy_attempt
                 async with proxy_attempt(len(self.candidates) > 1):
                     resolved = await resolve_proxy_uri_async(raw)
                     if attempted:
-                        from request_tracking import upstream_attempt
                         upstream_attempt()
                     attempted = True
                     with resolved_proxy_scope(raw, resolved):
@@ -293,18 +296,16 @@ class ProxyChain:
         与 run 不同，这里不做基于返回值状态码的切换：operation 必须对失败
         状态自行抛出异常（如 raise_for_status()），否则不会触发换出口。
         """
-        from proxy_resolver import resolve_proxy_uri
         while True:
             index, raw = self._snapshot()
             try:
-                resolved = resolve_proxy_uri(raw)
+                resolved = proxy_resolver.resolve_proxy_uri(raw)
                 return operation(raw, resolved)
             except Exception as exc:
                 if not self.advance(exc, failed_index=index, auto_disable=auto_disable):
                     raise
 
     def bind_to_generation(self):
-        from proxy_resolver import current_proxy_usage
         usage = current_proxy_usage.get()
         if usage is not None:
             usage.route = self
@@ -334,12 +335,10 @@ class FailoverHTTPClient:
         while True:
             index, raw = self.chain._snapshot()
             try:
-                from first_reply import proxy_attempt
                 async with proxy_attempt(len(self.chain.candidates) > 1):
                     client = await self.chain._prepare_at(raw, self.factory)
                     context = client.stream(*args, **kwargs)
                     if attempted:
-                        from request_tracking import upstream_attempt
                         upstream_attempt()
                     attempted = True
                     response = await context.__aenter__()
@@ -398,8 +397,6 @@ class FailoverSDKClient:
         return getattr(self.client, name)
 
     async def generate_content(self, *, _actual_attempt=None, **kwargs):
-        from sdk_stream import read_sdk_response
-
         async def operation(raw, resolved):
             self.client = self.factory(raw, resolved)
             actual = _actual_attempt(self.client, kwargs) if _actual_attempt else kwargs
@@ -409,10 +406,6 @@ class FailoverSDKClient:
     async def generate_content_stream(self, *, _actual_attempt=None, **kwargs):
         async def events():
             async def start(raw, resolved):
-                from first_reply import sdk_has_reply
-                from response_validation import IncompleteResponseError, has_finish_reason
-                from sdk_stream import open_sdk_stream
-
                 cancellation = AttemptCancellation()
                 self.client = self.factory(raw, resolved)
                 actual = _actual_attempt(self.client, kwargs) if _actual_attempt else kwargs
