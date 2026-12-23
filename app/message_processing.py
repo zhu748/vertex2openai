@@ -241,7 +241,7 @@ def _coerce_tool_response(content: Any) -> Dict[str, Any]:
             return {"result": [normalize_content_part(part) for part in content]}
         try:
             return {"result": json.dumps(content, ensure_ascii=False)}
-        except Exception:
+        except (TypeError, ValueError, RecursionError):
             return {"result": str(content)}
     s = content.strip()
     if (s.startswith("{") and s.endswith("}")) or (
@@ -381,7 +381,7 @@ def _tool_result_parts(
         ):
             try:
                 fallback_text = json.dumps(message.content, ensure_ascii=False)
-            except Exception:
+            except (TypeError, ValueError, RecursionError):
                 fallback_text = str(message.content)
         mock_text = f"[System Observation - Tool Result]:\n{fallback_text}"
         parts.append(types.Part.from_text(text=mock_text))

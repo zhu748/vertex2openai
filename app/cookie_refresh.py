@@ -94,7 +94,7 @@ def refresh_interval_seconds() -> float:
     try:
         raw = app_state.get_committed_settings("cookie_refresh_interval_seconds")["cookie_refresh_interval_seconds"]
         value = float(raw)
-    except Exception:
+    except (KeyError, TypeError, ValueError, OverflowError):
         value = float(DEFAULT_REFRESH_INTERVAL_SECONDS)
     if value != value or value in (float("inf"), float("-inf")):  # NaN/Inf
         value = float(DEFAULT_REFRESH_INTERVAL_SECONDS)

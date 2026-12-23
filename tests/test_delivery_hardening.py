@@ -484,6 +484,73 @@ class NativeRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('"one"', replay)
         self.assertIn('"finishReason":"STOP"', replay)
 
+    async def test_native_close_and_terminal_close_survive_direct_task_cancel(self):
+        closing = asyncio.Event()
+        release = asyncio.Event()
+        events = []
+
+        class SlowCloseStream:
+            def __init__(self, frames):
+                self._frames = list(frames)
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if not self._frames:
+                    raise StopAsyncIteration
+                return self._frames.pop(0)
+
+            async def aclose(self):
+                events.append("aclose:start")
+                closing.set()
+                await release.wait()
+                events.append("aclose:done")
+
+            async def aclose_terminal(self, outcome):
+                events.append(f"terminal:{outcome}:start")
+                closing.set()
+                await release.wait()
+                events.append(f"terminal:{outcome}:done")
+
+        # Direct Task.cancel() while closing a StreamingResponse on buf.done.
+        resp1 = StreamingResponse(SlowCloseStream([]))
+        task1 = asyncio.create_task(native_passthrough._close_native_response(resp1))
+        await asyncio.wait_for(closing.wait(), 2)
+        task1.cancel()
+        await asyncio.sleep(0)
+        self.assertFalse(task1.done())
+        release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task1
+        self.assertEqual(events, ["aclose:start", "aclose:done"])
+
+        # Direct Task.cancel() while _pump_native_buffer runs aclose_terminal("error").
+        closing.clear()
+        release.clear()
+        events.clear()
+        store = resumable.ResumableStore()
+        self.addAsyncCleanup(store.aclose)
+        buf, _ = await store.create_if_absent("rid-cancel-terminal", kind="native")
+        relay_terminal = native_passthrough._RetainedRelayTerminal()
+        relay_terminal.pending = (502, 502)
+        resp2 = StreamingResponse(
+            SlowCloseStream([b'data: {"error":{"code":502,"message":"boom"}}\n\n'])
+        )
+        task2 = asyncio.create_task(
+            native_passthrough._pump_native_buffer(buf, resp2, relay_terminal)
+        )
+        await asyncio.wait_for(closing.wait(), 2)
+        task2.cancel()
+        await asyncio.sleep(0)
+        self.assertFalse(task2.done())
+        release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task2
+        self.assertEqual(events, ["terminal:error:start", "terminal:error:done"])
+        self.assertEqual(buf.status, "error")
+        self.assertEqual(buf.status_code, 502)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -219,7 +219,7 @@ def _load_local_models_config() -> ModelCatalog:
                 log.info(f"[模型配置] 已使用本地模型配置文件：{local_file}。")
                 return normalized
             log.warn(f"[模型配置] 本地模型配置为空或结构无效，尝试下一份：{local_file}。")
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
             log.warn(f"[模型配置] 读取本地模型配置失败，尝试下一份 {local_file}：{exc}")
     searched = ", ".join(str(path) for path in _LOCAL_MODEL_FILE_CANDIDATES)
     log.error(f"[模型配置] 没有可用的本地 vertexModels.json，已检查：{searched}")

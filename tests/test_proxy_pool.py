@@ -328,3 +328,273 @@ def test_saved_proxy_probe_hits_only_bound_server_and_never_sends_google_credent
         finally:
             server.shutdown()
             worker.join(timeout=2)
+
+
+def _setup_mixed_modes(client, state, monkeypatch):
+    data = add(client, 3)
+    n0, n1, n2 = data["order"]
+    refs = [a["ref"] for a in data["accounts"][:5]]
+    r_fixed, r_rand_active, r_rand_paused, r_pool, r_direct = refs
+    change(client, "/api/proxy-bindings", "PATCH", refs=[r_fixed], mode="fixed", node=n0)
+    change(client, "/api/proxy-bindings", "PATCH", refs=[r_direct], mode="direct")
+    with state.write_transaction() as commit:
+        state.live_state["proxy_bindings"][r_rand_active] = {"mode": "random", "node": n0}
+        state.live_state["proxy_bindings"][r_rand_paused] = {"mode": "random", "node": ""}
+        commit()
+    monkeypatch.setattr("proxy_pool.secrets.choice", lambda choices: choices[-1])
+    return (n0, n1, n2), {
+        "fixed": r_fixed,
+        "rand_active": r_rand_active,
+        "rand_paused": r_rand_paused,
+        "pool": r_pool,
+        "direct": r_direct,
+    }
+
+
+def _modes_map(data):
+    return {a["ref"]: (a["mode"], a["node"]) for a in data["accounts"]}
+
+
+@pytest.mark.parametrize("target_mode", ["fixed", "random", "pool", "direct"])
+def test_batch_bind_matrix_across_binding_modes(pool, monkeypatch, target_mode):
+    client, state = pool
+    (n0, _n1, n2), refs = _setup_mixed_modes(client, state, monkeypatch)
+    kwargs = {"refs": list(refs.values()), "mode": target_mode}
+    if target_mode == "fixed":
+        kwargs["node"] = n2
+    after = _modes_map(change(client, "/api/proxy-bindings", "PATCH", **kwargs))
+    if target_mode == "fixed":
+        assert all(after[r] == ("fixed", n2) for r in refs.values())
+    elif target_mode == "pool":
+        assert all(after[r] == ("pool", "") for r in refs.values())
+        assert not any(r in state.committed_state["proxy_bindings"] for r in refs.values())
+    elif target_mode == "direct":
+        assert all(after[r] == ("direct", "") for r in refs.values())
+    else:
+        # Existing enabled random pins remain sticky; other modes sample an enabled node.
+        assert after[refs["rand_active"]] == ("random", n0)
+        for label in ("fixed", "rand_paused", "pool", "direct"):
+            assert after[refs[label]] == ("random", n2)
+
+
+@pytest.mark.parametrize(
+    ("path", "method", "payload_fn"),
+    [
+        ("/api/proxy-bindings", "PATCH", lambda ids, refs: {"refs": [], "mode": "pool"}),
+        (
+            "/api/proxy-bindings",
+            "PATCH",
+            lambda ids, refs: {"refs": [refs[0], "missing:ref"], "mode": "direct"},
+        ),
+        (
+            "/api/proxy-bindings",
+            "PATCH",
+            lambda ids, refs: {"refs": [refs[0]], "mode": "fixed", "node": ids[2]},
+        ),
+        (
+            "/api/proxy-bindings",
+            "PATCH",
+            lambda ids, refs: {"refs": [refs[0]], "mode": "fixed", "node": "no-such-node"},
+        ),
+        (
+            "/api/proxies",
+            "POST",
+            lambda ids, refs: {
+                "text": "\n".join(f"http://b{i}.invalid:8080" for i in range(201))
+            },
+        ),
+        (
+            "/api/proxies",
+            "POST",
+            lambda ids, refs: {
+                "text": "http://a.invalid:8080\nhttp://b.invalid:8080",
+                "name": "batch-name",
+            },
+        ),
+        (
+            "/api/proxies",
+            "POST",
+            lambda ids, refs: {
+                "text": "http://fresh.invalid:8080\nftp://bad.invalid:21"
+            },
+        ),
+        (
+            "/api/proxies",
+            "POST",
+            lambda ids, refs: {"text": "http://user:test-secret@proxy0.invalid:8888"},
+        ),
+        ("EDIT", "PATCH", lambda ids, refs: {"name": "   "}),
+        (
+            "EDIT",
+            "PATCH",
+            lambda ids, refs: {"text": "http://a.invalid:80\nhttp://b.invalid:80"},
+        ),
+        (
+            "EDIT",
+            "PATCH",
+            lambda ids, refs: {"text": "http://user:test-secret@proxy1.invalid:8888"},
+        ),
+    ],
+)
+def test_batch_validation_errors_do_not_leak_drafts(pool, path, method, payload_fn):
+    client, state = pool
+    data = add(client, 3)
+    ids = data["order"]
+    refs = [a["ref"] for a in data["accounts"]]
+    change(client, "/api/proxies/" + ids[2], "PATCH", enabled=False)
+    baseline = read(client)
+    target = "/api/proxies/" + ids[0] if path == "EDIT" else path
+    change(client, target, method, status=400, **payload_fn(ids, refs))
+    assert read(client) == baseline
+    # An unrelated committed write must not flush a rejected draft.
+    state.update_settings({"request_timeout_seconds": 321})
+    state.reload()
+    assert read(client) == baseline
+
+
+def test_batch_preview_and_apply_matrix_across_binding_modes(pool, monkeypatch):
+    client, state = pool
+    (n0, n1, n2), refs = _setup_mixed_modes(client, state, monkeypatch)
+    # Duplicate refs are deduplicated; only pool and paused random pins are targeted.
+    preview = change(
+        client,
+        "/api/proxies/preview",
+        refs=[
+            refs["fixed"],
+            refs["rand_active"],
+            refs["rand_paused"],
+            refs["pool"],
+            refs["pool"],
+            refs["direct"],
+        ],
+    )
+    assert set(preview["plan"]) == {refs["rand_paused"], refs["pool"]}
+    assert not preview["empties_pool"]
+
+    # Tampered plans conflict without mutating bindings.
+    before = read(client)
+    for bad_plan in (
+        {refs["pool"]: n2},
+        {**preview["plan"], refs["fixed"]: n2},
+        {refs["rand_paused"]: n2, refs["pool"]: "missing"},
+    ):
+        change(
+            client,
+            "/api/proxies/apply",
+            revision=preview["revision"],
+            refs=list(refs.values()),
+            plan=bad_plan,
+            status=409,
+        )
+        assert read(client) == before
+
+    # Deleting a node fails while any manual fixed binding still pins it.
+    change(client, "/api/proxies/preview", delete_id=n0, status=400)
+    # Re-pinning the fixed account off n0 lets delete migrate only random pins on n0.
+    change(client, "/api/proxy-bindings", "PATCH", refs=[refs["fixed"]], mode="fixed", node=n1)
+    delete_preview = change(client, "/api/proxies/preview", delete_id=n0)
+    assert set(delete_preview["plan"]) == {refs["rand_active"]}
+    after = _modes_map(
+        change(
+            client,
+            "/api/proxies/apply",
+            revision=delete_preview["revision"],
+            delete_id=n0,
+            plan=delete_preview["plan"],
+        )
+    )
+    assert after[refs["fixed"]] == ("fixed", n1)
+    assert after[refs["rand_active"]] == ("random", n2)
+    assert after[refs["rand_paused"]] == ("random", "")
+    assert after[refs["pool"]] == ("pool", "")
+    assert after[refs["direct"]] == ("direct", "")
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["bind_vs_bind", "disable_vs_fix", "delete_vs_fix", "auto_disable_vs_fix"],
+)
+def test_concurrent_pool_mutations_preserve_invariants(pool, monkeypatch, scenario):
+    from threading import Barrier
+
+    client, state = pool
+    data = add(client, 2)
+    n0, n1 = data["order"]
+    rev = data["revision"]
+    refs = [a["ref"] for a in data["accounts"][:2]]
+    version0 = data["nodes"][0]["version"]
+    if scenario == "delete_vs_fix":
+        with state.write_transaction() as commit:
+            state.live_state["proxy_bindings"][refs[1]] = {"mode": "random", "node": n0}
+            commit()
+        rev = read(client)["revision"]
+    monkeypatch.setattr("proxy_pool.secrets.choice", lambda choices: choices[0])
+    gate = Barrier(2)
+
+    def bind_fix():
+        gate.wait()
+        return client.patch(
+            "/api/proxy-bindings",
+            json={"revision": rev, "refs": refs, "mode": "fixed", "node": n0},
+        ).status_code
+
+    if scenario == "bind_vs_bind":
+        def other():
+            gate.wait()
+            return client.patch(
+                "/api/proxy-bindings",
+                json={"revision": rev, "refs": refs, "mode": "direct"},
+            ).status_code
+    elif scenario == "disable_vs_fix":
+        def other():
+            gate.wait()
+            return client.patch(
+                "/api/proxies/" + n0,
+                json={"revision": rev, "enabled": False},
+            ).status_code
+    elif scenario == "delete_vs_fix":
+        def other():
+            gate.wait()
+            return client.post(
+                "/api/proxies/apply",
+                json={"revision": rev, "delete_id": n0, "plan": {refs[1]: n1}},
+            ).status_code
+    else:
+        def other():
+            gate.wait()
+            return ProxyPool(state).disable_failed(
+                n0,
+                version0,
+                ref=refs[0],
+                expected_binding={"mode": "pool", "node": ""},
+                reason="connect_timeout",
+            )["disabled"]
+
+    with ThreadPoolExecutor(2) as workers:
+        f1 = workers.submit(bind_fix)
+        f2 = workers.submit(other)
+        r1, r2 = f1.result(), f2.result()
+
+    snap = read(client)
+    modes = _modes_map(snap)
+    if scenario == "auto_disable_vs_fix":
+        assert r1 in (200, 409)
+        assert r2 is True
+        node = next(n for n in snap["nodes"] if n["id"] == n0)
+        assert node["enabled"] is False and node["auto_disabled"] is True
+        assert all(m != ("fixed", n0) for m in modes.values())
+    else:
+        assert sorted((r1, r2)) == [200, 409]
+        if scenario == "bind_vs_bind":
+            assert len({modes[r] for r in refs}) == 1
+        elif scenario == "delete_vs_fix":
+            if n0 not in snap["order"]:
+                assert all(node != n0 for _, node in modes.values())
+            else:
+                assert all(modes[r] == ("fixed", n0) for r in refs)
+        else:
+            node = next(n for n in snap["nodes"] if n["id"] == n0)
+            if not node["enabled"]:
+                assert all(m != ("fixed", n0) for m in modes.values())
+            else:
+                assert all(modes[r] == ("fixed", n0) for r in refs)

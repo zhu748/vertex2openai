@@ -334,6 +334,89 @@ def _next_entries_safe(state, ref):
     return [_node_entry(binding["node"], node)]
 
 
+def _draft_add(nodes, order, body):
+    uris = parse_proxy_list(body.text, default_scheme=body.scheme)
+    if not uris or len(uris) > 200 or (len(uris) > 1 and body.name):
+        raise ValueError("每次导入 1–200 条，批量添加请使用链接自带的备注。")
+    index = NodeIndex(nodes, order)
+    before = len(nodes)
+    for uri in uris:
+        index.include(uri, body.name)
+    if len(nodes) == before:
+        raise ValueError("所有节点均已存在，未重复添加。")
+
+
+def _draft_edit(nodes, body, node_id):
+    if node_id not in nodes:
+        raise ValueError("节点不存在。")
+    node = nodes[node_id]
+    if body.name is not None:
+        if not body.name.strip():
+            raise ValueError("请填写名称。")
+        node["name"] = body.name.strip()
+    if body.enabled is not None and node["enabled"] != body.enabled:
+        node.update(enabled=body.enabled, version=uuid4().hex)
+        _clear_auto_disabled(node)
+    if body.text:
+        uris = parse_proxy_list(body.text)
+        if len(uris) != 1:
+            raise ValueError("编辑时只能填写一个节点。")
+        uri = _validated(uris[0])
+        if any(proxy_identity(n["uri"]) == proxy_identity(uri)
+               for key, n in nodes.items() if key != node_id):
+            raise ValueError("此代理已存在。")
+        node.update(uri=uri, version=uuid4().hex)
+        _clear_auto_disabled(node)
+
+
+def _draft_bind(nodes, bindings, records, body):
+    if not body.refs:
+        raise ValueError("请选择要绑定的账号。")
+    for ref in body.refs:
+        if ref not in records:
+            raise ValueError("凭证不存在。")
+        selected = _choose(nodes, bindings.get(ref), body.mode, body.node)
+        if selected:
+            bindings[ref] = selected
+        else:
+            bindings.pop(ref, None)
+
+
+def _draft_assign(op, nodes, bindings, order, records, body):
+    removing = body.delete_id
+    if removing:
+        if removing not in nodes:
+            raise ValueError("代理已删除。")
+        targets = [ref for ref, b in bindings.items() if b["node"] == removing]
+        if any(bindings[ref]["mode"] != "random" for ref in targets):
+            raise ValueError("请先换绑手动固定的账号，再删除节点。")
+    else:
+        targets = []
+        for ref in dict.fromkeys(body.refs):
+            if ref not in records:
+                raise ValueError("凭证不存在。")
+            b = bindings.get(ref)
+            if not b or (b["mode"] == "random" and not b["node"]):
+                targets.append(ref)
+        if not targets:
+            raise ValueError("没有需要分配的账号，已有固定绑定已保留。")
+    choices = _candidates(nodes, removing)
+    if not choices and not removing:
+        raise ValueError("代理池中没有启用的节点。")
+    if op == "preview":
+        return {"revision": body.revision, "plan": {
+            ref: secrets.choice(choices) if choices else "" for ref in targets},
+            "empties_pool": bool(removing and len(nodes) == 1)}
+    if set(targets) != set(body.plan) or any(key not in (choices or [""]) for key in body.plan.values()):
+        raise PoolConflict("预览与当前绑定不一致，请重新预览。")
+    if removing:
+        del nodes[removing]
+        order.remove(removing)
+    for ref, key in body.plan.items():
+        bindings[ref] = {"mode": "random", "node": key}
+    return None
+
+
 class ProxyPool:
     def __init__(self, host):
         self.host = host
@@ -491,82 +574,18 @@ class ProxyPool:
             bindings = draft["proxy_bindings"] = dict(current.get("proxy_bindings", {}))
             order = draft["proxy_order"] = list(current.get("proxy_order", nodes))
             if op == "add":
-                uris = parse_proxy_list(body.text, default_scheme=body.scheme)
-                if not uris or len(uris) > 200 or (len(uris) > 1 and body.name):
-                    raise ValueError("每次导入 1–200 条，批量添加请使用链接自带的备注。")
-                index = NodeIndex(nodes, order)
-                before = len(nodes)
-                for uri in uris:
-                    index.include(uri, body.name)
-                if len(nodes) == before:
-                    raise ValueError("所有节点均已存在，未重复添加。")
+                _draft_add(nodes, order, body)
             elif op == "edit":
-                if node_id not in nodes:
-                    raise ValueError("节点不存在。")
-                node = nodes[node_id]
-                if body.name is not None:
-                    if not body.name.strip():
-                        raise ValueError("请填写名称。")
-                    node["name"] = body.name.strip()
-                if body.enabled is not None and node["enabled"] != body.enabled:
-                    node.update(enabled=body.enabled, version=uuid4().hex)
-                    _clear_auto_disabled(node)
-                if body.text:
-                    uris = parse_proxy_list(body.text)
-                    if len(uris) != 1:
-                        raise ValueError("编辑时只能填写一个节点。")
-                    uri = _validated(uris[0])
-                    if any(proxy_identity(n["uri"]) == proxy_identity(uri)
-                           for key, n in nodes.items() if key != node_id):
-                        raise ValueError("此代理已存在。")
-                    node.update(uri=uri, version=uuid4().hex)
-                    _clear_auto_disabled(node)
+                _draft_edit(nodes, body, node_id)
             elif op == "settings":
                 validate_order(nodes, body.order)
                 draft["proxy_order"] = list(body.order)
             elif op == "bind":
-                if not body.refs:
-                    raise ValueError("请选择要绑定的账号。")
-                for ref in body.refs:
-                    if ref not in records:
-                        raise ValueError("凭证不存在。")
-                    selected = _choose(nodes, bindings.get(ref), body.mode, body.node)
-                    if selected:
-                        bindings[ref] = selected
-                    else:
-                        bindings.pop(ref, None)
+                _draft_bind(nodes, bindings, records, body)
             elif op in ("preview", "apply"):
-                removing = body.delete_id
-                if removing:
-                    if removing not in nodes:
-                        raise ValueError("代理已删除。")
-                    targets = [ref for ref, b in bindings.items() if b["node"] == removing]
-                    if any(bindings[ref]["mode"] != "random" for ref in targets):
-                        raise ValueError("请先换绑手动固定的账号，再删除节点。")
-                else:
-                    targets = []
-                    for ref in dict.fromkeys(body.refs):
-                        if ref not in records:
-                            raise ValueError("凭证不存在。")
-                        b = bindings.get(ref)
-                        if not b or (b["mode"] == "random" and not b["node"]):
-                            targets.append(ref)
-                    if not targets:
-                        raise ValueError("没有需要分配的账号，已有固定绑定已保留。")
-                choices = _candidates(nodes, removing)
-                if not choices and not removing:
-                    raise ValueError("代理池中没有启用的节点。")
-                if op == "preview":
-                    return {"revision": body.revision, "plan": {
-                        ref: secrets.choice(choices) if choices else "" for ref in targets},
-                        "empties_pool": bool(removing and len(nodes) == 1)}
-                if set(targets) != set(body.plan) or any(key not in (choices or [""]) for key in body.plan.values()):
-                    raise PoolConflict("预览与当前绑定不一致，请重新预览。")
-                if removing:
-                    del nodes[removing]
-                    order.remove(removing)
-                for ref, key in body.plan.items():
-                    bindings[ref] = {"mode": "random", "node": key}
+                preview = _draft_assign(op, nodes, bindings, order, records, body)
+                if preview is not None:
+                    return preview
             else:
                 raise ValueError("未知操作。")
             expected = self._revision(draft, records)

@@ -374,7 +374,7 @@ def compute_stream_id(headers: Any, api_key: str, fingerprint: str) -> Tuple[str
     for h in ("idempotency-key", "x-idempotency-key"):
         try:
             v = (headers.get(h) or "").strip()
-        except Exception:
+        except (AttributeError, TypeError):
             v = ""
         if v:
             # 幂等键只做“同一用户 + 同一请求体”之内的显式身份：混入 API Key 与请求指纹，

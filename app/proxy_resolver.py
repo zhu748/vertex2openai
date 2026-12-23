@@ -179,7 +179,7 @@ def singbox_version() -> str:
         )
         first = (out.stdout or out.stderr or "").strip().splitlines()
         _SINGBOX_VERSION_CACHE = first[0].strip() if first else ""
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError):
         _SINGBOX_VERSION_CACHE = ""
     return _SINGBOX_VERSION_CACHE
 

@@ -140,7 +140,7 @@ def _qs(query: str) -> dict[str, str]:
     """查询串 → 单值 dict（重复键取首个；同名不同值时告警）。"""
     try:
         parsed = parse_qs(query or "", keep_blank_values=True)
-    except Exception:
+    except (ValueError, TypeError, AttributeError):
         return {}
     for key, values in parsed.items():
         # 同名不同值的重复参数（如 path=/a&path=/b）静默取首个会掩盖节点真实
@@ -339,7 +339,7 @@ def _parse_vmess(uri: str) -> dict:
     payload = uri[len("vmess://") :]
     try:
         data = json.loads(_b64decode_text(payload))
-    except Exception as e:
+    except (ValueError, TypeError, RecursionError) as e:
         raise ProxyResolveError(f"vmess 链接的 base64/JSON 无法解码：{e}") from e  # B904
     if not isinstance(data, dict):
         raise ProxyResolveError("vmess 链接解码后不是 JSON 对象。")
@@ -464,7 +464,7 @@ def _parse_ss(uri: str) -> dict:
         if ":" not in userinfo:  # base64(method:password)
             try:
                 userinfo = _b64decode_text(userinfo_raw)
-            except Exception:
+            except (ValueError, TypeError):
                 raise ProxyResolveError(
                     "ss 链接的 userinfo 无法解码（应为 base64(method:password)）。"
                 ) from None  # B904：解码失败细节对该用户错误无增量价值
@@ -473,7 +473,7 @@ def _parse_ss(uri: str) -> dict:
     else:  # 旧式：整体 base64(method:pass@host:port)
         try:
             decoded = _b64decode_text(body)
-        except Exception as e:
+        except (ValueError, TypeError) as e:
             raise ProxyResolveError(f"ss 链接无法解码：{e}") from e  # B904
         if "@" not in decoded:
             raise ProxyResolveError(
@@ -648,7 +648,7 @@ def validate_proxy_uri(uri: str) -> str:
             if parts.port is not None and parts.port < 1:
                 return "代理端口必须在 1–65535 范围内。"
             return ""
-        except Exception:
+        except (ValueError, TypeError):
             return "无法解析的代理地址，正确格式：协议://用户名:密码@主机:端口"
     if kind == "singbox":
         try:

@@ -62,7 +62,7 @@ from client_pool import passthrough_client_pool
 from proxy_resolver import ProxyResolveError, resolve_proxy_uri
 from proxy_failover import ProxyChain
 from proxy_tls import build_httpx_proxy
-from stream_cleanup import AttemptCancellation, stream_response_closer
+from stream_cleanup import AttemptCancellation, await_owned_close, stream_response_closer
 from streaming import (SSE_NO_BUFFER_HEADERS, sse_frames, with_heartbeats, is_event_stream, HEARTBEAT, GEMINI_HEARTBEAT_FRAME,
                        StreamDeadlineExceeded, reads_before_deadline, sse_separator)
 from resumable import (resumable_store, resolve_buffer, ResumableBuffer, ResumeRequestError, BufferCapacityError,
@@ -1282,9 +1282,7 @@ def native_replay_fingerprint(model: str, action: str, query: str, payload: byte
 
 
 async def _close_native_response(response: Response) -> None:
-    close = stream_response_closer(response)
-    with anyio.CancelScope(shield=True):
-        await close()
+    await await_owned_close(stream_response_closer(response)())
 
 
 async def _pump_native_buffer(buf: ResumableBuffer, response: Response, relay_terminal: _RetainedRelayTerminal) -> None:
@@ -1339,15 +1337,14 @@ async def _pump_native_buffer(buf: ResumableBuffer, response: Response, relay_te
     except Exception as exc:
         await buf.fail(str(exc), getattr(exc, "code", 502), within_deadline=True)
     finally:
-        with anyio.CancelScope(shield=True):
-            iterator = response.body_iterator
-            close_terminal = getattr(iterator, "aclose_terminal", None)
-            if terminal_error and close_terminal is not None:
-                # The buffered error is terminal even if no reader remains
-                # to observe it. Close the original lease as error, not cancel.
-                await close_terminal("error")
-            else:
-                await iterator.aclose()
+        iterator = response.body_iterator
+        close_terminal = getattr(iterator, "aclose_terminal", None)
+        if terminal_error and close_terminal is not None:
+            # The buffered error is terminal even if no reader remains
+            # to observe it. Close the original lease as error, not cancel.
+            await await_owned_close(close_terminal("error"))
+        else:
+            await await_owned_close(iterator.aclose())
 
 
 def _native_replay_response(request: Request, buf: ResumableBuffer, start: int, new: bool) -> Response:
