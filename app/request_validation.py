@@ -120,19 +120,7 @@ def _validate_content_parts(message, label):
                 raise SchemaValidationError(f"{part_label}.image_url.url must be a string")
 
 
-def validate_openai_request(request, *, sdk_schema=False):
-    """Keep unknown extensions, but reject shapes that cannot be converted safely.
-
-    Pydantic deliberately accepts arbitrary content/tool dictionaries for client
-    compatibility. Their known nested fields still need checking; otherwise an
-    AttributeError in a worker or stream becomes a misleading upstream 500.
-    """
-    validate_model_response_format(request)
-    validate_openai_audio(request)
-    validate_openai_logit_bias(request)
-    _validate_legacy_functions(request)
-    validate_openai_search(request)
-    validate_request_schemas(request, sdk=sdk_schema)
+def _validate_tools_and_choice(request):
     declared_names = set()
     for index, tool in enumerate(request.tools or []):
         if "function" in tool or tool.get("type") == "function":
@@ -144,11 +132,6 @@ def validate_openai_request(request, *, sdk_schema=False):
             declared_names.add(name)
         elif not is_builtin_search_tool(tool):
             raise SchemaValidationError(f"tools[{index}] has an unsupported tool type")
-    if request.n is not None:
-        if isinstance(request.n, bool) or not isinstance(request.n, int) or not 1 <= request.n <= MAX_CANDIDATES:
-            raise SchemaValidationError(f"n must be an integer between 1 and {MAX_CANDIDATES}")
-        if request.n > 1 and "candidate_count" not in mc.get_profile(request.model)["allowed_sampling"]:
-            raise SchemaValidationError("This model does not support n > 1")
     choice = request.tool_choice
     if isinstance(choice, dict) and (choice.get("type") == "function" or "function" in choice):
         if choice.get("type") not in (None, "function"):
@@ -169,6 +152,52 @@ def validate_openai_request(request, *, sdk_schema=False):
             raise SchemaValidationError("tool_choice 'required' requires at least one tool")
     validate_model_tool_choice(request.model, choice)
     validate_parallel_tool_calls(request)
+
+
+def _validate_message_tool_calls(message, label, strict_first):
+    call_ids = set()
+    for call_index, call in enumerate(message.tool_calls or []):
+        call_label = f"{label}.tool_calls[{call_index}]"
+        if call.get("type") not in (None, "function"):
+            raise SchemaValidationError(f"{call_label}.type must be function")
+        _function(call.get("function"), f"{call_label}.function")
+        call_id = call.get("id")
+        if call_id is not None and not isinstance(call_id, str):
+            raise SchemaValidationError(f"{call_label}.id must be a string")
+        if call_id:
+            if call_id in call_ids:
+                raise SchemaValidationError(f"{call_label}.id duplicates another call in this message")
+            call_ids.add(call_id)
+        parse_tool_arguments(call["function"].get("arguments"), label=f"{call_label}.function.arguments")
+        if "extra_content" in call:
+            checked_public_signature(google_metadata(call).get("thought_signature"))
+        if call_index == strict_first:
+            # Resolve before headers, credentials, or an upstream request, even in
+            # streaming mode. The adapter applies the same policy on actual replay.
+            literal = historical_literal_id(call, origin_slot(message, call_index), message._claude_literal_tool_ids,
+                                            opaque_ids=message._opaque_tool_call_ids)
+            history_call_signature(message, call_index, True, (literal,) if literal is not None else (), first=True)
+
+
+def validate_openai_request(request, *, sdk_schema=False):
+    """Keep unknown extensions, but reject shapes that cannot be converted safely.
+
+    Pydantic deliberately accepts arbitrary content/tool dictionaries for client
+    compatibility. Their known nested fields still need checking; otherwise an
+    AttributeError in a worker or stream becomes a misleading upstream 500.
+    """
+    validate_model_response_format(request)
+    validate_openai_audio(request)
+    validate_openai_logit_bias(request)
+    _validate_legacy_functions(request)
+    validate_openai_search(request)
+    validate_request_schemas(request, sdk=sdk_schema)
+    if request.n is not None:
+        if isinstance(request.n, bool) or not isinstance(request.n, int) or not 1 <= request.n <= MAX_CANDIDATES:
+            raise SchemaValidationError(f"n must be an integer between 1 and {MAX_CANDIDATES}")
+        if request.n > 1 and "candidate_count" not in mc.get_profile(request.model)["allowed_sampling"]:
+            raise SchemaValidationError("This model does not support n > 1")
+    _validate_tools_and_choice(request)
     # Only new adapter dispatches get here. An already committed resumable response
     # can still be read after its process-local signature entry has expired.
     strict_turn = (current_signature_turn_start(request.messages)
@@ -178,31 +207,10 @@ def validate_openai_request(request, *, sdk_schema=False):
         if message.role in ("assistant", "model") and (message.model_extra or {}).get("function_call") is not None:
             raise SchemaValidationError(f"{label}.function_call is not supported; use assistant tool_calls "
                                         "and tool results with matching tool_call_id")
-        call_ids = set()
         strict_first = (first_wire_call_index(message)
                         if strict_turn is not None and index >= strict_turn and message.role in ("assistant", "model")
                         and message.tool_calls else None)
-        for call_index, call in enumerate(message.tool_calls or []):
-            call_label = f"{label}.tool_calls[{call_index}]"
-            if call.get("type") not in (None, "function"):
-                raise SchemaValidationError(f"{call_label}.type must be function")
-            _function(call.get("function"), f"{call_label}.function")
-            call_id = call.get("id")
-            if call_id is not None and not isinstance(call_id, str):
-                raise SchemaValidationError(f"{call_label}.id must be a string")
-            if call_id:
-                if call_id in call_ids:
-                    raise SchemaValidationError(f"{call_label}.id duplicates another call in this message")
-                call_ids.add(call_id)
-            parse_tool_arguments(call["function"].get("arguments"), label=f"{call_label}.function.arguments")
-            if "extra_content" in call:
-                checked_public_signature(google_metadata(call).get("thought_signature"))
-            if call_index == strict_first:
-                # Resolve before headers, credentials, or an upstream request, even in
-                # streaming mode. The adapter applies the same policy on actual replay.
-                literal = historical_literal_id(call, origin_slot(message, call_index), message._claude_literal_tool_ids,
-                                                opaque_ids=message._opaque_tool_call_ids)
-                history_call_signature(message, call_index, True, (literal,) if literal is not None else (), first=True)
+        _validate_message_tool_calls(message, label, strict_first)
         _validate_content_parts(message, label)
         # Exact replay metadata can otherwise override and silently erase a
         # standard refusal. Do not guess where to move signed native parts.

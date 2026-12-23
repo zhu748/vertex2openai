@@ -639,41 +639,10 @@ def _parse_output_config(body: dict) -> tuple[Optional[dict], Any]:
     raise ClaudeRequestError(f"unsupported output_config.effort {normalized!r}")
 
 
-def anthropic_to_openai_request(body: dict, internal_model: str,
-                                require_max_tokens: bool = True) -> OpenAIRequest:
-    """Anthropic Messages 请求体 → 内部 OpenAIRequest。
-
-    max_tokens 的必填性由调用方决定（/v1/messages 必填，count_tokens 不要求）。
-    解析 / 校验失败抛 ClaudeRequestError（400 invalid_request_error）。
-    """
-    if not isinstance(body, dict):
-        raise ClaudeRequestError("request body must be a JSON object")
-
-    # ---- max_tokens：类型校验（必填性在路由层）----
-    max_tokens = _parse_max_tokens(body, require_max_tokens)
-
-    # ---- thinking：budget_tokens → reasoning_effort ----
-    extras: dict[str, Any] = {}
-    thinking_effort, thinking_pinned = _parse_thinking_block(body)
-    if thinking_effort is not None:
-        extras["reasoning_effort"] = thinking_effort
-
-    # ---- output_config.effort → reasoning_effort（仅在 thinking 未钉住时生效，对齐 vertex-master）----
-    response_format, effort_intent = _parse_output_config(body)
-    if effort_intent is not _EFFORT_UNSET and not thinking_pinned:
-        extras["reasoning_effort"] = effort_intent
-
-    # ---- 顶层 system ----
-    openai_messages: list[OpenAIMessage] = []
-    origin_cutoff = None
-    system_text = _instruction_text(body.get("system"), "system")
-    if system_text:
-        openai_messages.append(OpenAIMessage(role="system", content=system_text))
-
-    # ---- messages ----
-    raw_messages = body.get("messages")
+def _convert_claude_messages(raw_messages: Any, openai_messages: list[OpenAIMessage]) -> int | None:
     if not isinstance(raw_messages, list) or not raw_messages:
         raise ClaudeRequestError("messages must be a non-empty array")
+    origin_cutoff = None
     seen_turn = False
     for mi, message in enumerate(raw_messages):
         label = f"messages[{mi}]"
@@ -710,10 +679,10 @@ def anthropic_to_openai_request(body: dict, internal_model: str,
                 origin_cutoff = before
     if not openai_messages:
         raise ClaudeRequestError("messages did not contain supported content")
+    return origin_cutoff
 
-    # ---- tools / tool_choice ----
-    tools = _convert_tools(body.get("tools"))
-    raw_choice = body.get("tool_choice")
+
+def _parse_claude_tool_choice(raw_choice: Any, tools: list[dict], internal_model: str) -> tuple[Any, bool | None]:
     tool_choice = _convert_tool_choice(raw_choice, tools)
     parallel_tool_calls = None
     if isinstance(raw_choice, dict) and (disabled := raw_choice.get("disable_parallel_tool_use")) is not None:
@@ -722,11 +691,49 @@ def anthropic_to_openai_request(body: dict, internal_model: str,
         parallel_tool_calls = not disabled
     if tool_choice == "required" and not tools:
         raise ClaudeRequestError("tool_choice 'any' requires at least one tool")
-
     try:
         validate_model_tool_choice(internal_model, tool_choice)
     except SchemaValidationError as exc:
         raise ClaudeRequestError(str(exc)) from None
+    return tool_choice, parallel_tool_calls
+
+
+def anthropic_to_openai_request(body: dict, internal_model: str,
+                                require_max_tokens: bool = True) -> OpenAIRequest:
+    """Anthropic Messages 请求体 → 内部 OpenAIRequest。
+
+    max_tokens 的必填性由调用方决定（/v1/messages 必填，count_tokens 不要求）。
+    解析 / 校验失败抛 ClaudeRequestError（400 invalid_request_error）。
+    """
+    if not isinstance(body, dict):
+        raise ClaudeRequestError("request body must be a JSON object")
+
+    # ---- max_tokens：类型校验（必填性在路由层）----
+    max_tokens = _parse_max_tokens(body, require_max_tokens)
+
+    # ---- thinking：budget_tokens → reasoning_effort ----
+    extras: dict[str, Any] = {}
+    thinking_effort, thinking_pinned = _parse_thinking_block(body)
+    if thinking_effort is not None:
+        extras["reasoning_effort"] = thinking_effort
+
+    # ---- output_config.effort → reasoning_effort（仅在 thinking 未钉住时生效，对齐 vertex-master）----
+    response_format, effort_intent = _parse_output_config(body)
+    if effort_intent is not _EFFORT_UNSET and not thinking_pinned:
+        extras["reasoning_effort"] = effort_intent
+
+    # ---- 顶层 system ----
+    openai_messages: list[OpenAIMessage] = []
+    system_text = _instruction_text(body.get("system"), "system")
+    if system_text:
+        openai_messages.append(OpenAIMessage(role="system", content=system_text))
+
+    # ---- messages ----
+    origin_cutoff = _convert_claude_messages(body.get("messages"), openai_messages)
+
+    # ---- tools / tool_choice ----
+    tools = _convert_tools(body.get("tools"))
+    tool_choice, parallel_tool_calls = _parse_claude_tool_choice(body.get("tool_choice"), tools, internal_model)
 
     # ---- stop_sequences ----
     stop_sequences = body.get("stop_sequences")

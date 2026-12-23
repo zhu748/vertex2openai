@@ -729,6 +729,26 @@ def _apply_stream_meta_event(gen: "CookieGeneration", st: _StreamAttemptState, s
         st.tag_stopped = True
 
 
+def _thought_signature_frames(gen: "CookieGeneration", st: _StreamAttemptState,
+                              data: dict, preceding_kind: str | None) -> list[str]:
+    # extract_events emits a part's signature immediately after its
+    # source. A filtered thought has no visible slot to attach to.
+    part_kind = data.get("part_kind")
+    if not data.get("empty_part") and (preceding_kind is None or part_kind != preceding_kind):
+        part_kind = "signature_only"
+        data = {**data, "part_kind": part_kind}
+    signature = apply_wire_signature(data, st.ordinary_metadata, st.part_order)
+    if signature:
+        st.got_wire_signature = True
+    if part_kind == "text" and len(st.ordinary_metadata) - 1 in st.omitted_text_slots:
+        part_kind = "signature_only"
+    extra = thought_signature_extra(signature, part_kind)
+    if not extra:
+        return []
+    # 完整拓扑只在收尾时发送，避免逐帧重复全部历史。
+    return [*_ensure_role_frames(gen, st, announce=False), _choice_frame(gen, extra_content=extra)]
+
+
 async def _stream_attempt_frames(gen: "CookieGeneration", events: AsyncIterator, st: _StreamAttemptState, attempt: int):
     """消费单次尝试。首帧前可交回重试，发出错误终帧后跳过正常收尾。"""
     source_kind: str | None = None
@@ -774,24 +794,8 @@ async def _stream_attempt_frames(gen: "CookieGeneration", events: AsyncIterator,
             st.signature_origin.reject_topology()
 
         elif status == "thought_signature":
-            # extract_events emits a part's signature immediately after its
-            # source. A filtered thought has no visible slot to attach to.
-            part_kind = data.get("part_kind")
-            if not data.get("empty_part") and (preceding_kind is None or part_kind != preceding_kind):
-                part_kind = "signature_only"
-                data = {**data, "part_kind": part_kind}
-            signature = apply_wire_signature(data, st.ordinary_metadata, st.part_order)
-            if signature:
-                st.got_wire_signature = True
-            if (part_kind == "text" and
-                    len(st.ordinary_metadata) - 1 in st.omitted_text_slots):
-                part_kind = "signature_only"
-            extra = thought_signature_extra(signature, part_kind)
-            if extra:
-                # 完整拓扑只在收尾时发送，避免逐帧重复全部历史。
-                for frame in _ensure_role_frames(gen, st, announce=False):
-                    yield frame
-                yield _choice_frame(gen, extra_content=extra)
+            for frame in _thought_signature_frames(gen, st, data, preceding_kind):
+                yield frame
 
         elif status in ("text", "thought", "image", "thought_image"):
             if status in ("thought", "thought_image"):

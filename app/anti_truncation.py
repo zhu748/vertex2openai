@@ -868,19 +868,7 @@ class TextDecoder:
                 clipped.append((kind, value))
         return clipped
 
-    def cookie_event(self, status, data, *, buffered: bool = False):
-        if self.stopped_by_tag:
-            if buffered and status == "usage":
-                return [(status, data)]
-            return []
-        if self.finish_reason and status in ("function_call", "text", "thought", "image", "thought_image", "hidden_thought"):
-            raise AntiTruncationError("抗截断：结束标记之后仍有输出。")
-        if self.response_owner and status == "thought" and data and not data.isspace():
-            self.visible_reasoning = True
-        if status in ("thought_image", "hidden_thought"):
-            # A subsequent opaque signature belongs to this real source part,
-            # not a private transport call from earlier in the response.
-            self.last_call_owned = False
+    def _cookie_call_event(self, status, data):
         if status == "responses_partial_call":
             name = data.get("name")
             if not self.response_owner.owns(name, data.get("id"),
@@ -895,36 +883,65 @@ class TextDecoder:
                 self.finish_reason = "STOP"
                 return (events or []) + [("finish", "STOP")]
             return events
-        if status == "function_call":
-            if self.response_owner:
-                self.response_owner.owns(data.get("name"), data.get("id"), False, False)
-            events = self._cookie_call_output(data.get("name"), data.get("args"))
-            if events is None:
-                return [(status, data)]
-            if self.stopped_by_tag:
-                self.finish_reason = "STOP"
-                return events + [("finish", "STOP")]
-            return events
-        if status == "text":
-            if self.soliumbra_schema is not None:
-                return []
-            if not self.seen:
-                self.pending_size += len(data)
-                if self.pending_size > 8 * 1024 * 1024:
-                    raise AntiTruncationError("抗截断：未按正文函数输出的文本超出缓冲上限。")
-                if self.response_owner:
-                    if self.tag_stop:
-                        piece = self.tag_stop.clip(data, "plain")
-                        out = [(status, piece)] if piece else []
-                        if self.tag_stop.matched:
-                            self.stopped_by_tag = True
-                            self.visible |= bool(piece)
-                            self.finish_reason = "STOP"
-                            return out + [("finish", "STOP")]
-                        return out
-                    return [(status, data)]  # Provisional only; Responses never streams this collector.
-                self.pending_text.append((status, data))
+        if self.response_owner:
+            self.response_owner.owns(data.get("name"), data.get("id"), False, False)
+        events = self._cookie_call_output(data.get("name"), data.get("args"))
+        if events is None:
+            return [(status, data)]
+        if self.stopped_by_tag:
+            self.finish_reason = "STOP"
+            return events + [("finish", "STOP")]
+        return events
+
+    def _cookie_text_event(self, status, data):
+        if self.soliumbra_schema is not None or self.seen:
             return []
+        self.pending_size += len(data)
+        if self.pending_size > 8 * 1024 * 1024:
+            raise AntiTruncationError("抗截断：未按正文函数输出的文本超出缓冲上限。")
+        if self.response_owner:
+            if self.tag_stop:
+                piece = self.tag_stop.clip(data, "plain")
+                out = [(status, piece)] if piece else []
+                if self.tag_stop.matched:
+                    self.stopped_by_tag = True
+                    self.visible |= bool(piece)
+                    self.finish_reason = "STOP"
+                    return out + [("finish", "STOP")]
+                return out
+            return [(status, data)]  # Provisional only; Responses never streams this collector.
+        self.pending_text.append((status, data))
+        return []
+
+    def _cookie_finish_event(self, status, data):
+        pending = self.finish(data)
+        if pending and not isinstance(pending[0], tuple):
+            pending = [("text", p.text) for p in pending if getattr(p, "text", None)]
+        pending = self._clip_cookie_pending(pending)
+        if self.response_owner and not self.seen and self.pending_size:
+            self.visible = True
+        self.visible |= any(kind == "text" and value for kind, value in pending)
+        if self.stopped_by_tag:
+            self.finish_reason = "STOP"
+            return pending + [("finish", "STOP")]
+        self.validate_end()
+        return pending + [(status, data)]
+
+    def cookie_event(self, status, data, *, buffered: bool = False):
+        if self.stopped_by_tag:
+            return [(status, data)] if buffered and status == "usage" else []
+        if self.finish_reason and status in ("function_call", "text", "thought", "image", "thought_image", "hidden_thought"):
+            raise AntiTruncationError("抗截断：结束标记之后仍有输出。")
+        if self.response_owner and status == "thought" and data and not data.isspace():
+            self.visible_reasoning = True
+        if status in ("thought_image", "hidden_thought"):
+            # A subsequent opaque signature belongs to this real source part,
+            # not a private transport call from earlier in the response.
+            self.last_call_owned = False
+        if status in ("responses_partial_call", "function_call"):
+            return self._cookie_call_event(status, data)
+        if status == "text":
+            return self._cookie_text_event(status, data)
         if status == "thought_signature":
             if self.last_call_owned and data.get("part_kind") == "signature_only":
                 return []
@@ -936,18 +953,7 @@ class TextDecoder:
                 self.pending_text.append((status, data))
                 return []
         if status == "finish":
-            pending = self.finish(data)
-            if pending and not isinstance(pending[0], tuple):
-                pending = [("text", p.text) for p in pending if getattr(p, "text", None)]
-            pending = self._clip_cookie_pending(pending)
-            if self.response_owner and not self.seen and self.pending_size:
-                self.visible = True
-            self.visible |= any(kind == "text" and value for kind, value in pending)
-            if self.stopped_by_tag:
-                self.finish_reason = "STOP"
-                return pending + [("finish", "STOP")]
-            self.validate_end()
-            return pending + [(status, data)]
+            return self._cookie_finish_event(status, data)
         return [(status, data)]
 
     async def _drain_cookie_tail_usage(self, iterator) -> None:

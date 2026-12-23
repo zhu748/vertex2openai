@@ -256,6 +256,93 @@ class _History:
         if self.pending:
             _field_error(param, "each function call must have a matching function_call_output before the next turn")
 
+    def _add_function_output(self, item, param):
+        _fields(item, {"type", "id", "status", "call_id", "output"}, param)
+        call_id = _text(item.get("call_id"), f"{param}.call_id", nonempty=True, maximum=_MAX_ID)
+        if call_id not in self.pending:
+            _field_error(f"{param}.call_id", "does not match an unanswered call in the immediately preceding batch")
+        if item.get("status") not in (None, "completed"):
+            _field_error(f"{param}.status", "function outputs must be complete")
+        output = _function_output(item.get("output"), f"{param}.output")
+        self._flush()
+        self.pending.remove(call_id)
+        self.in_results = True
+        self.messages.append(OpenAIMessage(role="tool", tool_call_id=call_id, content=output))
+
+    def _add_function_call(self, item, param):
+        _fields(item, {"type", "id", "status", "call_id", "name", "arguments", "extra_content"}, param)
+        if item.get("status") not in (None, "completed"):
+            _field_error(f"{param}.status", "historical calls must be complete")
+        self._stage()
+        call_id = _text(item.get("call_id"), f"{param}.call_id", nonempty=True, maximum=_MAX_ID)
+        if call_id in self.pending or len(self.pending) >= MAX_TOOL_CALLS:
+            _field_error(f"{param}.call_id", "duplicate ID or too many calls in this batch")
+        name = _name(item.get("name"), f"{param}.name")
+        arguments = _text(item.get("arguments"), f"{param}.arguments", nonempty=True)
+        if (plain_argument_is_blank(arguments) if type(arguments) is str else not arguments.strip()):
+            _field_error(f"{param}.arguments", "must contain a JSON object")
+        parse_tool_arguments(arguments, label=f"{param}.arguments")
+        call = {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+        if extra := _call_extra(item, param):
+            call["extra_content"] = extra
+        bridge = (item.get("extra_content") or {}).get("vertex2openai")
+        if bridge is not None:
+            _fields(bridge, {_ASSISTANT_EXTRA}, f"{param}.extra_content.vertex2openai")
+            if carried := bridge.get(_ASSISTANT_EXTRA):
+                if self.extra is not None or self.assistant.get("tool_calls"):
+                    _field_error(f"{param}.extra_content", "assistant metadata must be carried only once")
+                self.extra = _assistant_extra({"extra_content": carried}, param)
+        self.assistant.setdefault("tool_calls", []).append(call)
+        # Missing is distinct from a supplied null, unknown or otherwise
+        # unusable hint. Neither form alters the public/native call_id.
+        self.tool_item_tokens.append(responses_item_token(item["id"]) if "id" in item else None)
+        self.pending.add(call_id)
+
+    def _add_message(self, item, param):
+        _fields(item, {"type", "id", "status", "role", "content", "extra_content"}, param)
+        role = item.get("role")
+        if role not in ("user", "system", "developer", "assistant"):
+            _field_error(f"{param}.role", "must be user, system, developer, or assistant")
+        if item.get("status") not in _HISTORY_STATUS:
+            _field_error(f"{param}.status", "input message is not complete enough to replay")
+        content = _message_content(item.get("content"), role, f"{param}.content")
+        if role != "assistant":
+            if item.get("extra_content") is not None:
+                _field_error(f"{param}.extra_content", "only assistant output may carry this extension")
+            self._flush()
+            self.messages.append(OpenAIMessage(role=role, content=content))
+            self.conversation |= role == "user" and bool(content)
+            return
+        if "content" in self.assistant:
+            self._flush()
+        self._stage()
+        self.assistant["content"] = content
+        if extra := _assistant_extra(item, param):
+            if self.extra is not None:
+                _field_error(f"{param}.extra_content", "assistant metadata must be carried only once")
+            self.extra = extra
+
+    def _add_reasoning(self, item, param):
+        _fields(item, {"type", "id", "status", "content", "summary", "extra_content"}, param)
+        if item.get("status") not in _HISTORY_STATUS or item.get("summary") not in (None, []):
+            _field_error(param, "only this gateway's visible reasoning can be replayed")
+        content = item.get("content")
+        if not isinstance(content, list) or not 0 < len(content) <= _MAX_HISTORY_ITEMS:
+            _field_error(f"{param}.content", "must contain visible reasoning_text")
+        texts = []
+        for index, part in enumerate(content):
+            path = f"{param}.content[{index}]"
+            _fields(part, {"type", "text"}, path)
+            if part.get("type") != "reasoning_text":
+                _field_error(path, "expected a reasoning_text part")
+            texts.append(_text(part.get("text"), f"{path}.text"))
+        # A new reasoning item starts a new assistant turn; the gateway's
+        # projection puts optional reasoning before its message and calls.
+        self._flush()
+        self._stage()
+        self.assistant["reasoning_content"] = "".join(texts)
+        self.extra = _assistant_extra(item, param)
+
     def add(self, item, param):
         if not isinstance(item, dict):
             _field_error(param, "must be an input item object")
@@ -263,93 +350,17 @@ class _History:
         if item.get("id") is not None:
             _text(item["id"], f"{param}.id", nonempty=True, maximum=_MAX_ID)
         if kind == "function_call_output":
-            _fields(item, {"type", "id", "status", "call_id", "output"}, param)
-            call_id = _text(item.get("call_id"), f"{param}.call_id", nonempty=True, maximum=_MAX_ID)
-            if call_id not in self.pending:
-                _field_error(f"{param}.call_id", "does not match an unanswered call in the immediately preceding batch")
-            if item.get("status") not in (None, "completed"):
-                _field_error(f"{param}.status", "function outputs must be complete")
-            output = _function_output(item.get("output"), f"{param}.output")
-            self._flush()
-            self.pending.remove(call_id)
-            self.in_results = True
-            self.messages.append(OpenAIMessage(role="tool", tool_call_id=call_id, content=output))
+            self._add_function_output(item, param)
             return
-
         if self.in_results or kind != "function_call":
             self._require_results(param)
         self.in_results = False
         if kind == "function_call":
-            _fields(item, {"type", "id", "status", "call_id", "name", "arguments", "extra_content"}, param)
-            if item.get("status") not in (None, "completed"):
-                _field_error(f"{param}.status", "historical calls must be complete")
-            self._stage()
-            call_id = _text(item.get("call_id"), f"{param}.call_id", nonempty=True, maximum=_MAX_ID)
-            if call_id in self.pending or len(self.pending) >= MAX_TOOL_CALLS:
-                _field_error(f"{param}.call_id", "duplicate ID or too many calls in this batch")
-            name = _name(item.get("name"), f"{param}.name")
-            arguments = _text(item.get("arguments"), f"{param}.arguments", nonempty=True)
-            if (plain_argument_is_blank(arguments) if type(arguments) is str else not arguments.strip()):
-                _field_error(f"{param}.arguments", "must contain a JSON object")
-            parse_tool_arguments(arguments, label=f"{param}.arguments")
-            call = {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
-            if extra := _call_extra(item, param):
-                call["extra_content"] = extra
-            bridge = (item.get("extra_content") or {}).get("vertex2openai")
-            if bridge is not None:
-                _fields(bridge, {_ASSISTANT_EXTRA}, f"{param}.extra_content.vertex2openai")
-                if carried := bridge.get(_ASSISTANT_EXTRA):
-                    if self.extra is not None or self.assistant.get("tool_calls"):
-                        _field_error(f"{param}.extra_content", "assistant metadata must be carried only once")
-                    self.extra = _assistant_extra({"extra_content": carried}, param)
-            self.assistant.setdefault("tool_calls", []).append(call)
-            # Missing is distinct from a supplied null, unknown or otherwise
-            # unusable hint. Neither form alters the public/native call_id.
-            self.tool_item_tokens.append(responses_item_token(item["id"]) if "id" in item else None)
-            self.pending.add(call_id)
+            self._add_function_call(item, param)
         elif kind == "message":
-            _fields(item, {"type", "id", "status", "role", "content", "extra_content"}, param)
-            role = item.get("role")
-            if role not in ("user", "system", "developer", "assistant"):
-                _field_error(f"{param}.role", "must be user, system, developer, or assistant")
-            if item.get("status") not in _HISTORY_STATUS:
-                _field_error(f"{param}.status", "input message is not complete enough to replay")
-            content = _message_content(item.get("content"), role, f"{param}.content")
-            if role != "assistant":
-                if item.get("extra_content") is not None:
-                    _field_error(f"{param}.extra_content", "only assistant output may carry this extension")
-                self._flush()
-                self.messages.append(OpenAIMessage(role=role, content=content))
-                self.conversation |= role == "user" and bool(content)
-            else:
-                if "content" in self.assistant:
-                    self._flush()
-                self._stage()
-                self.assistant["content"] = content
-                if extra := _assistant_extra(item, param):
-                    if self.extra is not None:
-                        _field_error(f"{param}.extra_content", "assistant metadata must be carried only once")
-                    self.extra = extra
+            self._add_message(item, param)
         elif kind == "reasoning":
-            _fields(item, {"type", "id", "status", "content", "summary", "extra_content"}, param)
-            if item.get("status") not in _HISTORY_STATUS or item.get("summary") not in (None, []):
-                _field_error(param, "only this gateway's visible reasoning can be replayed")
-            content = item.get("content")
-            if not isinstance(content, list) or not 0 < len(content) <= _MAX_HISTORY_ITEMS:
-                _field_error(f"{param}.content", "must contain visible reasoning_text")
-            texts = []
-            for index, part in enumerate(content):
-                path = f"{param}.content[{index}]"
-                _fields(part, {"type", "text"}, path)
-                if part.get("type") != "reasoning_text":
-                    _field_error(path, "expected a reasoning_text part")
-                texts.append(_text(part.get("text"), f"{path}.text"))
-            # A new reasoning item starts a new assistant turn; the gateway's
-            # projection puts optional reasoning before its message and calls.
-            self._flush()
-            self._stage()
-            self.assistant["reasoning_content"] = "".join(texts)
-            self.extra = _assistant_extra(item, param)
+            self._add_reasoning(item, param)
         else:
             _field_error(f"{param}.type", "unsupported item; use full message and function history")
 

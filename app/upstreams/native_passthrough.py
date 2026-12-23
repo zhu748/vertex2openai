@@ -467,6 +467,26 @@ def _unexpected_stream_type(upstream: httpx.Response, plan: _NativePlan) -> bool
             and not is_event_stream(content_type))
 
 
+async def _open_native_route(record: dict, plan: _NativePlan, budget: _RetryBudget,
+                             fastapi_request: Request,
+                             retained_setup_owner: Any) -> tuple[_NativeRoute | None, Response | None]:
+    if budget.attempts and retained_setup_owner is None:
+        stats.add_retry()
+    try:
+        proxies = await _prepare_native_proxy(record)
+    except ProxyResolveError as error:
+        _retained_setup_checkpoint(retained_setup_owner, key_attempts=budget.attempts)
+        log.error(f"[Gemini 透传] 出站代理不可用：{error}")
+        if budget.exhausted:
+            return None, _native_error(502, f"出站代理不可用：{error}", "UNAVAILABLE")
+        if not await budget.wait(fastapi_request):
+            return None, Response(status_code=499)
+        return None, None
+    _retained_setup_checkpoint(retained_setup_owner)
+    guard = FirstReplyGuard(plan.model_id, seconds=plan.fr_seconds if plan.is_stream else 0.0)
+    return _NativeRoute(record, proxies, guard), None
+
+
 async def passthrough_request_impl(fastapi_request: Request, model: str, action: str,
                                    query: str, payload: bytes) -> Response | JSONResponse:
     """Run native attempts until delivery or a terminal error.
@@ -508,24 +528,15 @@ async def passthrough_request_impl(fastapi_request: Request, model: str, action:
             record = manager.get_express_record(exclude_key=previous_key)
             if record is None:
                 break
-            if budget.attempts and retained_setup_owner is None:
-                stats.add_retry()
             previous_key = record["key"]
             locations.use_default = False
-            try:
-                proxies = await _prepare_native_proxy(record)
-            except ProxyResolveError as error:
-                _retained_setup_checkpoint(retained_setup_owner, key_attempts=budget.attempts)
-                log.error(f"[Gemini 透传] 出站代理不可用：{error}")
-                if budget.exhausted:
-                    return _native_error(502, f"出站代理不可用：{error}", "UNAVAILABLE")
-                if not await budget.wait(fastapi_request):
-                    return Response(status_code=499)
+            route, error_response = await _open_native_route(
+                record, plan, budget, fastapi_request, retained_setup_owner,
+            )
+            if error_response is not None:
+                return error_response
+            if route is None:
                 continue
-
-            _retained_setup_checkpoint(retained_setup_owner)
-            guard = FirstReplyGuard(plan.model_id, seconds=plan.fr_seconds if plan.is_stream else 0.0)
-            route = _NativeRoute(record, proxies, guard)
 
         path = locations.path(route.record)
         # For retained requests, count a key retry only once dispatch is imminent.
