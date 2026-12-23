@@ -62,7 +62,7 @@ from client_pool import passthrough_client_pool
 from proxy_resolver import ProxyResolveError, resolve_proxy_uri
 from proxy_failover import ProxyChain
 from proxy_tls import build_httpx_proxy
-from stream_cleanup import AttemptCancellation
+from stream_cleanup import AttemptCancellation, stream_response_closer
 from streaming import (SSE_NO_BUFFER_HEADERS, sse_frames, with_heartbeats, is_event_stream, HEARTBEAT, GEMINI_HEARTBEAT_FRAME,
                        StreamDeadlineExceeded, reads_before_deadline, sse_separator)
 from resumable import (resumable_store, resolve_buffer, ResumableBuffer, ResumeRequestError, BufferCapacityError,
@@ -1278,10 +1278,8 @@ async def resumable_native(request: Request, api_key: str, model: str, action: s
         return None  # a lookup cannot allocate a buffer for a fresh request
     buf, new, start, _source = resolved
 
-    async def close_response(response: Response):
-        # getattr 默认值不能急切求值：传入无 body_iterator 的 Response 时
-        # 会在判定前就抛 AttributeError（同类代码 streaming.py 已有保护）。
-        close = getattr(response, "aclose", None) or response.body_iterator.aclose
+    async def close_response(response: Response) -> None:
+        close = stream_response_closer(response)
         with anyio.CancelScope(shield=True):
             await close()
 

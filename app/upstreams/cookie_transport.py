@@ -4,6 +4,7 @@ Owns upstream error classification, raw event reads, tool-protocol fallback and
 first-reply/proxy handling. It does not construct downstream API responses.
 """
 
+import inspect
 import json
 import time
 from typing import Any, AsyncGenerator, AsyncIterator, Callable, Optional
@@ -603,7 +604,7 @@ async def _execute_stream_request_generator_raw(
             body = replacement
             continue
         fallback = fallback_body() if callable(fallback_body) else fallback_body
-        if hasattr(fallback, "__await__"):
+        if inspect.isawaitable(fallback):
             fallback = await fallback
             await check_private_retry()
         if thinking_adjusted:

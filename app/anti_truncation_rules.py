@@ -257,13 +257,8 @@ def transport_tool_bypass_reason(
     return None
 
 
-def prepare_meow_fields(request: Any, schema: dict) -> tuple[Any, dict[str, str]] | None:
-    """Port of meow-compat.mjs: deterministically order soliumbra_reply fields via wire aliases.
-
-    Validates the complete Meowssiah 2.1.5+ sync signature before modifying the
-    declaration or owned history keys. Never mutates the input request.
-    """
-    messages = list(getattr(request, "messages", None) or ())
+def _match_meow_sync(messages: list[Any]) -> tuple[Any, Any, dict] | None:
+    """Validate the trailing 3-message Meowssiah sync signature and decode its JSON payload."""
     if len(messages) < 3:
         return None
     prompt, sync, result = messages[-3], messages[-2], messages[-1]
@@ -281,15 +276,17 @@ def prepare_meow_fields(request: Any, schema: dict) -> tuple[Any, dict[str, str]
         or not isinstance(result.content, str)
     ):
         return None
-
     try:
         data = json.loads(result.content)
     except (ValueError, TypeError):
         return None
     if not isinstance(data, dict):
         return None
+    return prompt, result, data
 
-    props = schema["properties"]
+
+def _meow_wire_aliases(props: dict) -> tuple[list[str], bool, dict[str, str], dict[str, str], Any]:
+    """Build deterministic wire aliases and a reference rewriter for soliumbra_reply fields."""
     order = soliumbra_field_order(props)
     legacy = len(order) == 2 and order[1] == "game_content" and "nya_oath" not in props
     if "nya_oath" in props:
@@ -303,7 +300,6 @@ def prepare_meow_fields(request: Any, schema: dict) -> tuple[Any, dict[str, str]
             safe = _WIRE_SAFE_KEY_RE.sub("_", key) or "field"
             wire_names[key] = f"p{index:0{width}d}_{safe}"
     original_names = {wire: key for key, wire in wire_names.items()}
-
     reply_fields = [wire_names[k] for k in order if k not in ("think_nya", "nya_oath")]
 
     def replace_refs(text: str) -> str:
@@ -315,9 +311,14 @@ def prepare_meow_fields(request: Any, schema: dict) -> tuple[Any, dict[str, str]
 
         return _MEOW_FIELD_REF_RE.sub(_sub, text)
 
-    status = _MEOW_TEMPLATES.get(prompt.content)
+    return order, legacy, wire_names, original_names, replace_refs
+
+
+def _match_meow_prompt(prompt_content: str, data: dict, replace_refs: Any) -> tuple[str, str] | None:
+    """Match an exact Meowssiah prompt template or deep-think prompt and rewrite field references."""
+    status = _MEOW_TEMPLATES.get(prompt_content)
     if status is not None:
-        translated_prompt = replace_refs(prompt.content)
+        translated_prompt = replace_refs(prompt_content)
     else:
         steps = data.get("deep_think_required_steps")
         if (
@@ -330,7 +331,7 @@ def prepare_meow_fields(request: Any, schema: dict) -> tuple[Any, dict[str, str]
         prefix = _MEOW_DEEP_START + f"并且必须在 think_nya 中显式标出序号逐段推演全部 {len(steps)} 个必答维度："
         block = "；".join(steps)
         suffix = "，严禁漏掉或合并任何一步喵！" + _MEOW_DEEP_END
-        if prompt.content != prefix + block + suffix:
+        if prompt_content != prefix + block + suffix:
             return None
         status = (
             f"喵呼呼，收到人类的指令啦！本轮已开启【深度大思考模式】，请立刻调用 soliumbra_reply，"
@@ -339,10 +340,13 @@ def prepare_meow_fields(request: Any, schema: dict) -> tuple[Any, dict[str, str]
             f"推演完毕后再写出最精彩生动的完整回复喵！"
         )
         translated_prompt = replace_refs(prefix) + block + replace_refs(suffix)
+    return (status, translated_prompt) if data.get("status") == status else None
 
-    if data.get("status") != status:
-        return None
 
+def _rewrite_meow_history(
+    messages: list[Any], wire_names: dict[str, str], original_names: dict[str, str], legacy: bool
+) -> list[Any] | None:
+    """Alias historical soliumbra_reply tool call argument keys without mutating input messages."""
     updated_messages = list(messages)
     for idx, msg in enumerate(messages):
         if msg.role != "assistant":
@@ -381,7 +385,31 @@ def prepare_meow_fields(request: Any, schema: dict) -> tuple[Any, dict[str, str]
                     },
                 })
         updated_messages[idx] = msg.model_copy(update={"tool_calls": new_calls})
+    return updated_messages
 
+
+def prepare_meow_fields(request: Any, schema: dict) -> tuple[Any, dict[str, str]] | None:
+    """Port of meow-compat.mjs: deterministically order soliumbra_reply fields via wire aliases.
+
+    Validates the complete Meowssiah 2.1.5+ sync signature before modifying the
+    declaration or owned history keys. Never mutates the input request.
+    """
+    messages = list(getattr(request, "messages", None) or ())
+    matched_sync = _match_meow_sync(messages)
+    if matched_sync is None:
+        return None
+    prompt, result, data = matched_sync
+
+    props = schema["properties"]
+    order, legacy, wire_names, original_names, replace_refs = _meow_wire_aliases(props)
+    matched_prompt = _match_meow_prompt(prompt.content, data, replace_refs)
+    if matched_prompt is None:
+        return None
+    status, translated_prompt = matched_prompt
+
+    updated_messages = _rewrite_meow_history(messages, wire_names, original_names, legacy)
+    if updated_messages is None:
+        return None
     updated_messages[-3] = prompt.model_copy(update={"content": translated_prompt})
     translated_status = replace_refs(status)
     if translated_status != status:
@@ -404,5 +432,4 @@ def prepare_meow_fields(request: Any, schema: dict) -> tuple[Any, dict[str, str]
         )
         for tool in (request.tools or [])
     ]
-    updated_request = request.model_copy(update={"messages": updated_messages, "tools": updated_tools})
-    return updated_request, original_names
+    return request.model_copy(update={"messages": updated_messages, "tools": updated_tools}), original_names

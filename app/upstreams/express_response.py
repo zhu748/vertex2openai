@@ -545,6 +545,24 @@ def _paced_slices(text: str, starts: range, size: int) -> Iterator[str]:
     return (text[i:i + size] for i in starts)
 
 
+def _content_chunks(content: str) -> tuple[Any, bool, float]:
+    """Choose streaming slice strategy for fake-stream text vs giant image payloads."""
+    if len(content) > GIANT_CONTENT_THRESHOLD:
+        # Yield 256 KiB slices lazily to avoid holding a second full copy in memory;
+        # sleep(0) yields to the event loop without adding artificial image latency.
+        return iter_giant_content(content), True, 0.0
+    if "![Image](data:image/" in content:
+        return ([content] if content else []), False, 0.01
+    chunk_size = max(1, math.ceil(len(content) / 10)) if content else 1
+    starts = range(0, len(content), chunk_size)
+    if type(content) is str and len(content) >= GIANT_CONTENT_SLICE:
+        # Slow readers need only the current paced slice, not ten large copies.
+        pieces: Any = _paced_slices(content, starts, chunk_size)
+    else:
+        pieces = [content[i:i + chunk_size] for i in starts]
+    return pieces, len(starts) > 1, 0.01
+
+
 async def chunk_openai_response_dict_for_sse(
     openai_response_dict: Dict[str, Any],
     response_id_override: Optional[str] = None,
@@ -570,8 +588,6 @@ async def chunk_openai_response_dict_for_sse(
     for choice_idx, choice in sorted(indexed, key=lambda pair: pair[0]):
         message = choice.get("message", {})
         final_finish_reason = choice.get("finish_reason", "stop")
-        # 假流式首帧同样补 role:"assistant"，与真流式/Cookie 通道及 OpenAI
-        # 官方帧序对齐。默认参数绑定避免闭包延迟绑定（B023）。
         first_delta_pending = {"v": True}
 
         def _sse(delta: dict, *, finish_reason: Optional[str] = None,
@@ -583,18 +599,14 @@ async def chunk_openai_response_dict_for_sse(
             item = {"index": _choice_idx, "delta": delta, "finish_reason": finish_reason}
             if logprobs is not None:
                 item["logprobs"] = logprobs
-            payload = {
+            return sse_frame({
                 "id": resp_id,
                 "object": "chat.completion.chunk",
                 "created": created_time,
                 "model": model_name,
                 "choices": [item],
-            }
-            return sse_frame(payload)
+            })
 
-        # A response may legitimately mix thoughts, visible text, tool calls and
-        # message-level signature metadata in the same assistant turn. Emit each
-        # independently instead of the old mutually-exclusive tool/text branches.
         if message.get("extra_content") is not None:
             yield _sse({"extra_content": message["extra_content"]})
 
@@ -607,51 +619,10 @@ async def chunk_openai_response_dict_for_sse(
                 await asyncio.sleep(pause)
 
         if actual_content is not None:
-            content_to_chunk = actual_content
-            # Keep generated images whole; chunk ordinary text for fake-stream UX.
-            # 超大 content（4K 生图 base64）优先按内存分帧：单帧发射会在
-            # json.dumps + f"data:..." + ASGI encode 同一瞬间再造三份全量
-            # 拷贝，叠加转换链后 512MB 容器（Render 免费档）直接 OOMKill
-            # ——进程级 SIGKILL，无 Python 异常，表现为“收到首个上游分片
-            # 后服务崩溃重启”。切片拼接结果与单帧逐字节一致（见
-            # message_processing.slice_giant_content）。
-            #
-            # 惰性发射（2026-11 第二轮）：旧实现 pieces = slice_giant_content(...)
-            # 会先把全部切片物化成第二份全量拷贝（原文仍被
-            # openai_response_dict 引用），发射阶段恒驻 2×content；改为
-            # iter_giant_content 按需产片，每帧只在 yield 瞬间存在一个
-            # 256KiB 切片，峰值降为 1×+256KiB。
-            #
-            # 步进节奏（2026-11 第三轮）：巨帧切片不再逐帧 sleep 0.01——
-            # data URL 对前端不可增量渲染（收完才能显示），步进是纯延迟
-            #（4K ≈52-160 帧 → 0.5-1.6s，2K ≈16 帧 → 160ms），且 Cookie
-            # 通道同路径从不步进。改 sleep(0) 仅让出事件循环，慢客户端由
-            # TCP 背压自然限速；文本假流式的 10 段节奏保持 0.01 不变。
-            if len(content_to_chunk) > GIANT_CONTENT_THRESHOLD:
-                pieces: Any = iter_giant_content(content_to_chunk)
-                multi_frame = True
-                frame_pause = 0.0
-            elif "![Image](data:image/" in content_to_chunk:
-                pieces = [content_to_chunk] if content_to_chunk else []
-                multi_frame = False
-                frame_pause = 0.01
-            else:
-                chunk_size = (
-                    max(1, math.ceil(len(content_to_chunk) / 10))
-                    if content_to_chunk
-                    else 1
-                )
-                starts = range(0, len(content_to_chunk), chunk_size)
-                if type(content_to_chunk) is str and len(content_to_chunk) >= GIANT_CONTENT_SLICE:
-                    # Slow readers need only the current paced slice, not ten large copies.
-                    pieces = _paced_slices(content_to_chunk, starts, chunk_size)
-                else:
-                    pieces = [content_to_chunk[i:i + chunk_size] for i in starts]
-                multi_frame = len(starts) > 1
-                frame_pause = 0.01
-            if not content_to_chunk and not reasoning_content:
+            if not actual_content and not reasoning_content:
                 yield _sse({"content": ""})
             else:
+                pieces, multi_frame, frame_pause = _content_chunks(actual_content)
                 for piece in pieces:
                     yield _sse({"content": piece})
                     if multi_frame:
