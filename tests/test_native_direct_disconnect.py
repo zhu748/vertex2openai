@@ -21,21 +21,14 @@ from upstreams import cookie_native, native_passthrough
 
 class NativeDisconnectTests(unittest.IsolatedAsyncioTestCase):
     async def _request(self, *, channel, action, stream=False):
-        disconnect = asyncio.Event()
         release, entered, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
-        received = 0
-        messages = []
-        async def receive():
-            nonlocal received
-            received += 1
-            if received == 1:
-                return {"type": "http.request", "body": b'{"contents":[{"parts":[{"text":"hi"}]}]}',
-                        "more_body": False}
-            await disconnect.wait()
-            return {"type": "http.disconnect"}
-
-        async def send(message):
-            messages.append(message)
+        path = f"/v1beta/models/gemini-2.5-flash:{action}"
+        peer = Peer(
+            path,
+            payload={"contents": [{"parts": [{"text": "hi"}]}]},
+            query=b"alt=json",
+            headers=[(b"x-goog-api-key", b"test-key")],
+        )
 
         async def upstream(*args, **kwargs):
             if stream:
@@ -49,12 +42,6 @@ class NativeDisconnectTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 closed.set()
 
-        path = f"/v1beta/models/gemini-2.5-flash:{action}"
-        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
-                 "http_version": "1.1", "method": "POST", "scheme": "http", "path": path,
-                 "raw_path": path.encode(), "query_string": b"alt=json", "server": ("test", 80),
-                 "client": ("test", 1), "root_path": "", "headers": [
-                     (b"content-type", b"application/json"), (b"x-goog-api-key", b"test-key")]}
         cookie = channel == "cookie"
         initial = generation_limiter.active
         with (patch.object(app.state.express_key_manager, "get_total_keys", return_value=int(not cookie)),
@@ -65,19 +52,20 @@ class NativeDisconnectTests(unittest.IsolatedAsyncioTestCase):
             if stream:
                 # A successful handoff retains the leased array body through
                 # ASGI delivery. The cancellation helper must not consume it.
-                await asyncio.wait_for(app(scope, receive, send), 1)
+                await asyncio.wait_for(peer.run(), 1)
             else:
-                task = asyncio.create_task(app(scope, receive, send))
+                task = asyncio.create_task(peer.run())
                 try:
                     await asyncio.wait_for(entered.wait(), 1)
                     self.assertEqual(generation_limiter.active, initial + 1)
-                    disconnect.set()
-                    await asyncio.wait_for(scope["state"]["client_connection"].event.wait(), 1)
+                    await peer.drop()
+                    await asyncio.wait_for(peer.scope["state"]["client_connection"].event.wait(), 1)
                     await asyncio.wait_for(closed.wait(), .4)
                 finally:
                     release.set()
                     await asyncio.wait_for(task, 1)
-                self.assertEqual(received, 2, "only the middleware reads http.disconnect")
+                self.assertEqual(peer.reads, 2, "only the middleware reads http.disconnect")
+        messages = peer.messages + peer.discarded
         self.assertEqual(generation_limiter.active, initial)
         self.assertEqual([m["status"] for m in messages if m["type"] == "http.response.start"],
                          [200 if stream else 499])
