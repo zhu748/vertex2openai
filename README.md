@@ -1196,7 +1196,7 @@ Gemini 原生 Express 非流式响应仅在诊断观察到有效模型输出时�
 切换模型会保留当前页面内各模型与全局默认的独立草稿，并标记“未保存”；刷新页面后草稿清空。保存或探测期间，
 对应分区暂时禁止编辑，避免回包覆盖新输入；不同分区可分别保存，返回的数据只合并对应字段。参数错误会标记并定位到具体输入框，
 采样说明同步反映当前选择。分区链接支持直接打开与刷新定位；手动关闭日志自动滚动后，滚动到底部不会自动重启该开关。
-新增 Tailwind 工具样式后，可在开发环境运行 `sh scripts/build_dashboard_css.sh` 重新生成已提交的
+新增 Tailwind 工具样式后，可在开发环境运行 `npm run build:css` 重新生成已提交的
 `app/static/dashboard.css`；手写组件样式维护在 `app/static/console.css`。部署与 Docker 运行不需要 Node。
 
 前端交互可另用 Playwright 检查（需先安装 `requirements-dev.txt`）：

@@ -40,14 +40,7 @@
   const NUM_FMT = new Intl.NumberFormat('zh-CN');
 
   /* ── Shared Utilities ── */
-  function escHtml(s) {
-    return String(s == null ? '' : s)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
-  }
+  const escHtml = window.esc;
 
   function fmtNum(n) {
     return NUM_FMT.format(Number(n || 0));
