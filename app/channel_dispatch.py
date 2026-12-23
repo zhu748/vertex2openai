@@ -513,6 +513,46 @@ def _allows_terminal_proof(frame) -> bool:
     return False
 
 
+async def _stop_stream_at_deadline(read_deadline, stream, managed):
+    # The iterator is paused, but its one pending read can still own the
+    # transport. Cancel it now and let response cleanup join it; only the SSE
+    # error goes early.
+    await read_deadline.stop_pending()
+    timeout_close = asyncio.create_task(read_deadline.close_paused(stream))
+    managed.join_cleanup_on_cancel = True
+    if trace := current_trace.get():
+        with trace._lock:
+            trace.data["first_reply_deadline"] = None
+    return timeout_close
+
+
+async def _finalize_direct_terminal(stream, read_deadline) -> bool:
+    # Complete the producer's normal bookkeeping before handing off [DONE]:
+    # downstream adapters may stop reading there. The result is final, so do
+    # not apply the generation deadline to this cleanup pull or forward a trailer.
+    if read_deadline is not None:
+        read_deadline.at = None
+    with suppress(Exception):
+        async with asyncio.timeout(_TERMINAL_FINALIZE_TIMEOUT_SECONDS) as timer:
+            trailer = await anext(stream, _STREAM_EOF)
+        return trailer is _STREAM_EOF and not timer.expired()
+    return False
+
+
+def _format_relay_error(exc: Exception, model: str) -> tuple[dict, bool]:
+    code, message = extract_upstream_error(exc)
+    total_timeout = code == 504 and isinstance(exc, StreamDeadlineExceeded)
+    # 裸 TimeoutError 的 str() 是空串，客户端会收到不可排障的空
+    # message 错误帧；对齐 resumable 路径的固定文案。
+    if not message and isinstance(exc, TimeoutError):
+        message = "本轮请求超过总执行期限。"
+    log.error(f"[流式转发] {model} | HTTP {code} | {message[:200]}")
+    error = create_openai_error_response(code, message[:1024], "upstream_error")
+    if (hint := bounded_sse_advisory(exception_retry_after(exc))) is not None:
+        error["error"]["retry_after"] = hint
+    return error, total_timeout
+
+
 def _relay_upstream_stream(response, request_obj, fastapi_request, deadline):
     """Preserve public SSE framing and the accepted producer terminal."""
     original = response.body_iterator
@@ -569,15 +609,7 @@ def _relay_upstream_stream(response, request_obj, fastapi_request, deadline):
         try:
             async for frame in reads_before_deadline(stream, deadline, handoff=read_deadline):
                 if read_deadline is not None and frame is read_deadline:
-                    # The iterator is paused, but its one pending read can
-                    # still own the transport. Cancel it now and let the
-                    # response cleanup join it; only the SSE error goes early.
-                    await read_deadline.stop_pending()
-                    timeout_close = asyncio.create_task(read_deadline.close_paused(stream))
-                    managed.join_cleanup_on_cancel = True
-                    if trace := current_trace.get():
-                        with trace._lock:
-                            trace.data["first_reply_deadline"] = None
+                    timeout_close = await _stop_stream_at_deadline(read_deadline, stream, managed)
                     raise StreamDeadlineExceeded()
                 if (counts.failure is not None
                         and _commit_pending_stream_error(frame, counts, managed.client_connection)):
@@ -591,16 +623,7 @@ def _relay_upstream_stream(response, request_obj, fastapi_request, deadline):
                         probe = asyncio.create_task(anext(stream, _STREAM_EOF))
                         yield ReplaySourceTerminal(verify_replay_terminal)
                         return
-                    # Complete the producer's normal bookkeeping before handing
-                    # off [DONE]: downstream adapters may stop reading there.
-                    # The result is final, so do not apply the generation
-                    # deadline to this single cleanup pull or forward a trailer.
-                    if read_deadline is not None:
-                        read_deadline.at = None
-                    with suppress(Exception):
-                        async with asyncio.timeout(_TERMINAL_FINALIZE_TIMEOUT_SECONDS) as timer:
-                            trailer = await anext(stream, _STREAM_EOF)
-                        clean_terminal = trailer is _STREAM_EOF and not timer.expired()
+                    clean_terminal = await _finalize_direct_terminal(stream, read_deadline)
                     terminal = frame
                     break
                 try:
@@ -611,16 +634,7 @@ def _relay_upstream_stream(response, request_obj, fastapi_request, deadline):
             raise
         except Exception as exc:
             counts.commit_error(stats)
-            code, message = extract_upstream_error(exc)
-            total_timeout = code == 504 and isinstance(exc, StreamDeadlineExceeded)
-            # 裸 TimeoutError 的 str() 是空串，客户端会收到不可排障的空
-            # message 错误帧；对齐 resumable 路径的固定文案。
-            if not message and isinstance(exc, TimeoutError):
-                message = "本轮请求超过总执行期限。"
-            log.error(f"[流式转发] {request_obj.model} | HTTP {code} | {message[:200]}")
-            error = create_openai_error_response(code, message[:1024], "upstream_error")
-            if (hint := bounded_sse_advisory(exception_retry_after(exc))) is not None:
-                error["error"]["retry_after"] = hint
+            error, total_timeout = _format_relay_error(exc, request_obj.model)
             terminal = DONE_FRAME
         finally:
             if probe is not None:

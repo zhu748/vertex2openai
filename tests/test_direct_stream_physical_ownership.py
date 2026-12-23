@@ -388,7 +388,9 @@ class PhysicalOwnershipTests(SchemaRouteHarness):
                 self.assertEqual(on, off)
 
     async def test_peer_cancellation_before_deadline_is_not_reported_as_timeout(self):
-        self.settings.update(request_timeout_seconds=.23, retry_max=0, request_diagnostics=False)
+        # Leave setup headroom against GC/event-loop stalls in the full suite;
+        # after drop wins we still wait past the real deadline while close blocks.
+        self.settings.update(request_timeout_seconds=.6, retry_max=0, request_diagnostics=False)
         for channel in ("express", "cookie"):
             with self.subTest(channel=channel):
                 self.channel = "api_key" if channel == "express" else "web_proxy"
@@ -399,17 +401,13 @@ class PhysicalOwnershipTests(SchemaRouteHarness):
                 previous_errors = stats.get_json_stats()["error"]
                 sender = asyncio.create_task(peer.run())
                 try:
-                    # Same 2s ceiling as the other waiting_for_tail waits in this
-                    # file (lines 244/515): a shared CI runner can stall a subsecond
-                    # event loop long enough to trip the old 1s cap (flaky on
-                    # test (3.11), 2026-12-19), while the assertion itself is
-                    # event-based and stays unaffected.
                     await asyncio.wait_for(source.waiting_for_tail.wait(), 2)
                     await peer.drop()
-                    await asyncio.wait_for(source.closing.wait(), 1)
+                    await asyncio.wait_for(source.closing.wait(), 2)
                     # The budget passes during close, but peer cancellation
                     # had already won and no 504 can be yielded.
-                    await asyncio.sleep(.25)
+                    deadline = peer.scope["state"]["upstream_retry_deadline"]
+                    await asyncio.sleep(max(.05, deadline - time.monotonic() + .05))
                     trace_id = dict(peer.messages[0]["headers"])[b"x-trace-id"].decode()
                     trace = request_registry.get(trace_id)
                     now = trace.snapshot()

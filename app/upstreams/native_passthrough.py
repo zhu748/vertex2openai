@@ -780,38 +780,8 @@ class NativeStreamState:
                 self._exclude_null_index()
                 self.single_candidate = False
             for index, candidate in enumerate(candidates):
-                if not isinstance(candidate, dict):
-                    raise IncompleteResponseError("上游候选格式错误。")
-                content = candidate.get("content")
-                if content is not None and not isinstance(content, dict):
-                    raise IncompleteResponseError("上游候选内容格式错误。")
-                parts = content.get("parts") if content is not None else None
-                if parts is not None and (not isinstance(parts, list) or any(not isinstance(part, dict) for part in parts)):
-                    raise IncompleteResponseError("上游候选 parts 格式错误。")
-                index = candidate.get("index", index)
-                if index is None:
-                    index = self._null_candidate_index()
-                if type(index) is not int or not 0 <= index <= 0x7fffffff:
-                    raise IncompleteResponseError("上游候选 index 格式错误。")
-                if index != 0:
-                    self._exclude_null_index()
-                    self.single_candidate = False
-                finish_reason = candidate.get("finishReason")
-                if finish_reason in FINISH_CONTENT_FILTER:
+                if self._inspect_candidate(candidate, index):
                     refusal_terminal = True
-                if index in self.finished and parts:
-                    raise IncompleteResponseError("上游候选已结束，却继续返回内容。")
-                if parts:
-                    self.seen.add(index)
-                if has_finish_reason(finish_reason):
-                    # Compare raw string labels, including future provider values;
-                    # don't normalize enums or pin large unknown labels after yield.
-                    label = (hashlib.blake2s(finish_reason.encode("utf-8", "surrogatepass")).digest()
-                             if isinstance(finish_reason, str) else None)
-                    previous = self.finished.get(index)
-                    if label is not None and previous is not None and label != previous:
-                        raise IncompleteResponseError("上游候选返回了相互矛盾的结束原因。")
-                    self.finished[index] = label if label is not None else previous
             if self.reply_guard and not self.reply_guard.ready and generated is not True:
                 if native_has_reply(obj):
                     generated = True
@@ -825,6 +795,40 @@ class NativeStreamState:
                 # A conclusive model refusal is deliverable as-is. Never count
                 # it as a first token or stop checking/forwarding later usage.
                 self.reply_guard.accept(generated=False)
+
+    def _inspect_candidate(self, candidate: object, default_index: int) -> bool:
+        if not isinstance(candidate, dict):
+            raise IncompleteResponseError("上游候选格式错误。")
+        content = candidate.get("content")
+        if content is not None and not isinstance(content, dict):
+            raise IncompleteResponseError("上游候选内容格式错误。")
+        parts = content.get("parts") if content is not None else None
+        if parts is not None and (not isinstance(parts, list) or any(not isinstance(part, dict) for part in parts)):
+            raise IncompleteResponseError("上游候选 parts 格式错误。")
+        index = candidate.get("index", default_index)
+        if index is None:
+            index = self._null_candidate_index()
+        if type(index) is not int or not 0 <= index <= 0x7fffffff:
+            raise IncompleteResponseError("上游候选 index 格式错误。")
+        if index != 0:
+            self._exclude_null_index()
+            self.single_candidate = False
+        finish_reason = candidate.get("finishReason")
+        refusal_terminal = finish_reason in FINISH_CONTENT_FILTER
+        if index in self.finished and parts:
+            raise IncompleteResponseError("上游候选已结束，却继续返回内容。")
+        if parts:
+            self.seen.add(index)
+        if has_finish_reason(finish_reason):
+            # Compare raw string labels, including future provider values;
+            # don't normalize enums or pin large unknown labels after yield.
+            label = (hashlib.blake2s(finish_reason.encode("utf-8", "surrogatepass")).digest()
+                     if isinstance(finish_reason, str) else None)
+            previous = self.finished.get(index)
+            if label is not None and previous is not None and label != previous:
+                raise IncompleteResponseError("上游候选返回了相互矛盾的结束原因。")
+            self.finished[index] = label if label is not None else previous
+        return refusal_terminal
 
     def finish(self) -> None:
         if not self.received:
