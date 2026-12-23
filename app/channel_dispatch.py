@@ -649,6 +649,133 @@ def _relay_upstream_stream(response, request_obj, fastapi_request, deadline):
     return managed
 
 
+async def _dispatch_stream_response(prepare, request_obj: OpenAIRequest, fastapi_request: Request,
+                                    primary_channel, deadline: float):
+    # Start SSE promptly even if proxy startup or image preprocessing is
+    # slow. Fast validation errors can still keep their HTTP status.
+    setup = asyncio.create_task(prepare())
+
+    try:
+        done, _ = await asyncio.wait({setup}, timeout=SETUP_FAST_WINDOW_SECONDS)
+    except BaseException:
+        # Both admission leases still belong to this setup. Its transport
+        # may finish unwinding after a late response or another cancellation.
+        await await_owned_close(close_setup_task(setup, join=True))
+        raise
+    primary = setup.result() if done else None
+    if done and not _stream_fallback_candidate(
+            primary, fastapi_request, primary_channel(), request_obj):
+        # Fast streams and non-retryable errors keep their real HTTP status.
+        return await _apply_stream_fallback(
+            primary, request_obj, fastapi_request, primary_channel(), deadline)
+    # Slow setup and quick retryable errors both get heartbeats while
+    # preparing their alternative. Until a body is adopted, setup owns
+    # any response arriving even after cancellation.
+    adopted = False
+
+    async def close_setup():
+        if not adopted:
+            await close_setup_task(setup, join=True)
+
+    async def prepared_frames():
+        nonlocal adopted
+        result = await _apply_stream_fallback(
+            await setup, request_obj, fastapi_request, primary_channel(), deadline)
+        if isinstance(result, StreamingResponse):
+            adopted = True
+            try:
+                async for frame in result.body_iterator:
+                    try:
+                        yield frame
+                    finally:
+                        del frame
+            finally:
+                # The result may be a *different* upstream response than
+                # setup.result(). async for alone does not close its owner.
+                await await_owned_close(close_stream_response(result))
+        else:
+            stats.add_error()
+            payload = _error_payload_from_response(result)
+            if payload is None:
+                payload = create_openai_error_response(
+                    result.status_code if result.status_code >= 400 else 502,
+                    "上游未返回流式响应。", "upstream_error")
+            hint = response_retry_after(result)
+            if hint is not None and isinstance(payload["error"], dict):
+                payload["error"]["retry_after"] = hint
+            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            yield DONE_FRAME
+
+    return ManagedStreamingResponse(prepared_frames(), media_type="text/event-stream", cleanup=close_setup)
+
+
+async def _dispatch_json_response(prepare, request_obj: OpenAIRequest, fastapi_request: Request,
+                                  primary_channel, deadline: float):
+    async def generate_json():
+        fallback_channel = None
+        try:
+            primary = await prepare()
+        except _EXPRESS_JSON_FAILURES as exc:
+            # Express JSON raises transport/HTTP errors instead of returning
+            # them. Only normalize a supported failure for an actual standby.
+            if primary_channel() != "express":
+                raise
+            code, message = extract_upstream_error(exc)
+            if not fallback_eligible_code(code) or retry_after_seconds(exception_retry_after(exc)):
+                raise
+            fallback_channel = other_channel(fastapi_request, "express", request_obj)
+            if fallback_channel is None:
+                raise
+            primary = JSONResponse(create_openai_error_response(code, message, "upstream_error"),
+                                   status_code=code, headers=advisory_headers(exc))
+        return await apply_json_fallback(
+            primary, request_obj, fastapi_request, primary_channel(), deadline, fallback_channel=fallback_channel)
+
+    # DetachedRequest forwards .scope and thus exposes the original
+    # connection too. Its buffer, not this request, owns cancellation.
+    connection = None if isinstance(fastapi_request, DetachedRequest) else ClientConnection.for_request(fastapi_request)
+    if connection is None:
+        return await generate_json()
+    try:
+        return await connection.while_connected(generate_json, discard=close_stream_response)
+    except ClientDisconnect:
+        return JSONResponse(status_code=499, content=create_openai_error_response(
+            499, "客户端已断开连接，请求已取消。", "client_closed_request"))
+
+
+def _select_primary_target(request_obj: OpenAIRequest, fastapi_request: Request, credential):
+    kwargs = {}
+    if credential is not None:
+        channel, record = credential
+        kwargs["credential_record"] = record
+        return channel, kwargs, None
+    if app_state.get_channel_mode() == "mixed":
+        # 结构化输出默认只选 Express（Cookie 私有协议未验证）；控制台
+        # 打开 cookie_structured_output 后 Cookie 记录同样参与选择。
+        structured = structured_locks_express(request_obj)
+        try:
+            record = credential_manager.get_mixed_record(
+                fastapi_request.app.state.express_key_manager, express_only=structured,
+                scope=cookie_model_scope(request_obj.model))
+        except CookiePoolCoolingDown as exc:
+            return None, kwargs, JSONResponse(
+                status_code=503, headers={"retry-after": str(exc.retry_after)},
+                content=create_openai_error_response(503, str(exc), "upstream_error"))
+        except CookieModelScopeError as exc:
+            return None, kwargs, JSONResponse(
+                status_code=400, content=create_openai_error_response(
+                    400, str(exc), "invalid_request_error"))
+        if record is None:
+            return None, kwargs, JSONResponse(
+                status_code=401, content=create_openai_error_response(
+                    401, "没有可用的上游账号。请启用 Express Key 或填写完整的 Cookie 与 Project ID；结构化输出（未开启 Cookie 支持）、多候选与 logprobs 请求需要 Express Key。",
+                    "authentication_error"))
+        kwargs["credential_record"] = record
+        return record["channel"], kwargs, None
+    channel = "cookie" if app_state.is_web_proxy_enabled() else "express"
+    return channel, kwargs, None
+
+
 async def dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Request, credential=None):
     """Select an enabled upstream credential using the saved channel mode."""
     deadline = note_retry_deadline(fastapi_request, time.monotonic() + request_timeout_seconds())
@@ -657,32 +784,9 @@ async def dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Request
 
     async def invoke_primary():
         nonlocal selected_channel
-        kwargs = {}
-        if credential is not None:
-            channel, record = credential
-            kwargs["credential_record"] = record
-        elif app_state.get_channel_mode() == "mixed":
-            # 结构化输出默认只选 Express（Cookie 私有协议未验证）；控制台
-            # 打开 cookie_structured_output 后 Cookie 记录同样参与选择。
-            structured = structured_locks_express(request_obj)
-            try:
-                record = credential_manager.get_mixed_record(
-                    fastapi_request.app.state.express_key_manager, express_only=structured,
-                    scope=cookie_model_scope(request_obj.model))
-            except CookiePoolCoolingDown as exc:
-                return JSONResponse(status_code=503, headers={"retry-after": str(exc.retry_after)},
-                                    content=create_openai_error_response(503, str(exc), "upstream_error"))
-            except CookieModelScopeError as exc:
-                return JSONResponse(status_code=400, content=create_openai_error_response(
-                    400, str(exc), "invalid_request_error"))
-            if record is None:
-                return JSONResponse(status_code=401, content=create_openai_error_response(
-                    401, "没有可用的上游账号。请启用 Express Key 或填写完整的 Cookie 与 Project ID；结构化输出（未开启 Cookie 支持）、多候选与 logprobs 请求需要 Express Key。",
-                    "authentication_error"))
-            channel = record["channel"]
-            kwargs["credential_record"] = record
-        else:
-            channel = "cookie" if app_state.is_web_proxy_enabled() else "express"
+        channel, kwargs, error_response = _select_primary_target(request_obj, fastapi_request, credential)
+        if error_response is not None:
+            return error_response
         selected_channel = channel
         if time.monotonic() >= deadline:  # even credential selection consumes the same budget
             raise StreamDeadlineExceeded()
@@ -697,94 +801,11 @@ async def dispatch_upstream(request_obj: OpenAIRequest, fastapi_request: Request
         return selected_channel if credential is None else ""
 
     if request_obj.stream:
-        # Start SSE promptly even if proxy startup or image preprocessing is
-        # slow. Fast validation errors can still keep their HTTP status.
-        setup = asyncio.create_task(prepare())
-
-        try:
-            done, _ = await asyncio.wait({setup}, timeout=SETUP_FAST_WINDOW_SECONDS)
-        except BaseException:
-            # Both admission leases still belong to this setup. Its transport
-            # may finish unwinding after a late response or another cancellation.
-            await await_owned_close(close_setup_task(setup, join=True))
-            raise
-        primary = setup.result() if done else None
-        if done and not _stream_fallback_candidate(
-                primary, fastapi_request, _primary_channel(), request_obj):
-            # Fast streams and non-retryable errors keep their real HTTP status.
-            response = await _apply_stream_fallback(
-                primary, request_obj, fastapi_request, _primary_channel(), deadline)
-        else:
-            # Slow setup and quick retryable errors both get heartbeats while
-            # preparing their alternative. Until a body is adopted, setup owns
-            # any response arriving even after cancellation.
-            adopted = False
-
-            async def close_setup():
-                if not adopted:
-                    await close_setup_task(setup, join=True)
-
-            async def prepared_frames():
-                nonlocal adopted
-                result = await _apply_stream_fallback(
-                    await setup, request_obj, fastapi_request, _primary_channel(), deadline)
-                if isinstance(result, StreamingResponse):
-                    adopted = True
-                    try:
-                        async for frame in result.body_iterator:
-                            try:
-                                yield frame
-                            finally:
-                                del frame
-                    finally:
-                        # The result may be a *different* upstream response than
-                        # setup.result(). async for alone does not close its owner.
-                        await await_owned_close(close_stream_response(result))
-                else:
-                    stats.add_error()
-                    payload = _error_payload_from_response(result)
-                    if payload is None:
-                        payload = create_openai_error_response(
-                            result.status_code if result.status_code >= 400 else 502,
-                            "上游未返回流式响应。", "upstream_error")
-                    hint = response_retry_after(result)
-                    if hint is not None and isinstance(payload["error"], dict):
-                        payload["error"]["retry_after"] = hint
-                    yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-                    yield DONE_FRAME
-            response = ManagedStreamingResponse(prepared_frames(), media_type="text/event-stream", cleanup=close_setup)
+        response = await _dispatch_stream_response(
+            prepare, request_obj, fastapi_request, _primary_channel, deadline)
     else:
-        async def generate_json():
-            fallback_channel = None
-            try:
-                primary = await prepare()
-            except _EXPRESS_JSON_FAILURES as exc:
-                # Express JSON raises transport/HTTP errors instead of returning
-                # them. Only normalize a supported failure for an actual standby.
-                if _primary_channel() != "express":
-                    raise
-                code, message = extract_upstream_error(exc)
-                if not fallback_eligible_code(code) or retry_after_seconds(exception_retry_after(exc)):
-                    raise
-                fallback_channel = other_channel(fastapi_request, "express", request_obj)
-                if fallback_channel is None:
-                    raise
-                primary = JSONResponse(create_openai_error_response(code, message, "upstream_error"),
-                                       status_code=code, headers=advisory_headers(exc))
-            return await apply_json_fallback(
-                primary, request_obj, fastapi_request, _primary_channel(), deadline, fallback_channel=fallback_channel)
-
-        # DetachedRequest forwards .scope and thus exposes the original
-        # connection too. Its buffer, not this request, owns cancellation.
-        connection = None if isinstance(fastapi_request, DetachedRequest) else ClientConnection.for_request(fastapi_request)
-        if connection is not None:
-            try:
-                response = await connection.while_connected(generate_json, discard=close_stream_response)
-            except ClientDisconnect:
-                return JSONResponse(status_code=499, content=create_openai_error_response(
-                    499, "客户端已断开连接，请求已取消。", "client_closed_request"))
-        else:
-            response = await generate_json()
+        response = await _dispatch_json_response(
+            prepare, request_obj, fastapi_request, _primary_channel, deadline)
     if isinstance(response, StreamingResponse):
         return _relay_upstream_stream(response, request_obj, fastapi_request, deadline)
     return response

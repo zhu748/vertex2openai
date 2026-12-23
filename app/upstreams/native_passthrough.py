@@ -999,6 +999,51 @@ def _sdk_native_provider_error_frame(raw: bytes, start: int, end: int) -> bytes:
         return b"".join((b"data: ", view[start:end], b"\n\n"))
 
 
+def _relay_error_frame(exc: Exception, *, data_only: bool) -> tuple[bytes, int, int | None, str | None]:
+    provider_code = None
+    deadline_message = None
+    if isinstance(exc, NativeStreamError):
+        body, code, provider_code = exc.payload, exc.code, exc.provider_code
+    else:
+        code, _ = extract_upstream_error(exc)
+        if isinstance(exc, StreamDeadlineExceeded):
+            message = str(exc)
+            if code == 504:
+                deadline_message = message
+        else:
+            message = "上游流未完整传输，请重新生成或检查网络。"
+        body = _native_error(code, message).body
+    if data_only and provider_code is not None and not body.startswith(b'{"error":'):
+        error_frame = _sdk_native_provider_error_frame(body, 0, len(body))
+    else:
+        error_frame = b"data: " + body + b"\n\n"
+    if data_only:
+        error_frame = escape_sdk_json(error_frame)
+    return error_frame, code, provider_code, deadline_message
+
+
+def _log_relay_completion(*, completed: bool, model: str, total: int, started_at: Optional[float],
+                          state: Optional[NativeStreamState], array_failure: bool,
+                          connection: ClientConnection | None) -> None:
+    elapsed = time.monotonic() - started_at if started_at is not None else 0.0
+    if completed:
+        stats.add_success()
+        # 与 OpenAI 通道的完成日志同构：模型 | 结果 | 耗时 | 体量
+        log.info(f"[Gemini 透传] {model or '未知模型'} | 流式转发完成 | "
+              f"耗时 {elapsed:.1f}s | 共 {total} 字节")
+        log_native_usage(state.usage if state is not None else None)
+    else:
+        # 响应头已发送为 200，中间件无法根据状态码捕获流中失败。
+        stats.add_error()
+        if array_failure and connection is not None:
+            # Keep the producer as owner: ASGI 2.4 can translate even
+            # an upstream OSError into ClientDisconnect above this point.
+            connection.native_array_error_counted = True
+        log.info(f"[Gemini 透传] {model or '未知模型'} | 流式中止 | "
+              f"已转发 {total} 字节 | 耗时 {elapsed:.1f}s"
+              "（客户端断开或上游/网络异常）。")
+
+
 async def relay_stream(upstream: httpx.Response, *, keepalive: bool=False, deadline: float=None, source: Optional[AsyncIterator]=None,
                         model: str = "", started_at: Optional[float] = None,
                         state: Optional[NativeStreamState] = None, data_only: bool = False,
@@ -1029,6 +1074,7 @@ async def relay_stream(upstream: httpx.Response, *, keepalive: bool=False, deadl
         array_provider = None
         events = None
         error_frame = None
+        code = None
         provider_code = None
         deadline_message = None
         try:
@@ -1064,46 +1110,16 @@ async def relay_stream(upstream: httpx.Response, *, keepalive: bool=False, deadl
                 if array_failure and isinstance(exc, NativeStreamError) and exc.provider_code is not None:
                     array_provider = (id(exc), exc.provider_code)
                 raise
-            if isinstance(exc, NativeStreamError):
-                body, code, provider_code = exc.payload, exc.code, exc.provider_code
-            else:
-                code, _ = extract_upstream_error(exc)
-                if isinstance(exc, StreamDeadlineExceeded):
-                    message = str(exc)
-                    if code == 504:
-                        deadline_message = message
-                else:
-                    message = "上游流未完整传输，请重新生成或检查网络。"
-                body = _native_error(code, message).body
-            if data_only and provider_code is not None and not body.startswith(b'{"error":'):
-                error_frame = _sdk_native_provider_error_frame(body, 0, len(body))
-            else:
-                error_frame = b"data: " + body + b"\n\n"
-            if data_only:
-                error_frame = escape_sdk_json(error_frame)
+            error_frame, code, provider_code, deadline_message = _relay_error_frame(exc, data_only=data_only)
         finally:
             if events:
                 with anyio.CancelScope(shield=True):
                     await events.aclose()
             # 先打日志再关连接：客户端断开（任务被取消）时 finally 里的
             # await 也可能被再取消，保证中止日志一定落盘。
-            elapsed = time.monotonic() - started_at if started_at is not None else 0.0
-            if completed:
-                stats.add_success()
-                # 与 OpenAI 通道的完成日志同构：模型 | 结果 | 耗时 | 体量
-                log.info(f"[Gemini 透传] {model or '未知模型'} | 流式转发完成 | "
-                      f"耗时 {elapsed:.1f}s | 共 {total} 字节")
-                log_native_usage(state.usage if state is not None else None)
-            else:
-                # 响应头已发送为 200，中间件无法根据状态码捕获流中失败。
-                stats.add_error()
-                if array_failure:
-                    # Keep the producer as owner: ASGI 2.4 can translate even
-                    # an upstream OSError into ClientDisconnect above this point.
-                    connection.native_array_error_counted = True
-                log.info(f"[Gemini 透传] {model or '未知模型'} | 流式中止 | "
-                      f"已转发 {total} 字节 | 耗时 {elapsed:.1f}s"
-                      "（客户端断开或上游/网络异常）。")
+            _log_relay_completion(
+                completed=completed, model=model, total=total, started_at=started_at,
+                state=state, array_failure=array_failure, connection=connection)
             await _close_upstream(upstream)
             if array_provider is not None:
                 # A failed close must not pass a superseded provider status.

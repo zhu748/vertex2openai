@@ -30,6 +30,7 @@ import base64
 import json
 import re
 import time
+from collections.abc import AsyncIterator, Iterator
 from contextlib import aclosing
 from typing import Any, Callable, Optional
 
@@ -979,10 +980,10 @@ async def _handle_native_request(fastapi_request: Request, model: str, action: s
     )
 
 
-async def _handle_native_request_impl(fastapi_request: Request, model: str, action: str,
-                                      parsed: dict, *, requested_model: str, deadline: float):
+def _prepare_native_request(model: str, action: str, parsed: dict,
+                            *, requested_model: str) -> tuple[JSONResponse | None, tuple[dict, str, dict, str] | None]:
     if action not in ("generateContent", "streamGenerateContent"):
-        return _native_error(400, f"Cookie 通道暂不支持 :{action}，请配置 Express API Key。", "INVALID_ARGUMENT")
+        return _native_error(400, f"Cookie 通道暂不支持 :{action}，请配置 Express API Key。", "INVALID_ARGUMENT"), None
     scope = cookie_model_scope(model)
     # Snapshot the existing native legacy default in case all enabled rows have
     # an empty project; only a string can name the same explicit destination.
@@ -991,109 +992,111 @@ async def _handle_native_request_impl(fastapi_request: Request, model: str, acti
     try:
         record = credential_manager.get_cookie_record(scope=scope, legacy_project=legacy_project)
     except CookieModelScopeError as exc:
-        return _native_error(400, str(exc), "INVALID_ARGUMENT")
+        return _native_error(400, str(exc), "INVALID_ARGUMENT"), None
     if record is None:
-        return _native_error(403, "未配置任何启用的 Cookie 账号。", "PERMISSION_DENIED")
+        return _native_error(403, "未配置任何启用的 Cookie 账号。", "PERMISSION_DENIED"), None
     project_id = record.get("project_id") or (legacy_project if scope is not None else app_state.get_project_id())
     project_id = (project_id or "").strip()
     if not project_id:
-        return _native_error(400, "Cookie 账号未配置 Project ID，无法构造上游请求。")
+        return _native_error(400, "Cookie 账号未配置 Project ID，无法构造上游请求。"), None
     if build_headers(record.get("cookie", "")) is None:
-        return _native_error(401, "Cookie 中未找到 SAPISID，无法计算认证头。")
+        return _native_error(401, "Cookie 中未找到 SAPISID，无法计算认证头。"), None
     account_id = record.get("id", "")
     try:
         body = build_native_body(parsed, model, project_id, requested_model=requested_model)
     except SchemaValidationError as exc:
-        return _native_error(400, str(exc), "INVALID_ARGUMENT")
-
+        return _native_error(400, str(exc), "INVALID_ARGUMENT"), None
     # After the builder has validated scope, use only the model ID for budget,
     # timeout and image policies. A project name is not a model capability.
-    model = body["variables"]["model"].rpartition("/")[2]
-    is_stream = action == "streamGenerateContent"
-    use_sse = fastapi_request.query_params.get("alt") == "sse"
-    log.info(f"[Cookie 原生桥] {requested_model or model}:{action} | "
-          f"{'SSE' if use_sse and is_stream else 'JSON'} | 协议转码")
+    resolved_model = body["variables"]["model"].rpartition("/")[2]
+    return None, (record, account_id, body, resolved_model)
 
-    if is_stream:
-        sdk_view = use_sse and sdk_native_data_only_view(fastapi_request)
 
-        async def stream():
-            assembler = NativeAssembler(
-                requested_model or model, retain_parts=False,
-                max_response_bytes=_bridge_response_budget(model))
-            first = True
+def _native_stream_response(fastapi_request: Request, record: dict, account_id: str, body: dict,
+                            model: str, *, requested_model: str, deadline: float,
+                            use_sse: bool) -> StreamingResponse:
+    sdk_view = use_sse and sdk_native_data_only_view(fastapi_request)
 
-            def encode(payload: dict, *, fragmented: bool=False):
-                nonlocal first
-                if use_sse:
-                    prefix, suffix = b"data: ", b"\n\n"
-                else:
-                    prefix, suffix = (b"" if first else b","), b""
-                    first = False
-                if not fragmented:
-                    # Keep smaller candidate groups as one text frame.
-                    frame = prefix.decode("ascii") + json.dumps(payload, ensure_ascii=False) + suffix.decode("ascii")
-                    if sdk_view:
-                        frame = escape_sdk_json(frame)
-                    yield frame
-                    return
-                yield prefix
-                # These are byte fragments of ONE SSE event/array element.
-                # Never turn an inlineData string into multiple model Parts.
-                # iter_json_bytes encodes whole character slices, not split UTF-8.
-                fragments = iter_json_bytes(payload)
-                yield from map(escape_sdk_json, fragments) if sdk_view else fragments
-                yield suffix
+    async def stream() -> AsyncIterator[str | bytes]:
+        assembler = NativeAssembler(
+            requested_model or model, retain_parts=False,
+            max_response_bytes=_bridge_response_budget(model))
+        first = True
 
-            yield GEMINI_HEARTBEAT_FRAME if use_sse else "["
-            try:
-                async with aclosing(_timed_events(fastapi_request, record, body, model, deadline)) as events:
-                    async for kind, data in events:
-                        if kind == "heartbeat":
-                            yield GEMINI_HEARTBEAT_FRAME if use_sse else " "
-                            continue
-                        parts = assembler.stream_event(kind, data)
-                        if parts:
-                            for chunk in encode({"candidates": [{"content": {"role": "model", "parts": parts}, "index": 0}]},
-                                                fragmented=assembler.last_parts_bytes > 1024 * 1024):
-                                yield chunk
-                                del chunk
-                        del parts, data
-                for chunk in encode(assembler.terminal()):
-                    yield chunk
-                stats.add_success()
-                credential_manager.record_cookie_success(account_id, credential=record)
-                log.info(f"[Cookie 原生桥] {model} | 流式完成 | {assembler.part_count} parts")
-            except asyncio.CancelledError:
-                raise
-            except _NativeClientDisconnected:
+        def encode(payload: dict, *, fragmented: bool = False) -> Iterator[str | bytes]:
+            nonlocal first
+            if use_sse:
+                prefix, suffix = b"data: ", b"\n\n"
+            else:
+                prefix, suffix = (b"" if first else b","), b""
+                first = False
+            if not fragmented:
+                # Keep smaller candidate groups as one text frame.
+                frame = prefix.decode("ascii") + json.dumps(payload, ensure_ascii=False) + suffix.decode("ascii")
+                if sdk_view:
+                    frame = escape_sdk_json(frame)
+                yield frame
                 return
-            except NativeBridgeError as exc:
-                stats.add_error()
-                for chunk in encode(_google_error_body(exc.code, exc.message, retry_after=exc.retry_after)):
-                    # A connected stream has a known status even when the
-                    # observer skips the SSE event or the entire JSON array.
-                    if (type(exc.code) is int and 400 <= exc.code <= 599
-                            and (connection := ClientConnection.for_request(fastapi_request)) is not None
-                            and not connection.closed and connection.delivery_possible
-                            and (trace := current_trace.get()) is not None):
-                        trace.note_error("上游原生流式请求失败。", exc.code)
-                    yield chunk
-            except Exception as exc:
-                stats.add_error()
-                message = (str(exc) if isinstance(exc, IncompleteResponseError) else
-                           f"Cookie 通道桥接异常：{type(exc).__name__}: {exc}"[:1024])
-                for chunk in encode(_google_error_body(502, message, "UNAVAILABLE")):
-                    yield chunk
-                # The direct ASGI sender only pulls again after the terminal's
-                # send returns. A rejected or silently discarded write isn't a receipt.
-                _note_delivered_bridge_failure(fastapi_request)
-            if not use_sse:
-                yield "]"
+            yield prefix
+            # These are byte fragments of ONE SSE event/array element.
+            # Never turn an inlineData string into multiple model Parts.
+            # iter_json_bytes encodes whole character slices, not split UTF-8.
+            fragments = iter_json_bytes(payload)
+            yield from map(escape_sdk_json, fragments) if sdk_view else fragments
+            yield suffix
 
-        return StreamingResponse(stream(), media_type="text/event-stream" if use_sse else "application/json",
-                                 headers=SSE_NO_BUFFER_HEADERS)
+        yield GEMINI_HEARTBEAT_FRAME if use_sse else "["
+        try:
+            async with aclosing(_timed_events(fastapi_request, record, body, model, deadline)) as events:
+                async for kind, data in events:
+                    if kind == "heartbeat":
+                        yield GEMINI_HEARTBEAT_FRAME if use_sse else " "
+                        continue
+                    parts = assembler.stream_event(kind, data)
+                    if parts:
+                        for chunk in encode({"candidates": [{"content": {"role": "model", "parts": parts}, "index": 0}]},
+                                            fragmented=assembler.last_parts_bytes > 1024 * 1024):
+                            yield chunk
+                            del chunk
+                    del parts, data
+            for chunk in encode(assembler.terminal()):
+                yield chunk
+            stats.add_success()
+            credential_manager.record_cookie_success(account_id, credential=record)
+            log.info(f"[Cookie 原生桥] {model} | 流式完成 | {assembler.part_count} parts")
+        except asyncio.CancelledError:
+            raise
+        except _NativeClientDisconnected:
+            return
+        except NativeBridgeError as exc:
+            stats.add_error()
+            for chunk in encode(_google_error_body(exc.code, exc.message, retry_after=exc.retry_after)):
+                # A connected stream has a known status even when the
+                # observer skips the SSE event or the entire JSON array.
+                if (type(exc.code) is int and 400 <= exc.code <= 599
+                        and (connection := ClientConnection.for_request(fastapi_request)) is not None
+                        and not connection.closed and connection.delivery_possible
+                        and (trace := current_trace.get()) is not None):
+                    trace.note_error("上游原生流式请求失败。", exc.code)
+                yield chunk
+        except Exception as exc:
+            stats.add_error()
+            message = (str(exc) if isinstance(exc, IncompleteResponseError) else
+                       f"Cookie 通道桥接异常：{type(exc).__name__}: {exc}"[:1024])
+            for chunk in encode(_google_error_body(502, message, "UNAVAILABLE")):
+                yield chunk
+            # The direct ASGI sender only pulls again after the terminal's
+            # send returns. A rejected or silently discarded write isn't a receipt.
+            _note_delivered_bridge_failure(fastapi_request)
+        if not use_sse:
+            yield "]"
 
+    return StreamingResponse(stream(), media_type="text/event-stream" if use_sse else "application/json",
+                             headers=SSE_NO_BUFFER_HEADERS)
+
+
+async def _native_json_response(fastapi_request: Request, record: dict, account_id: str, body: dict,
+                                model: str, *, requested_model: str, deadline: float) -> JSONResponse:
     assembler = NativeAssembler(
         requested_model or model, max_response_bytes=_bridge_response_budget(model))
     try:
@@ -1114,3 +1117,22 @@ async def _handle_native_request_impl(fastapi_request: Request, model: str, acti
     log.info(f"[Cookie 原生桥] {model} | 非流式完成 | {assembler.part_count} parts")
     response_class = LargeJSONResponse if mc.get_profile(model)["is_image"] else JSONResponse
     return response_class(content=payload)
+
+
+async def _handle_native_request_impl(fastapi_request: Request, model: str, action: str,
+                                      parsed: dict, *, requested_model: str, deadline: float) -> Response:
+    error, prepared = _prepare_native_request(model, action, parsed, requested_model=requested_model)
+    if error is not None:
+        return error
+    record, account_id, body, resolved_model = prepared
+    is_stream = action == "streamGenerateContent"
+    use_sse = fastapi_request.query_params.get("alt") == "sse"
+    log.info(f"[Cookie 原生桥] {requested_model or resolved_model}:{action} | "
+          f"{'SSE' if use_sse and is_stream else 'JSON'} | 协议转码")
+    if is_stream:
+        return _native_stream_response(
+            fastapi_request, record, account_id, body, resolved_model,
+            requested_model=requested_model, deadline=deadline, use_sse=use_sse)
+    return await _native_json_response(
+        fastapi_request, record, account_id, body, resolved_model,
+        requested_model=requested_model, deadline=deadline)

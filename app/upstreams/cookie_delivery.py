@@ -1187,6 +1187,48 @@ async def _collect_whole_body(request_obj: "OpenAIRequest", strip_thoughts: bool
     return st
 
 
+def _prepare_typed_whole_state(st: _WholeBodyState) -> tuple[_WholeBodyState, str]:
+    if st.blocked_msg:
+        # Prompt-level blocking is an authoritative outcome, not assistant
+        # prose. Don't attach even signed items from a contradictory record.
+        return _WholeBodyState(usage_meta=st.usage_meta, got_thought=st.got_thought), "content_filter"
+    require_finish_reason(st.finish_raw)
+    typed_finish = map_finish_reason_to_openai(st.finish_raw, has_tool_calls=bool(st.tool_calls))
+    if typed_finish in ("length", "content_filter"):
+        # Even the individually complete siblings are not executable.
+        # Do not serialize them or register any of their signatures.
+        st.tool_calls.clear()
+    elif st.partial_response_call:
+        raise ResponsesProjectionError("上游返回尚未完成的工具参数；当前工具通道需要完整调用。")
+    return st, typed_finish
+
+
+def _build_whole_message_obj(gen: "CookieGeneration", st: _WholeBodyState) -> dict:
+    content_value = st.full_text + st.safety_html
+    message_obj: dict[str, Any] = {
+        "role": "assistant",
+        "content": content_value if content_value else None,
+    }
+    if (
+        st.reasoning_text and not gen.strip_thoughts
+    ):  # strip：batchGraphql 忽略 includeThoughts，输出侧剥离
+        message_obj["reasoning_content"] = st.reasoning_text
+    if st.tool_calls:
+        message_obj["tool_calls"] = st.tool_calls
+    if st.ordinary_metadata:
+        if st.message_extra is None:
+            st.message_extra = {"google": {}}
+        google = st.message_extra.setdefault("google", {})
+        google["ordinary_parts"] = st.ordinary_metadata
+        if st.tool_calls:
+            google["part_order"] = st.part_order
+    if st.partial_projection:
+        st.message_extra = mark_partial_projection(st.message_extra)
+    if st.message_extra:
+        message_obj["extra_content"] = st.message_extra
+    return message_obj
+
+
 def _assemble_whole_response(gen: "CookieGeneration", st: _WholeBodyState) -> "Response":
     """整取结果的最终装配（deliver_collect_response 拆分）。
 
@@ -1195,21 +1237,9 @@ def _assemble_whole_response(gen: "CookieGeneration", st: _WholeBodyState) -> "R
     仍清零账号失败计数，与流式路径同口径）。
     """
     typed_output = gen.request_obj._completion_target == "responses"
-    prompt_blocked = typed_output and bool(st.blocked_msg)
-    if prompt_blocked:
-        # Prompt-level blocking is an authoritative outcome, not assistant
-        # prose. Don't attach even signed items from a contradictory record.
-        st = _WholeBodyState(usage_meta=st.usage_meta, got_thought=st.got_thought)
-    typed_finish = "content_filter" if prompt_blocked else None
-    if typed_output and not prompt_blocked:
-        require_finish_reason(st.finish_raw)
-        typed_finish = map_finish_reason_to_openai(st.finish_raw, has_tool_calls=bool(st.tool_calls))
-        if typed_finish in ("length", "content_filter"):
-            # Even the individually complete siblings are not executable.
-            # Do not serialize them or register any of their signatures.
-            st.tool_calls.clear()
-        elif st.partial_response_call:
-            raise ResponsesProjectionError("上游返回尚未完成的工具参数；当前工具通道需要完整调用。")
+    typed_finish = None
+    if typed_output:
+        st, typed_finish = _prepare_typed_whole_state(st)
     got_text = _has_reply_text(st.full_text)
     got_output = got_text or bool(st.tool_calls)
     elapsed = time.time() - gen.start_time
@@ -1269,30 +1299,6 @@ def _assemble_whole_response(gen: "CookieGeneration", st: _WholeBodyState) -> "R
         st.full_text = notice
 
     usage = _final_usage(st.usage_meta, gen.request_obj, st.full_text, st.reasoning_text)
-
-    content_value = st.full_text + st.safety_html
-    message_obj = {
-        "role": "assistant",
-        "content": content_value if content_value else None,
-    }
-    if (
-        st.reasoning_text and not gen.strip_thoughts
-    ):  # strip：batchGraphql 忽略 includeThoughts，输出侧剥离
-        message_obj["reasoning_content"] = st.reasoning_text
-    if st.tool_calls:
-        message_obj["tool_calls"] = st.tool_calls
-    if st.ordinary_metadata:
-        if st.message_extra is None:
-            st.message_extra = {"google": {}}
-        google = st.message_extra.setdefault("google", {})
-        google["ordinary_parts"] = st.ordinary_metadata
-        if st.tool_calls:
-            google["part_order"] = st.part_order
-    if st.partial_projection:
-        st.message_extra = mark_partial_projection(st.message_extra)
-    if st.message_extra:
-        message_obj["extra_content"] = st.message_extra
-
     payload = {
         "id": gen.response_id,
         "object": "chat.completion",
@@ -1301,7 +1307,7 @@ def _assemble_whole_response(gen: "CookieGeneration", st: _WholeBodyState) -> "R
         "choices": [
             {
                 "index": 0,
-                "message": message_obj,
+                "message": _build_whole_message_obj(gen, st),
                 "finish_reason": finish_reason,
             }
         ],
