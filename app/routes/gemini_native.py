@@ -67,7 +67,8 @@ from request_errors import MAX_GENERATION_BODY_BYTES, declared_body_exceeds
 from request_tracking import configure as track_configure
 from runtime_state import app_state
 from schema_validation import SchemaValidationError
-from streaming import StreamDeadlineExceeded, close_stream_response, prepare_sse, response_before_deadline
+from native_sse import prepare_sse
+from streaming import StreamDeadlineExceeded, close_stream_response, response_before_deadline
 from upstream_errors import extract_upstream_error
 from resumable import (image_bypass_enabled, request_timeout_seconds, resume_intent, ResumeRequestError,
                        is_enabled as resumable_enabled)

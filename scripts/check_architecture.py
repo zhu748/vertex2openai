@@ -24,6 +24,8 @@ LEAF_BOUNDARIES = {
     "proxies.protocols": ("proxy_resolver", "proxy_failover", *ADAPTERS),
     "upstreams.cookie_transport": ADAPTERS,
     "upstreams.express_response": ADAPTERS,
+    "streaming": ("admission", "native_sse", "routes", "upstreams"),
+    "message_processing": ("runtime_state", "routes", "upstreams"),
 }
 
 

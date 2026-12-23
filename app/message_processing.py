@@ -1,7 +1,6 @@
 """OpenAI 与 Gemini 消息、内容和响应格式转换。"""
 
 import base64
-import html
 import json
 import math
 import mimetypes
@@ -12,7 +11,6 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
-import config as app_config
 from google.genai import types
 from image_history import ManagedImageHistory
 from image_processing import (
@@ -22,6 +20,7 @@ from image_processing import (
     fetch_remote_media,
     optimize_image_bytes,
 )
+from safety_ratings import safety_ratings_presentation
 from tool_arguments import parse_tool_arguments
 from tool_history import current_signature_turn_start, first_wire_call_index, gemini_history_with_ids, history_call_signature
 from models import (ATTACHMENT_TYPES, OpenAIMessage, attachment_fields, file_data_is_image,
@@ -35,7 +34,6 @@ from response_validation import (
     sdk_media_payload,
 )
 from schema_validation import SchemaValidationError
-from runtime_state import app_state
 from thought_signatures import (
     replay_tool_call_id,
     attach_signature_extra,
@@ -908,88 +906,6 @@ def openai_content_to_wire_parts(content: Any, history: ManagedImageHistory | No
             lambda attachment: parts.append(_wire_attachment_part(attachment)),
         )
     return parts
-
-
-def _rating_fields(r: Any) -> Tuple[str, str, Optional[float], Optional[float]]:
-    """把一条安全评分归一成 (分类, 概率档, 概率分, 严重度分)。
-
-    Express 通道给的是 SDK 对象（属性 + 枚举），Cookie 通道给的是 batchGraphql
-    的 camelCase 字典，两边共用同一个渲染器。
-    """
-
-    def _enum_name(v: Any):
-        return getattr(v, "name", None) or (str(v) if v is not None else "")
-
-    if isinstance(r, dict):
-        cat = str(r.get("category") or "")
-        prob = str(r.get("probability") or "")
-        ps, ss = r.get("probabilityScore"), r.get("severityScore")
-    else:
-        cat = _enum_name(getattr(r, "category", None))
-        prob = _enum_name(getattr(r, "probability", None))
-        ps, ss = (
-            getattr(r, "probability_score", None),
-            getattr(r, "severity_score", None),
-        )
-    cat = cat.replace("HARM_CATEGORY_", "").replace("_", " ").title()
-    return (
-        cat,
-        prob,
-        (ps if isinstance(ps, (int, float)) else None),
-        (ss if isinstance(ss, (int, float)) else None),
-    )
-
-
-def _create_safety_ratings_html(safety_ratings: list) -> str:
-    if not safety_ratings:
-        return ""
-    # 上游对部分分类只给 probability 不给 probability_score（实测 JAILBREAK 常为 None），
-    # 直接 max(key=probability_score) 会拿 None 和 float 比较 → TypeError，
-    # 整个请求变成 500。缺分数的按 -1 排，永远不会被选成“最高分”。
-    normalized = [_rating_fields(r) for r in safety_ratings]
-    highest = max(normalized, key=lambda t: t[2] if t[2] is not None else -1.0)
-    highest_score = highest[2] if highest[2] is not None else -1.0
-
-    if highest_score < 0:
-        color = "#888"  # 一条分数都没有
-    elif highest_score <= 0.33:
-        color = "#0f8"
-    elif highest_score <= 0.66:
-        color = "yellow"
-    else:
-        color = "#bf555d"
-
-    def _fmt(cat: str, prob: Optional[float], ps: Any, ss: Any):
-        ps_s = f"{ps:.7f}" if ps is not None else "None"
-        ss_s = f"{ss:.8f}" if ss is not None else "None"
-        return f"{cat}: {prob} (Score: {ps_s}, Severity: {ss_s})"
-
-    # 输出必转义（2026-11 S-7）：cat/prob 是上游枚举名，值域当前受 Google
-    # 控制，但「全链路输出必转义」的可审计不变量不应有例外——换一个上
-    # 游/中转（反代注入、自定义网关）即变成注入面。
-    summary_line = html.escape(_fmt(*highest))
-    all_ratings_str = html.escape("\n".join(_fmt(*t) for t in normalized))
-
-    css_style = "<style>.cb{border:1px solid #444;margin:10px;border-radius:4px;background:#111}.cb summary{padding:8px;cursor:pointer;background:#222}.cb pre{margin:0;padding:10px;border-top:1px solid #444;white-space:pre-wrap}</style>"
-    html_output = (
-        f"{css_style}"
-        f"<details class='cb'>"
-        f"<summary style='color:{color}'>{summary_line} ▼</summary>"
-        f"<pre>\n--- Safety Ratings ---\n{all_ratings_str}\n</pre>"
-        f"</details>"
-    )
-    return html_output
-
-
-def safety_ratings_presentation(ratings: Any, *, structured_output: bool) -> str:
-    """Decorate ordinary chat only; machine-readable payloads must stay intact."""
-    if structured_output or not ratings:
-        return ""
-    try:
-        enabled = app_state.get_setting("safety_score", app_config.SAFETY_SCORE)
-    except Exception:
-        enabled = app_config.SAFETY_SCORE
-    return _create_safety_ratings_html(ratings) if enabled else ""
 
 
 def _convert_image_to_markdown(image_data: bytes, mime_type: str) -> str:

@@ -11,6 +11,7 @@ from starlette.requests import ClientDisconnect
 from admission import generation_limiter
 from request_tracking import request_registry
 from routes import gemini_native
+import native_sse
 import streaming
 from test_native_sdk_sse_keepalive import HEAD, PADDING, PATH, PROMPT, TAIL, NativeSDKHarness, encoded, mime
 from asgi_peer import Peer, joined_body
@@ -71,7 +72,7 @@ class NativeSetupDeadlineReceiptTests(NativeSDKHarness):
         peer = Peer(PATH, query=b"alt=sse", payload={"contents": PROMPT}, spec=spec)
         response_started, blocked, staged, release_heartbeat = (asyncio.Event() for _ in range(4))
         block_heartbeat = end in ("staged_drop", "staged_complete")
-        format_sse = streaming._sse_json_error
+        format_sse = native_sse._sse_json_error
         terminal_offers = heartbeats = 0
 
         def observe_formatting(body):
@@ -101,7 +102,7 @@ class NativeSetupDeadlineReceiptTests(NativeSDKHarness):
         base = generation_limiter.active
         with (patch.object(gemini_native, "request_timeout_seconds", return_value=.55),
               patch.object(streaming, "HEARTBEAT_INTERVAL", .065 if block_heartbeat else 10),
-              patch.object(streaming, "_sse_json_error", side_effect=observe_formatting),
+              patch.object(native_sse, "_sse_json_error", side_effect=observe_formatting),
               patch.object(native_passthrough.stats, "add_error", wraps=native_passthrough.stats.add_error) as count):
             async with self.provider(lambda *_: httpx.Response(200, headers=mime(False), stream=upstream),
                                      retries=(1, 0, 0)) as requests:

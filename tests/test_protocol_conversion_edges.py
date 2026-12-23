@@ -54,8 +54,8 @@ class FinishReasonTests(unittest.TestCase):
     def test_safety_ratings_html_escapes_upstream_enums(self):
         # 2026-11 S-7 回归：安全分类摘要拼进 HTML 时必须转义上游枚举名，
         # 维持「输出必转义」的可审计不变量（换上游/中转即注入面）。
-        from message_processing import _create_safety_ratings_html
-        out = _create_safety_ratings_html([
+        from safety_ratings import format_safety_ratings_html
+        out = format_safety_ratings_html([
             {"category": "HARM_CATEGORY<script>", "probability": "NEVER<b>",
              "probabilityScore": None, "severityScore": 0.1}])
         self.assertNotIn("<script>", out)

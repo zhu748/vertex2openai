@@ -37,7 +37,8 @@ from first_reply import timed_call
 from impersonate import open_upstream_client
 from logger import log, stats
 from json_encoding import LargeJSONResponse, StructuredCompletion
-from message_processing import iter_giant_content, safety_ratings_presentation
+from message_processing import iter_giant_content
+from safety_ratings import safety_ratings_presentation
 from models import wants_json_output
 from signature_destination import UNQUALIFIED, note_accepted_destination
 from signature_origin import OriginBatch, is_unrestorable_tool_terminal, publish_completed_origins

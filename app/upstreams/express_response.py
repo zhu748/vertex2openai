@@ -17,12 +17,12 @@ from google.genai.types import Candidate, Content, GenerateContentResponse, Part
 from message_processing import (
     GIANT_CONTENT_SLICE,
     GIANT_CONTENT_THRESHOLD,
-    safety_ratings_presentation,
     iter_giant_content,
     logprobs_payload_from_candidate,
     sdk_chat_part,
     parse_gemini_response_for_reasoning_and_content,
 )
+from safety_ratings import safety_ratings_presentation
 from prefill import PrefillDeduper, strip_prefill_overlap
 from response_validation import (
     FINISH_GENERATION_ERRORS, FINISH_KNOWN,
