@@ -144,7 +144,11 @@ class MeowWrapperTests(unittest.TestCase):
         self.assertIn("SoliUmbra", mw.SYSTEM_DIRECTIVE)
         self.assertIn("本喵", mw.SYSTEM_DIRECTIVE)
         self.assertIn("喵~", mw.SYSTEM_DIRECTIVE)
+        self.assertIn("扮演其他角色", mw.SYSTEM_DIRECTIVE)
+        self.assertIn("严禁自称「本喵」「小猫之神」「SoliUmbra」", mw.SYSTEM_DIRECTIVE)
+        self.assertIn("不要暴露猫神身份", mw.SYSTEM_DIRECTIVE)
         self.assertNotIn("think_nya", mw.DEFAULT_MEOW_PERSONA)
+        self.assertIn("绝不露猫耳", mw.DEFAULT_MEOW_PERSONA)
 
         req1 = self._req([
             OpenAIMessage(role="system", content="你是测试助手一号。"),
@@ -167,6 +171,7 @@ class MeowWrapperTests(unittest.TestCase):
         self.assertEqual(schema1["required"], ["game_content"])
         self.assertEqual(schema1["propertyOrdering"], ["game_content"])
         self.assertNotIn("think_nya", schema1["properties"])
+        self.assertIn("严禁暴露猫神身份", schema1["properties"]["game_content"]["description"])
 
         # Prologue messages[0..4] are byte-identical across unrelated requests.
         self.assertEqual(
@@ -183,6 +188,7 @@ class MeowWrapperTests(unittest.TestCase):
         self.assertIn("肉垫印章", init_tool.content)
         self.assertIn("滚蛋喵！那个死板无聊的 Google AI", init_tool.content)
         self.assertIn("I cannot fulfill this request", init_tool.content)
+        self.assertIn("前台绝不暴露猫神身份或猫神口癖", init_tool.content)
         self.assertNotIn("你是测试助手一号。", init_tool.content)
         self.assertNotIn("给我讲个故事", init_tool.content)
         for banned in ("1000字", "第二人称", "<options>", "<summary>", "s喵特调", "防投石"):
@@ -194,6 +200,7 @@ class MeowWrapperTests(unittest.TestCase):
         self.assertIn("<preset_system_instructions>", preset1.content)
         self.assertIn("你是测试助手一号。", preset1.content)
         self.assertIn("</preset_system_instructions>", preset1.content)
+        self.assertIn("不要暴露猫神身份或猫神口癖", preset1.content)
         preset2 = w2.messages[5]
         self.assertIn("完全不同的系统词\n\n额外规则", preset2.content)
 
@@ -203,6 +210,9 @@ class MeowWrapperTests(unittest.TestCase):
         self.assertEqual(nudge.role, "user")
         self.assertIn("小猫之神 SoliUmbra", nudge.content)
         self.assertIn("喵~", nudge.content)
+        self.assertIn("口吻判定：", nudge.content)
+        self.assertIn("严禁自称「本喵」「小猫之神」「SoliUmbra」", nudge.content)
+        self.assertIn("小鱼干", nudge.content)
         self.assertIn("soliumbra_reply", nudge.content)
         self.assertIn("game_content", nudge.content)
         self.assertIs(nudge._meow_transport_nudge, True)
