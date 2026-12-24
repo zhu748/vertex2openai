@@ -31,7 +31,7 @@ def _is_empty_message(msg: OpenAIMessage) -> bool:
             p = normalize_content_part(part)
             if isinstance(p, dict):
                 if p.get("type") == "text":
-                    if not _is_blank_text(str(p.get("text", ""))):
+                    if not _is_blank_text(str(p.get("text") or "")):
                         return False
                 elif p.get("type") or any(p.values()):
                     # 任何非文本载体（图片/音频/未知类型/带内容 dict）都不是空消息

@@ -33,7 +33,6 @@ _PLACEHOLDER_BYTES = {raw: s for s in SKIP_VALIDATOR_SENTINELS for raw in (
     s, base64.urlsafe_b64decode(s + b"=" * (-len(s) % 4)),
 )}
 _PLACEHOLDER_MAX = max(map(len, _PLACEHOLDER_BYTES))
-MEOW_SYNTHETIC_SENTINEL_KEY = "meow_skip_signature"
 
 
 def _original_signature(raw):
@@ -75,16 +74,15 @@ def _is_sentinel_wire(value: Any) -> bool:
     return False
 
 
-def meow_skip_signature(call: Any) -> Optional[bytes]:
+def meow_skip_signature(call: Any, *, trusted_synthetic: bool = False) -> Optional[bytes]:
     """Return the documented sentinel for a bridge-marked synthetic tool call.
 
-    Only the explicit ``vertex2openai.meow_skip_signature`` marker together with
-    a sentinel wire value qualifies. Ordinary client history keeps the normal
-    origin lookup, strict errors, and compatibility warning.
+    Requires the unserializable ``OpenAIMessage._meow_synthetic_call`` private
+    attribute (``trusted_synthetic=True``) together with a sentinel wire value.
+    Client-supplied JSON keys under ``extra_content.vertex2openai`` are never
+    trusted as proof of bridge authorship.
     """
-    extra = call.get("extra_content") if isinstance(call, dict) else None
-    bridge = extra.get("vertex2openai") if isinstance(extra, dict) else None
-    if not (isinstance(bridge, dict) and bridge.get(MEOW_SYNTHETIC_SENTINEL_KEY) is True):
+    if not trusted_synthetic or not isinstance(call, dict):
         return None
     if not _is_sentinel_wire(google_metadata(call).get("thought_signature")):
         return None
@@ -507,10 +505,11 @@ def resolve_tool_call_signature(
     origin_record=None,
     defer_recovery: bool = False,
     source_call: Optional[dict] = None,
+    trusted_synthetic: bool = False,
 ) -> Tuple[str, Optional[bytes]]:
     """Prefer genuine carried bytes, then a proven origin. Never upgrade a placeholder to proof."""
     ident = str(tool_call_id or "")
-    if source_call is not None and meow_skip_signature(source_call) is not None:
+    if source_call is not None and meow_skip_signature(source_call, trusted_synthetic=trusted_synthetic) is not None:
         # The bridge's own synthetic tool call: the documented sentinel is the
         # whole contract, never an origin lookup or a compatibility warning.
         return (ident if literal_id else _legacy_components(ident)[0]), SKIP_VALIDATOR_SENTINEL

@@ -12,6 +12,20 @@ import config
 from config import EXPRESS_UA_PROFILES
 from proxies.protocols import validate_proxy_uri
 from proxy_config import ProxyFormatError, parse_proxy_list
+import re
+
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_MAX_MEOW_PERSONA_CHARS = 65536
+
+
+def _validate_meow_persona(value: str) -> str | None:
+    if len(value) > _MAX_MEOW_PERSONA_CHARS:
+        return f"meow_wrap_custom_persona 长度不能超过 {_MAX_MEOW_PERSONA_CHARS} 字符（收到 {len(value)} 字符）。"
+    if _SURROGATE_RE.search(value):
+        return "meow_wrap_custom_persona 包含无效的 Unicode 代理字符。"
+    if any((ord(c) < 32 and c not in ("\n", "\r", "\t")) or ord(c) == 127 for c in value):
+        return "meow_wrap_custom_persona 包含不允许的控制字符。"
+    return None
 
 
 def keepalive_private_targets_allowed(override=None) -> bool:
@@ -108,6 +122,8 @@ def _check_setting_value(key: str, v) -> str | None:
             return validate_stop_tag(v)
         if key == "anti_truncation_stop_exempt_tag":
             return validate_stop_exempt_tag(v)
+        if key == "meow_wrap_custom_persona":
+            return _validate_meow_persona(v)
         return None
     if default is None:
         # default_temperature / default_top_p / default_max_tokens：None=不注入，或数字

@@ -58,7 +58,7 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
 | `app/thought_signatures.py`、`app/signature_store.py`、`app/signature_origin.py` | 思考签名编码与回放；有界 TTL/LRU 保存来源摘要及拓扑，冲突不选择最后写入者 |
 | `app/tool_history.py`、`app/parallel_result_order.py` | 两条转译通道共用的工具历史遍历、调用 ID 关联与并行结果排序 |
 | `app/prefill.py` | 消息注入、预填充兼容、标签守卫与输出去重 |
-| `app/meow_wrapper.py` | 小猫工具协议套壳：把 Chat 与 Responses 请求（含/不含函数工具）改写为「顶部 SoliUmbra 身份锁 `systemInstruction` + 固定 1 轮扩写纯人设 `context` 序幕 + `<preset_system_instructions>` 下位包裹 + 原生历史/真实签名直通 + 末尾猫神锚点与单字段 `soliumbra_reply(game_content)`」四层格式，直接使用原生思维链并锁猫神口吻；只允许双通道适配器、共享请求准备与控制台预览调用 |
+| `app/meow_wrapper.py` | 小猫工具协议套壳：把 Chat 与 Responses 请求（含/不含函数工具）改写为「顶部 SoliUmbra 身份锁 `systemInstruction` + 固定 1 轮扩写纯人设 `context` 序幕 + `<preset_system_instructions>` 下位包裹 + 原生历史/真实签名直通 + 末尾猫神锚点与单字段 `soliumbra_reply(game_content)`」四层格式，直接使用原生思维链并锁猫神口吻；只允许双通道适配器、共享请求准备、控制台预览与 Claude 计数调用 |
 | `app/upstreams/express_pipeline.py` | SDK 调用与重试编排；`SDKGeneration` 管理单次请求、流式与非流式交付 |
 | `app/retry_policy.py`、`app/streaming.py` | 重试配置、可重试性、等待、断连检查和流式心跳 |
 | `app/tool_stream.py` | Express（官方 SDK）工具参数分片的有界合并；保留调用 ID、签名及 Part 顺序，完整校验后交付。Cookie 私有接口实测不返回分片，完整调用直接解析 |
@@ -147,7 +147,7 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
   `tool_history` / `tool_arguments` / `tool_stream` / `tool_policy` 是两通道共用的
   响应与工具规则。
 - **抗截断与小猫套壳**：`anti_truncation` 编排可选传输与解码，`anti_truncation_rules`
-  提供常量与规则，`anti_truncation_soliumbra` 处理小猫字段与 `think_nya`，
+  提供常量与规则，`anti_truncation_soliumbra` 仅处理预设 `soliumbra_reply` 多字段模式与 `think_nya`（全局 `meow_wrap` 走单字段 `game_content` 直解），
   `anti_truncation_tag_stop` 处理标签截停；`meow_wrapper` 负责请求套壳与响应字段映射，
   只允许白名单调用方（见 `ADAPTER_ONLY`）。
 - **模块私有名**：模块内部名字以下划线开头；跨模块引用的顶层名不带下划线，由

@@ -608,6 +608,44 @@ class DecoderTests(unittest.TestCase):
         with self.assertRaises(at.AntiTruncationError):
             at.TextDecoder("owned").restore_sdk(response(types.Part(text="thinking", thought=True)))
 
+    def test_same_frame_truncating_single_field_preserves_partial_without_hiding_stop_errors(self):
+        cases = (
+            # Inner partial still open while outer call omits/clears will_continue.
+            (function("owned", partial_args=[types.PartialArg(
+                json_path="$.content", string_value="partial", will_continue=True)], will_continue=False), "partial"),
+            # Trailing high surrogate cut off on the same truncating frame.
+            (function("owned", partial_args=[types.PartialArg(
+                json_path="$.content", string_value="prefix\ud83d", will_continue=False)], will_continue=False), "prefix"),
+            # Both unclosed inner string and trailing high surrogate together.
+            (function("owned", partial_args=[types.PartialArg(
+                json_path="$.content", string_value="cut\ud83d", will_continue=True)], will_continue=None), "cut"),
+        )
+        for part, expected in cases:
+            for finish in ("MAX_TOKENS", "CONTINUATION", "SAFETY", "PROHIBITED_CONTENT"):
+                with self.subTest(expected=expected, finish=finish):
+                    decoder = at.TextDecoder("owned")
+                    restored = decoder.restore_sdk(response(part, finish=finish))
+                    self.assertEqual([p.text for p in restored.candidates[0].content.parts], [expected])
+                    self.assertEqual(restored.candidates[0].finish_reason.value, finish)
+                    self.assertFalse(decoder.closed)
+                    decoder.validate_end()
+            with self.subTest(expected=expected, finish="STOP"), self.assertRaises(at.AntiTruncationError):
+                at.TextDecoder("owned").restore_sdk(response(part, finish="STOP"))
+
+        # Header-only truncated meow_wrap call with no text yet stays allowed on truncating finish.
+        header_only = function("soliumbra_reply", will_continue=False)
+        for finish in ("MAX_TOKENS", "SAFETY"):
+            with self.subTest(meow_header_only=finish):
+                decoder = at.TextDecoder("soliumbra_reply", text_field="game_content", meow_wrap=True)
+                restored = decoder.restore_sdk(response(header_only, finish=finish))
+                self.assertEqual(restored.candidates[0].content.parts, [])
+                self.assertFalse(decoder.closed)
+                decoder.validate_end()
+        with self.assertRaises(at.AntiTruncationError):
+            at.TextDecoder("soliumbra_reply", text_field="game_content", meow_wrap=True).restore_sdk(
+                response(header_only, finish="STOP")
+            )
+
 
 class ChannelTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

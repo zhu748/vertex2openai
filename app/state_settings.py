@@ -82,6 +82,10 @@ class SettingsMixin:
                                 if isinstance(override, dict):
                                     merged[k].setdefault(model, {}).update(copy.deepcopy(override))
                     else:
+                        if k == "meow_wrap_enabled" and not isinstance(v, bool):
+                            continue
+                        if k == "meow_wrap_custom_persona" and not isinstance(v, str):
+                            continue
                         merged[k] = copy.deepcopy(v)
             if "proxy_urls" not in stored and "proxy_url" in stored:
                 merged["proxy_urls"] = parse_proxy_list(stored["proxy_url"])

@@ -65,6 +65,10 @@ class OpenAIMessage(BaseModel):
     # supplied vector, or a keyed digest of the complete ordered item IDs.
     _responses_item_witness: bytes | None = PrivateAttr(default=None)
     _signature_observed_reasoning: tuple[int, bytes] | None = PrivateAttr(default=None)
+    # Private bridge-only flags set exclusively by meow_wrapper so client JSON
+    # can never spoof synthetic prologue calls or transport nudge messages.
+    _meow_synthetic_call: bool = PrivateAttr(default=False)
+    _meow_transport_nudge: bool = PrivateAttr(default=False)
     role: str
     content: str | list[ContentPartText | ContentPartImage | dict[str, Any]] | None = None
     name: str | None = None
@@ -121,6 +125,7 @@ class OpenAIRequest(BaseModel):
     # Private allowlist set only by meow_wrapper when client tools coexist with
     # the static prologue context tool, preventing the model from re-calling it.
     _allowed_function_names: tuple[str, ...] | None = PrivateAttr(default=None)
+    _meow_context_tool_name: str = PrivateAttr(default="")
     _responses_lineage: "ResponsesLineage | None" = PrivateAttr(default=None)
     _signature_output_prefix: bytes | None = PrivateAttr(default=None)
     _signature_origin_cutoff: int | None = PrivateAttr(default=None)

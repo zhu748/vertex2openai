@@ -5,7 +5,7 @@ from typing import Any
 
 import config
 from anti_truncation import TextTransport, buffered_sse, prepare_meow_wrap_transport
-from meow_wrapper import should_apply_meow_wrap, wrap_meow_request
+from meow_wrapper import should_apply_meow_wrap, used_tool_names, wrap_meow_request
 from models import OpenAIRequest, wants_json_output
 from prefill import (
     DEFAULT_IMAGE_PREFILL_NUDGE,
@@ -120,15 +120,31 @@ def prepare_meow_request(
         is_search=is_search,
     ):
         return None
-    client_tool_names = frozenset(
-        fn_name
-        for tool in (request.tools or ())
-        if isinstance(tool, dict)
-        and tool.get("type", "function") == "function"
-        and isinstance((fn_name := (tool.get("function") or {}).get("name")), str)
-        and fn_name
-    )
+    # Apply console system instruction injection inside <preset_system_instructions>
+    # while explicitly logging that console prefill injection is skipped under meow_wrap.
+    inj_system = (settings.get("inject_system_instruction") or "").strip()
+    inj_prefill = (settings.get("inject_prefill") or "").strip()
+    if inj_system:
+        messages, notes = apply_console_injection(
+            request.messages,
+            system_text=inj_system,
+            prefill_text="",
+            has_tools=True,
+            is_image_model=is_image,
+        )
+        for note in notes:
+            log.info(note)
+        if messages is not request.messages:
+            request = request.model_copy(update={"messages": messages})
+    if inj_prefill:
+        log.info("ℹ️ [小猫套壳] 已启用小猫工具协议套壳，跳过控制台预填充注入。")
     request_obj, meow_schema = wrap_meow_request(request, base_model_name, settings)
+    context_tool_name = getattr(request_obj, "_meow_context_tool_name", "")
+    client_tool_names = frozenset(
+        name
+        for name in used_tool_names(request)
+        if name and name != context_tool_name and name != "soliumbra_reply"
+    )
     text_transport = prepare_meow_wrap_transport(
         request_obj,
         base_model_name,
@@ -136,6 +152,8 @@ def prepare_meow_request(
         native_stream=native_stream,
         preserve_exact_empty_thought=preserve_exact_empty_thought,
         client_tool_names=client_tool_names,
+        context_tool_name=context_tool_name,
+        settings=settings,
     )
     return request_obj, text_transport
 

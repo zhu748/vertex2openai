@@ -301,7 +301,8 @@
       if (m.is_image) {
         const ic = m.image_config || {};
         tags.push(`生图 ${ic.image_size || '1K'}${ic.aspect_ratio ? ' ' + ic.aspect_ratio : ''}`);
-      } else if (m.sandbox_active) tags.push('compose_reply 抗截断');
+      } else if (m.meow_wrap) tags.push('小猫套壳');
+      else if (m.sandbox_active) tags.push('抗截断传输');
       if (m.prefill_active) tags.push('预填充');
       tagsEl.innerHTML = tags.map((t) => `<span class="mini-tag">${escHtml(t)}</span>`).join('');
     }

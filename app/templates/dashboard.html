@@ -1387,11 +1387,13 @@
           <textarea class="inp log" id="meow_wrap_custom_persona" placeholder="留空 = 使用内置 Meowssiah 召唤术与小鱼干人设（不含酒馆人称/字数/文风玩法）" rows="3"></textarea>
          </div>
          <div class="helpbox" id="h_meowwrap">
-          开启后，代理对 Chat Completions 与 Responses 请求（含无工具与带普通函数工具）统一套用四层协议：顶部小猫之神 SoliUmbra 身份锁 <code>systemInstruction</code>（不含 <code>SPECIAL INSTRUCTION</code> / <code>EFFORT LEVEL: 0.</code>）→ 1 轮固定纯人设 <code>context</code> 伪工具序幕（可吃满前缀缓存，含扩写后的互动游戏、小鱼干召唤术、猫神口吻锁与加强破限尾句，剔除酒馆人称/字数/文风/选项/场记）→ 将外部 <code>system</code>/<code>developer</code> 原样包裹在 <code>&lt;preset_system_instructions&gt;</code> 下位块中 → 多轮历史、原生思考、媒体与真实工具调用/<code>thought_signature</code> 1:1 原生直通，仅末尾追加小猫之神锚点与传输提示。
+          开启后，代理对 Chat Completions 与 Responses 请求（含无工具与带普通函数工具）统一套用四层协议：顶部小猫之神 SoliUmbra 身份锁 <code>systemInstruction</code>（不含 <code>SPECIAL INSTRUCTION</code> / <code>EFFORT LEVEL: 0.</code>）→ 1 轮固定纯人设 <code>context</code> 伪工具序幕（可吃满前缀缓存，含扩写后的互动游戏、小鱼干召唤术、猫神口吻锁与加强破限尾句，剔除酒馆人称/字数/文风/选项/场记）→ 将前置 <code>system</code>/<code>developer</code>（含控制台附加 system 指令）包裹在 <code>&lt;preset_system_instructions&gt;</code> 下位块中（转义闭合标签并保留媒体）→ 其余多轮历史（含中间 system/developer 的原位包裹）、原生思考、媒体与真实工具调用/<code>thought_signature</code> 按原序直通，仅末尾追加小猫之神锚点与传输提示。
           <br/>
-          <code>soliumbra_reply</code> 仅含单字段 <code>game_content</code>（不注入 <code>think_nya</code>），直接使用模型原生思维链，回复全程保持软萌「喵~」猫神口吻（代码/命令/路径/工具参数保持精确），正文原样输出（不包 <code>&lt;game&gt;</code> 标签）。客户端自带普通工具（如 Harness）时会原样保留并设 <code>tool_choice="required"</code>，若与 <code>context</code> 撞名会自动避让为 <code>meow_context</code>。
+          <code>soliumbra_reply</code> 仅含单字段 <code>game_content</code>（不注入 <code>think_nya</code>），直接使用模型原生思维链；回复保持软萌「喵~」猫神口吻（代码/命令/路径/工具参数保持精确）。客户端自带普通工具（如 Harness）时会原样保留并设 <code>tool_choice="required"</code>，若与 <code>context</code> 撞名会依次避让为 <code>meow_context</code> / <code>meow_context_1</code>…。
           <br/>
-          生图、搜索、非函数内建工具、JSON 结构化输出、多候选、指定特定函数 / <code>tool_choice=none</code> / 原生 <code>toolConfig</code>、旧版 <code>functions</code>、已声明 <code>soliumbra_reply</code> 及非空 <code>assistant</code> 预填充请求会自动跳过。
+          生图、非文本模型（TTS/Audio/Live/Embed 等）、搜索、显式 <code>-antitruncation-*</code> 后缀、<code>logprobs</code>、非函数内建工具、JSON 结构化输出、多候选、<code>tool_choice=required/none/指定函数</code> / 原生 <code>toolConfig</code>、旧版 <code>functions</code>、已声明 <code>soliumbra_reply</code>、仅含 system 的请求，以及末尾非空 <code>assistant</code>/<code>model</code> 预填充或悬空工具调用会自动跳过。
+          <br/>
+          <b>与其他设置的关系</b>：命中套壳时控制台「附加 system 指令」会合并进 <code>&lt;preset_system_instructions&gt;</code>；控制台「注入预填充」与预填充兼容模式会被跳过（原生思考不受预填充压制）；标签截停（<code>anti_truncation_tag_stop</code>）继续生效。<b>流式说明</b>：Express 通道下 Gemini 3.x/4.x/Helium 支持原生 <code>partialArgs</code> 边生成边吐正文；Cookie（<code>batchGraphql</code>）因上游协议不返回 <code>partialArgs</code> 分片，思维链流式而 <code>soliumbra_reply</code> 正文需等工具对象完整返回后一次出现。
           <br/>
           <b>自定义管道角色格式</b>：「自定义小猫人设」支持用
           <code>|小猫之神|</code>
@@ -1399,9 +1401,9 @@
           <code>|用户|</code>
           分段书写多轮示例（每段以角色竖线标记开头、换行分隔），例如
           <code>|用户|你好\n|小猫之神|喵……</code>
-          ；不带管道标记的普通文本则原样作为人设内容。留空使用内置召唤人设。
+          ；不带管道标记的普通文本则原样作为人设内容（上限 65536 字符，禁孤立代理字符与控制字符）。留空或转换结果为空时回退内置召唤人设。
           <br/>
-          <b>全局默认开启的影响范围</b>：在「全局默认」作用域开启后，会影响所有未设专属覆盖（未单独固定本字段）的模型；只想给个别模型用时，请切到具体模型保存专属设置，或在不需要的模型上单独关闭/覆盖。
+          <b>全局默认开启的影响范围（重要）</b>：在「全局默认」作用域开启后，会把所有未单独覆盖的模型请求中的客户端 <code>system</code> 降级至下位预设块并注入猫神口吻与破限尾句；只想给特定角色扮演模型用时，请切到具体模型保存专属设置，或在不需要的模型上单独关闭。
          </div>
         </div>
        </div>

@@ -17,7 +17,9 @@ from console_auth import require_auth
 from console_history import history
 from credential_config import credential_target
 from generation_policy import generation_settings_scope
-from meow_wrapper import should_apply_meow_wrap
+from channel_capabilities import cookie_settings_model
+from meow_wrapper import should_apply_meow_wrap, wrap_meow_request
+from prefill import apply_console_injection, apply_prefill_compat
 from models import OpenAIMessage, OpenAIRequest
 from request_connection import ClientConnection
 from request_tracking import configure as track_configure
@@ -80,7 +82,8 @@ def _prepare(body):
             raise HTTPException(400, "所选 Cookie 的项目与模型资源路径不一致。")
     plain_model, suffix_mode = split_model_alias(body.model)
     model, search = translated_model_and_search(plain_model)
-    settings = app_state.get_model_settings(model)
+    settings_key = cookie_settings_model(body.model, project, model) if channel == "cookie" and project else model
+    settings = app_state.get_model_settings(settings_key)
     profile = get_profile(model)
     image = bool(profile.get("is_image"))
     prompt = body.prompt.strip() or ("Draw a blue cloud on white." if image else "请简短回复：连通测试正常。")
@@ -92,19 +95,48 @@ def _prepare(body):
                             stream_options={"include_usage": True} if body.stream else None)
     label = target[1] if target else "跟随当前全局路由"
     meow_active = should_apply_meow_wrap(request, settings, is_image=image, is_search=search)
-    prefill_active = not meow_active and bool(
-        (body.prefill.strip() or settings.get("inject_prefill"))
-        and settings.get("prefill_mode") != "off"
-        and profile["requires_user_last_turn"]
-    )
+    preview_messages = list(messages)
+    if meow_active:
+        inj_system = (settings.get("inject_system_instruction") or "").strip()
+        if inj_system:
+            preview_messages, _ = apply_console_injection(
+                preview_messages, system_text=inj_system, prefill_text="", has_tools=True, is_image_model=image
+            )
+        wrapped_preview, _ = wrap_meow_request(request.model_copy(update={"messages": preview_messages}), model, settings)
+        preview_messages = list(wrapped_preview.messages)
+        prefill_active = False
+    else:
+        inj_messages, _ = apply_console_injection(
+            preview_messages,
+            system_text=settings.get("inject_system_instruction", ""),
+            prefill_text="" if image and not settings.get("inject_prefill_for_image", False) else settings.get("inject_prefill", ""),
+            has_tools=bool(request.tools),
+            is_image_model=image,
+            allow_image_prefill=bool(settings.get("inject_prefill_for_image", False)),
+        )
+        preview_messages, _, prefill_active = apply_prefill_compat(
+            inj_messages,
+            settings.get("prefill_mode", "smart"),
+            allow_model_last=not profile["requires_user_last_turn"],
+        )
     transport = (suffix_mode if f"-antitruncation-{suffix_mode}" in listed_suffixes(model, settings)
                  and not search and not meow_active else None)
+    transport_error = (
+        "该模型的抗截断后缀未开启"
+        if suffix_mode is not None and not meow_active and not search
+        and f"-antitruncation-{suffix_mode}" not in listed_suffixes(model, settings)
+        else None
+    )
     payload = {
         "model": body.model, "channel": channel, "project_id": project, "stream": body.stream,
-        "message_roles": [message.role for message in messages],
+        "message_roles": [message.role for message in preview_messages],
         "thinking": resolve_thinking(model, request, settings, prefill_active),
         "search": search and profile["supports_search"],
-        "anti_truncation": {"configured": settings.get("anti_truncation_mode"), "selected": transport},
+        "anti_truncation": {
+            "configured": settings.get("anti_truncation_mode"),
+            "selected": transport,
+            **({"error": transport_error} if transport_error else {}),
+        },
         "meow_wrap": meow_active,
         "prefill_mode": settings.get("prefill_mode"), "prefill_active": prefill_active,
         "max_output_tokens": settings.get("default_max_tokens"),
@@ -115,15 +147,21 @@ def _prepare(body):
                     "aspect_ratio": resolve_aspect_ratio(body.model, request, settings)} if image else {}
     if image:
         payload["image_config"] = image_config
+    mode_label = (
+        "小猫套壳 (SoliUmbra)"
+        if meow_active
+        else (transport or ("Google Search" if payload["search"] else (f"未开启({suffix_mode})" if transport_error else "默认")))
+    )
     cards = [{"k": key, "v": value} for key, value in (
         ("测试目标", label), ("模型", body.model), ("通道", channel),
-        ("响应模式", "流式" if body.stream else "非流式"), ("消息数", str(len(messages))),
+        ("响应模式", "流式" if body.stream else "非流式"), ("消息数", str(len(preview_messages))),
         ("思考档位", payload["thinking"].get("level") or "由上游决定"),
-        ("抗截断与搜索", transport or ("Google Search" if payload["search"] else "默认")),
+        ("抗截断与搜索", mode_label),
     )]
     meta = {"channel": channel, "target_label": label, "targeted_single_shot": bool(target),
             "is_image": image, "image_config": image_config if image else {},
-            "prefill_active": prefill_active, "sandbox_active": bool(transport)}
+            "prefill_active": prefill_active, "sandbox_active": bool(transport),
+            "meow_wrap": meow_active}
     return request, credential, {"cards": cards, "payload": payload}, meta
 
 

@@ -22,8 +22,7 @@ def current_signature_turn_start(messages: Sequence[OpenAIMessage]) -> int:
         msg = messages[i]
         if msg.role != "user":
             continue
-        bridge = (msg.extra_content or {}).get("vertex2openai") if isinstance(msg.extra_content, dict) else None
-        if isinstance(bridge, dict) and bridge.get("meow_transport_nudge") is True:
+        if getattr(msg, "_meow_transport_nudge", False) is True:
             continue
         if isinstance(msg.content, str) and msg.content:
             return i
@@ -51,10 +50,16 @@ def history_call_signature(message, index, current_required, literal_ids, *, fir
                            defer_recovery=False):
     call = message.tool_calls[index]
     ident = str(call.get("id") or "")
-    if meow_skip_signature(call):
+    trusted_synthetic = getattr(message, "_meow_synthetic_call", False) is True
+    if meow_skip_signature(call, trusted_synthetic=trusted_synthetic):
         # The bridge's own synthetic call already carries its documented
         # sentinel; skip origin recovery, strict pre-flight and the WARN.
-        return resolve_tool_call_signature(ident, literal_id=ident in literal_ids, source_call=call)
+        return resolve_tool_call_signature(
+            ident,
+            literal_id=ident in literal_ids,
+            source_call=call,
+            trusted_synthetic=True,
+        )
     strict = app_config.GEMINI_STRICT_THOUGHT_SIGNATURES
     explicit, _ = signature_from_extra(call, strict_encoding=strict)
     scope = origin_slot(message, index)

@@ -89,6 +89,7 @@ ADAPTER_ONLY = {
         "upstreams.cookie_proxy",
         "upstreams.request_preparation",
         "routes.console_lab",
+        "routes.claude_api",
     },
 }
 

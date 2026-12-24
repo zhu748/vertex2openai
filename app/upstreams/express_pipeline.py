@@ -17,6 +17,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterator, List
 import config as app_config
 import model_capabilities as mc
 from anti_truncation import TextTransport, supports_argument_stream
+from response_validation import AntiTruncationError
 from anti_truncation_tag_stop import STOP_USAGE_WAIT_SECONDS
 from express_endpoint import available_express_model_path, is_location_pin_failure
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -1353,7 +1354,11 @@ class SDKGeneration:
             if response is None:
                 return JSONResponse(status_code=502, content=create_openai_error_response(
                     502, "上游未返回任何响应（重试已耗尽）。", "upstream_error"))
-            return await self._deliver_whole_response(response, route)
+            try:
+                return await self._deliver_whole_response(response, route)
+            except AntiTruncationError as error:
+                return JSONResponse(status_code=502, content=create_openai_error_response(
+                    502, str(error), "upstream_error"))
 
         return JSONResponse(status_code=499, content=create_openai_error_response(
             499, "客户端已断开连接，请求已取消。", "client_closed_request"))

@@ -71,24 +71,34 @@ class TransportSelectionError(ValueError):
 
 
 def supports_argument_stream(model: str) -> bool:
-    """Official native stream: Gemini 3+, except 3.1 Flash-Lite."""
+    """Official native stream: Gemini 3+ (except 3.1 Flash-Lite) or catalog-verified models."""
     from model_capabilities import get_profile
 
     model = model_id_for_policy(model)
     if "/" in model:  # An opaque resource does not identify a typed model.
         return False
+    profile = get_profile(model)
+    sdk_ready = (
+        "stream_function_call_arguments" in types.FunctionCallingConfig.model_fields
+        and "partial_args" in types.FunctionCall.model_fields
+    )
+    if not sdk_ready:
+        return False
     # Keep the supported-model boundary anchored to the Google model leaf.
     # Profile lookup is intentionally permissive for forward compatibility,
-    # but a foreign model name containing "gemini-4" must not opt in.
+    # but a foreign model name containing "gemini-4" must not opt in. Models
+    # without version digits (e.g. gemini-helium) opt in via the catalog flag.
     match = re.match(r"gemini-(\d+)(?=$|[.-])", model, re.I)
-    if not match or int(match[1]) < 3:
-        return False
-    if re.match(r"gemini-3\.1-flash-lite(?:$|-)", model, re.I):
-        return False
-    profile = get_profile(model)
-    return bool(profile.get("supports_stream_fc_args", False)
-                and "stream_function_call_arguments" in types.FunctionCallingConfig.model_fields
-                and "partial_args" in types.FunctionCall.model_fields)
+    if match:
+        if int(match[1]) < 3 or re.match(r"gemini-3\.1-flash-lite(?:$|-)", model, re.I):
+            return False
+        return bool(profile.get("supports_stream_fc_args", False))
+    from capability_overrides import get_capability_override
+    from model_capabilities import strip_known_suffixes
+
+    override = get_capability_override(strip_known_suffixes(model))
+    return bool(override and override.get("supports_stream_fc_args") is True
+                and profile.get("supports_stream_fc_args", False))
 
 
 @dataclass(frozen=True)
@@ -105,6 +115,8 @@ class TextTransport:
     tag_stop_config: TagStopConfig | None = None
     plain_reply: bool = False
     think_to_reasoning: bool = False
+    meow_wrap: bool = False
+    ignored_tool_names: frozenset[str] = frozenset()
 
     def __post_init__(self):
         if self.think_to_reasoning and not self.plain_reply:
@@ -123,6 +135,8 @@ class TextTransport:
             tag_stop=self.tag_stop_config.build() if self.tag_stop_config else None,
             plain_reply=self.plain_reply,
             think_to_reasoning=self.think_to_reasoning,
+            meow_wrap=self.meow_wrap,
+            ignored_tool_names=self.ignored_tool_names,
         )
 
 
@@ -415,22 +429,31 @@ def prepare_meow_wrap_transport(
     native_stream: bool = False,
     preserve_exact_empty_thought: bool = False,
     client_tool_names: frozenset[str] = frozenset(),
+    context_tool_name: str = "",
+    settings: dict | None = None,
 ) -> TextTransport:
     """Build a TextTransport for proxy-level Meowssiah wrapping.
 
     Decodes single-field ``soliumbra_reply(game_content)`` directly as plain
-    assistant text so native Gemini thinking and real client tool calls pass
-    through untouched.
+    assistant text so native Gemini thinking streams untouched, direct text
+    stays in-place alongside real tool calls, and optional tag-stop applies.
     """
+    del schema  # Retained only for backward-compatible positional callers.
     incremental = bool(native_stream and request.stream and supports_argument_stream(base_model))
+    tag_stop_config = _resolve_tag_stop_config(settings) if settings else None
+    ignored = frozenset({context_tool_name}) if context_tool_name else frozenset()
     transport = TextTransport(
         SOLIUMBRA_TOOL,
         "stream" if request.stream else "nonstream",
         incremental,
         client_tool_names,
-        preserve_exact_empty_thought=preserve_exact_empty_thought,
+        preserve_exact_empty_thought=False,
         text_field="game_content",
+        tag_stop_config=tag_stop_config,
+        meow_wrap=True,
+        ignored_tool_names=ignored,
     )
+    del preserve_exact_empty_thought
     log.info(
         f"[小猫套壳] {base_model} | "
         f"{'真流式增量解包' if incremental else '完整函数参数还原'} | "
@@ -497,6 +520,8 @@ class TextDecoder:
         tag_stop: TagStop | None = None,
         plain_reply: bool = False,
         think_to_reasoning: bool = False,
+        meow_wrap: bool = False,
+        ignored_tool_names: frozenset[str] = frozenset(),
     ):
         if think_to_reasoning and not plain_reply:
             raise ValueError("think_to_reasoning requires plain_reply=True")
@@ -505,11 +530,18 @@ class TextDecoder:
         self.tool_name = tool_name
         self.text_field = text_field or "content"
         self.client_tool_names = client_tool_names
+        self._client_tool_names_lower = (
+            {n.lower(): n for n in client_tool_names} if client_tool_names is not None else None
+        )
         self.soliumbra_schema = soliumbra_schema
         self.meow_compat = meow_compat
         self.meow_aliases = meow_aliases
         self.plain_reply = plain_reply
         self.think_to_reasoning = think_to_reasoning
+        self.meow_wrap = meow_wrap
+        self.ignored_tool_names = ignored_tool_names
+        self._dropping_ignored_call = False
+        self._dropped_ignored_ids: set[str | bytes] = set()
         self.soliumbra_reply: SoliumbraReply | None = None
         self._soliumbra_full = False
         self.tag_stop = tag_stop
@@ -577,7 +609,30 @@ class TextDecoder:
     def _is_active_public(self, call_id: str | None) -> bool:
         if call_id and self._active_public_ids:
             return _sdk_call_id_key(call_id) in self._active_public_ids
-        return self._active_public_nameless
+        if self._active_public_nameless:
+            return True
+        if call_id or not self._active_public_ids:
+            return False
+        # An unlabelled continuation belongs to the active public call when the
+        # private transport call is not open, or when it doesn't target text_field.
+        return not (self.seen and not self.closed)
+
+    def _is_ignored_tool_call(self, name: str | None, call_id: str | None) -> bool:
+        if not self.ignored_tool_names:
+            return False
+        if name and name in self.ignored_tool_names:
+            return True
+        if not name and call_id and _sdk_call_id_key(call_id) in self._dropped_ignored_ids:
+            return True
+        return not name and not call_id and self._dropping_ignored_call
+
+    def _matches_client_tool(self, name: str) -> bool:
+        if self.client_tool_names is None:
+            return True
+        if name in self.client_tool_names:
+            return True
+        return bool(self.meow_wrap and self._client_tool_names_lower is not None
+                    and name.lower() in self._client_tool_names_lower)
 
     def _note_public_call(self, call_id: str | None, will_continue) -> None:
         if will_continue is True:
@@ -655,7 +710,7 @@ class TextDecoder:
             self.string_closed = True
         return text
 
-    def _call_single_field(self, args, partial, will_continue) -> str:
+    def _call_single_field(self, args, partial, will_continue, *, truncating: bool = False) -> str:
         chunks = [self._single_full_text(args, partial, will_continue)]
         for item in partial or []:
             if self.tag_stop and self.tag_stop.marker():
@@ -670,8 +725,10 @@ class TextDecoder:
                 self.closed = True
         if will_continue is not True and not self.stopped_by_tag:
             if not self.string_closed or self.pending_high:
-                raise AntiTruncationError("抗截断：正文函数参数未完整结束。")
-            self.closed = True
+                if not truncating:
+                    raise AntiTruncationError("抗截断：正文函数参数未完整结束。")
+            else:
+                self.closed = True
         self.visible |= bool(text)
         return text
 
@@ -684,6 +741,7 @@ class TextDecoder:
         *,
         call_id: str | None = None,
         allow_public_partial: bool = False,
+        truncating: bool = False,
     ) -> str | None:
         owned_active = self.seen and not self.closed
         public_continuation = not name and allow_public_partial and self._is_active_public(call_id)
@@ -695,10 +753,15 @@ class TextDecoder:
                     self.real_tool = True
                     self.last_call_owned = False
                     return None
+                if allow_public_partial and (self._active_public_ids or self._active_public_nameless):
+                    self._note_public_call(call_id, will_continue)
+                    self.real_tool = True
+                    self.last_call_owned = False
+                    return None
                 raise AntiTruncationError("抗截断：收到无法关联的增量函数调用。")
             if (partial is not None or will_continue) and not allow_public_partial:
                 raise AntiTruncationError("抗截断：收到无法关联的增量函数调用。")
-            if self.client_tool_names is not None and name not in self.client_tool_names:
+            if not self._matches_client_tool(name):
                 raise AntiTruncationError("抗截断：上游返回了未声明的函数调用。")
             if allow_public_partial and (partial is not None or will_continue is True):
                 self._note_public_call(call_id, will_continue)
@@ -710,11 +773,14 @@ class TextDecoder:
             raise AntiTruncationError("抗截断：上游重复调用了正文传输函数。")
         self.seen = True
         self.last_call_owned = True
-        self.pending_text.clear()
-        self.pending_size = 0
         if self.soliumbra_schema is not None:
-            return self._call_soliumbra(args, partial, will_continue)
-        return self._call_single_field(args, partial, will_continue)
+            text = self._call_soliumbra(args, partial, will_continue)
+        else:
+            text = self._call_single_field(args, partial, will_continue, truncating=truncating)
+        if text or not self.meow_wrap:
+            self.pending_text.clear()
+            self.pending_size = 0
+        return text
 
     def _check_finish_reason(self, reason) -> str | None:
         reason = getattr(reason, "value", reason)
@@ -780,12 +846,19 @@ class TextDecoder:
     def validate_end(self):
         if not self.finish_reason:
             raise AntiTruncationError("抗截断：上游连接已结束，但未收到结束标记。")
+        if self.meow_wrap and self.finish_reason in FINISH_TRUNCATING:
+            return
         # The closed private call may carry a valid empty string. It cannot
         # erase a genuine reasoning item, nor may reasoning close an open call.
         reasoning_stop = (self.finish_reason == "STOP" and self.visible_reasoning
                           and (not self.seen or self.closed))
-        if not self.visible and not self.real_tool and not (
-                self.response_owner and (self.finish_reason in FINISH_TRUNCATING or reasoning_stop)):
+        empty_private_stop = (
+            self.meow_wrap and self.seen and self.closed and self.string_closed
+            and self.finish_reason == "STOP"
+        )
+        if not self.visible and not self.real_tool and not empty_private_stop and not (
+                reasoning_stop if self.meow_wrap else
+                (self.response_owner and (self.finish_reason in FINISH_TRUNCATING or reasoning_stop))):
             raise AntiTruncationError("抗截断：上游没有返回正文或真实工具调用。")
 
     def _check_sdk_fragment(self, call: types.FunctionCall, role: str | None) -> None:
@@ -860,16 +933,42 @@ class TextDecoder:
         if self.pending_size > MAX_SOLIUMBRA_CHARS:
             raise AntiTruncationError("抗截断：未按正文函数输出的文本超出缓冲上限。")
 
-    def _sdk_function_call_out(self, part, call, candidate, allow_public_partial: bool) -> list:
+    def _sdk_function_call_out(
+        self, part, call, candidate, allow_public_partial: bool, *, truncating: bool = False,
+    ) -> list:
         partial = getattr(call, "partial_args", None)
         continuing = getattr(call, "will_continue", None)
+        call_id = getattr(call, "id", None)
+        if self._is_ignored_tool_call(call.name, call_id):
+            if call.name:
+                log.warn(f"[小猫套壳] 忽略模型重复调用开场工具 {call.name}。")
+            if continuing is True:
+                if call_id:
+                    self._dropped_ignored_ids.add(_sdk_call_id_key(call_id))
+                else:
+                    self._dropping_ignored_call = True
+            elif call_id:
+                self._dropped_ignored_ids.discard(_sdk_call_id_key(call_id))
+            else:
+                self._dropping_ignored_call = False
+            self.last_call_owned = True
+            return []
+        if (allow_public_partial and not call.name and not call_id and self._active_public_ids
+                and self.seen and not self.closed and self.soliumbra_schema is None
+                and partial and not any(_matches_argument_path(getattr(item, "json_path", ""), self.text_field)
+                                        for item in partial)):
+            self._note_public_call(call_id, continuing)
+            self.real_tool = True
+            self.last_call_owned = False
+            return [part]
         if (self.response_owner is None and not self.closed and isinstance(call, types.FunctionCall)
                 and (self.seen or partial or continuing or call.name == self.tool_name)):
             self._check_sdk_fragment(call, getattr(candidate.content, "role", None))
         text = self.call(
             call.name, call.args, partial, continuing,
-            call_id=getattr(call, "id", None),
+            call_id=call_id,
             allow_public_partial=allow_public_partial,
+            truncating=truncating,
         )
         if text is None:
             return [part]
@@ -886,7 +985,7 @@ class TextDecoder:
         if self.seen:
             return []
         self._buffer_plain_text(part.text)
-        if ordered_fallback:
+        if ordered_fallback or (self.meow_wrap and not self.response_owner):
             if self.tag_stop:
                 piece = self.tag_stop.clip(part.text, "plain")
                 out = []
@@ -903,16 +1002,19 @@ class TextDecoder:
         return []
 
     def _sdk_tail_part_out(self, part) -> list:
-        if (not part.text and part.thought_signature and self.last_call_owned
+        if (not part.text and not getattr(part, "inline_data", None)
+                and not getattr(part, "file_data", None)
+                and part.thought_signature and self.last_call_owned
                 and not (self.response_owner and part.thought is True and part.text == "")
                 and not (self.preserve_exact_empty_thought and self.closed and _exact_signed_empty_thought(part))):
             # A bare late signature can belong to the private call. An
             # explicit empty thought can keep its own Part; Chat needs an
             # exact shape and a completed private call to tell them apart.
             return []
+        self.last_call_owned = False
         if part.thought is True and part.text and not part.text.isspace():
             self._has_native_thought = True
-            if self.response_owner:
+            if self.response_owner or self.meow_wrap:
                 self.visible_reasoning = True
         return [part]
 
@@ -925,6 +1027,7 @@ class TextDecoder:
             if raw_reason and raw_reason is not types.FinishReason.FINISH_REASON_UNSPECIFIED
             else ""
         )
+        truncating = reason_str in FINISH_TRUNCATING
         # Only Responses supplies a complete buffered candidate here. If it
         # contains no private call, its original Parts are the fallback. Do
         # not move direct text (or its signature) past a real tool/thought.
@@ -949,7 +1052,11 @@ class TextDecoder:
                 out.append(part.model_copy(update={"text": None, "function_call": None, "inline_data": None,
                                                    "file_data": None, "thought_signature": None}))
             if call is not None:
-                out.extend(self._sdk_function_call_out(part, call, candidate, allow_public_partial))
+                out.extend(
+                    self._sdk_function_call_out(
+                        part, call, candidate, allow_public_partial, truncating=truncating,
+                    )
+                )
             elif part.text and not part.thought:
                 out.extend(self._sdk_text_part_out(part, ordered_fallback=ordered_fallback))
             else:
@@ -1003,7 +1110,7 @@ class TextDecoder:
         text = self.call(name, args, partial, will_continue)
         if text is None:
             return None
-        events = [("responses_discard_direct", None)] if had_direct else []
+        events = [("responses_discard_direct", None)] if (had_direct and (text or not self.meow_wrap)) else []
         if self.think_to_reasoning and self._last_segments is not None:
             return events + self._drain_last_events()
         if text:
@@ -1032,6 +1139,7 @@ class TextDecoder:
             if not self.response_owner.owns(name, data.get("id"),
                                             data.get("willContinue", data.get("will_continue")), True):
                 self.last_call_owned = False
+                self.real_tool = True
                 return [(status, None)]  # Never present client-visible arguments as text.
             # Only this request's own private tool is a text transport. Preserve
             # its visible prefix; its private name, signatures and ID stay hidden.
@@ -1043,6 +1151,10 @@ class TextDecoder:
             return events
         if self.response_owner:
             self.response_owner.owns(data.get("name"), data.get("id"), False, False)
+        if self._is_ignored_tool_call(data.get("name"), data.get("id")):
+            log.warn(f"[小猫套壳] 忽略模型重复调用开场工具 {data.get('name') or 'context'}。")
+            self.last_call_owned = True
+            return []
         events = self._cookie_call_output(data.get("name"), data.get("args"))
         if events is None:
             return [(status, data)]
@@ -1055,7 +1167,7 @@ class TextDecoder:
         if self.seen or (self.soliumbra_schema is not None and not self.plain_reply):
             return []
         self._buffer_plain_text(data)
-        if self.response_owner:
+        if self.response_owner or self.meow_wrap:
             if self.tag_stop:
                 piece = self.tag_stop.clip(data, "plain")
                 out = [(status, piece)] if piece else []
@@ -1064,7 +1176,11 @@ class TextDecoder:
                     self.visible |= bool(piece)
                     self.finish_reason = "STOP"
                     return out + [("finish", "STOP")]
+                if self.meow_wrap and not self.response_owner:
+                    self.visible |= bool(piece)
                 return out
+            if self.meow_wrap and not self.response_owner:
+                self.visible |= bool(data)
             return [(status, data)]  # Provisional only; Responses never streams this collector.
         self.pending_text.append((status, data))
         return []
@@ -1090,11 +1206,13 @@ class TextDecoder:
     def cookie_event(self, status, data, *, buffered: bool = False):
         if self.stopped_by_tag:
             return [(status, data)] if buffered and status == "usage" else []
-        if self.finish_reason and status in ("function_call", "text", "thought", "image", "thought_image", "hidden_thought"):
+        if self.finish_reason and status in (
+            "function_call", "responses_partial_call", "text", "thought", "image", "thought_image", "hidden_thought"
+        ):
             raise AntiTruncationError("抗截断：结束标记之后仍有输出。")
         if status == "thought" and data and not data.isspace():
             self._has_native_thought = True
-            if self.response_owner:
+            if self.response_owner or self.meow_wrap:
                 self.visible_reasoning = True
         if status in ("thought_image", "hidden_thought"):
             # A subsequent opaque signature belongs to this real source part,
@@ -1107,6 +1225,8 @@ class TextDecoder:
         if status == "thought_signature":
             if self.last_call_owned and data.get("part_kind") == "signature_only":
                 return []
+            if data.get("part_kind") in ("thought", "image", "text"):
+                self.last_call_owned = False
             if self.response_owner:
                 # An attached signature follows its own source event. Direct
                 # text suppressed after the private call has no public carrier.

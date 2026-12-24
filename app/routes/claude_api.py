@@ -69,6 +69,7 @@ from generation_config import function_tools, system_instruction
 from logger import log, stats
 from json_encoding import LargeJSONResponse
 from media_tasks import prompt_needs_media_pool, run_media_task
+from meow_wrapper import should_apply_meow_wrap, wrap_meow_request
 from message_processing import create_gemini_prompt
 from proxy_failover import ProxyChain, ProxyResolveError
 from proxy_resolver import ProxyUsage, current_proxy_usage
@@ -83,6 +84,7 @@ from channel_dispatch import call_upstream
 from runtime_state import app_state
 from streaming import ByteBoundedQueue, SSE_NO_BUFFER_HEADERS, sse_frames
 import translated_catalog
+import model_capabilities as mc
 from tool_policy import validate_parallel_tool_calls
 from request_validation import validate_model_response_format
 from schema_validation import SchemaValidationError, preflight_schema_contracts
@@ -606,6 +608,15 @@ async def _count_exact_input_tokens(request_obj, fastapi_request: Request,
     base_model, _, model_error = normalize_model_name(raw_internal_model)
     if model_error or not base_model:
         return None
+    settings = app_state.get_model_settings(base_model)
+    profile = mc.get_profile(base_model)
+    if should_apply_meow_wrap(
+        request_obj,
+        settings,
+        is_image=bool(profile.get("is_image")),
+        is_search=False,
+    ):
+        request_obj, _ = wrap_meow_request(request_obj, base_model, settings)
     try:
         # 放线程池：create_gemini_prompt 内含远程图片下载（同步 httpx +
         # DNS + 最多 3 跳重定向 + 代理链重试，单次超时 10s）与 PIL 全图
@@ -621,7 +632,6 @@ async def _count_exact_input_tokens(request_obj, fastapi_request: Request,
         return None
 
     try:
-        settings = app_state.get_model_settings(base_model)
         model_path = resolve_express_model_path(
             base_model, settings, key_project_id=str(record.get("project_id") or ""))
         chain = ProxyChain(record).bind_to_generation()
@@ -689,6 +699,26 @@ async def claude_count_tokens(fastapi_request: Request, api_key: str = Depends(g
         result = exact
     else:
         result = estimate_request_tokens(body)
+        base_model, _, model_error = normalize_model_name(internal_model)
+        if not model_error and base_model:
+            settings = app_state.get_model_settings(base_model)
+            profile = mc.get_profile(base_model)
+            probe_req = anthropic_to_openai_request(body, internal_model, require_max_tokens=False)
+            if should_apply_meow_wrap(
+                probe_req,
+                settings,
+                is_image=bool(profile.get("is_image")),
+                is_search=False,
+            ):
+                wrapped_probe, _ = wrap_meow_request(probe_req, base_model, settings)
+                extra_chars = sum(len(str(m.content or "")) for m in wrapped_probe.messages) - sum(
+                    len(str(m.content or "")) for m in probe_req.messages
+                )
+                extra_tools = len(json.dumps(wrapped_probe.tools or [], ensure_ascii=False)) - len(
+                    json.dumps(probe_req.tools or [], ensure_ascii=False)
+                )
+                if extra_chars + extra_tools > 0:
+                    result += max(1, (extra_chars + extra_tools) // 2)
         log.info(f"[Claude] count_tokens 模型 {display_model} → {internal_model}：估算 ~{result} tokens")
 
     async def record_delivered_count():
