@@ -89,6 +89,29 @@ class RequiredInputImageTests(HistoryWireHarness):
                 self.assertRaisesRegex(RuntimeError, "internal"):
             mp.openai_content_to_wire_parts(parts)
 
+    def test_timeout_during_image_processing_is_not_reclassified_as_invalid_input(self):
+        parts = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AQ=="}}]
+        with mock.patch.object(mp, "optimize_image_bytes", side_effect=TimeoutError("worker timeout")), \
+                self.assertRaisesRegex(TimeoutError, "worker timeout"):
+            mp.openai_content_to_wire_parts(parts)
+
+    def test_markdown_image_extraction_only_swallows_malformed_input(self):
+        text = "see ![diagram](data:image/png;base64,AQ==)"
+        with mock.patch.object(mp, "decode_data_url_image", side_effect=ValueError("bad image")):
+            parts, visible = mp._extract_markdown_images_to_parts(text)
+        self.assertEqual(parts, [])
+        self.assertEqual(visible, "see [图片无法处理，已省略]")
+
+    def test_markdown_image_extraction_propagates_timeout_and_internal_errors(self):
+        text = "see ![diagram](data:image/png;base64,AQ==)"
+        for target, error in (("decode_data_url_image", TimeoutError("slow image")),
+                              ("optimize_image_bytes", RuntimeError("worker failed"))):
+            with self.subTest(target=target), \
+                    mock.patch.object(mp, "decode_data_url_image", return_value=b"raw"), \
+                    mock.patch.object(mp, target, side_effect=error), \
+                    self.assertRaisesRegex(type(error), str(error)):
+                mp._extract_markdown_images_to_parts(text)
+
     async def test_incidental_markdown_retains_its_text_fallback_without_downloads(self):
         content = f"see ![diagram]({URL}) and ![snapshot](data:image/png;base64,?)"
         for adapter in ("express", "cookie"):

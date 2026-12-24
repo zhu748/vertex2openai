@@ -56,7 +56,7 @@ from admission import GenerationCapacityError, ManagedStreamingResponse
 from auth import get_gemini_auth
 from catalog_availability import CatalogAvailability, NativeMethods
 from catalog_pagination import CatalogPageError, gemini_model_page
-from protocol_errors import NativeAPIError as NativeAPIError, google_error_body, native_error as _native_error
+from protocol_errors import google_error_body, native_error as _native_error
 from express_fingerprint import sdk_label
 from logger import log, stats
 from native_thinking import forced_native_generation, native_generation_fields, rewrite_native_generation

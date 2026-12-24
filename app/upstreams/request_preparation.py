@@ -1,14 +1,22 @@
-"""两条 OpenAI 上游共用的消息注入与预填充处理。"""
+"""两条 OpenAI 上游共用的消息注入、预填充与小猫套壳/假流式准备。"""
+
+from collections.abc import AsyncIterator, Callable
+from typing import Any
 
 import config
+from anti_truncation import TextTransport, buffered_sse, prepare_meow_wrap_transport
+from meow_wrapper import should_apply_meow_wrap, wrap_meow_request
 from models import OpenAIRequest, wants_json_output
 from prefill import (
     DEFAULT_IMAGE_PREFILL_NUDGE,
     apply_console_injection,
     apply_prefill_compat,
 )
+from streaming import DONE_FRAME
 from tool_history import has_tool_history
 from logger import log
+from upstreams.express_response import chunk_openai_response_dict_for_sse
+from usage import make_usage_chunk, wants_usage
 
 
 def _prefill_template(user_template: str, is_image: bool) -> str:
@@ -88,3 +96,82 @@ def prepare_messages(
     if active and profile["thinking_kind"] == "level" and settings.get("prefill_suppress_thinking", True):
         log.info("🧠 [预填充兼容] 按预填充策略请求模型的最低合法思考档，并设置 includeThoughts=false。")
     return request, prefill_text, active
+
+
+def prepare_meow_request(
+    request: OpenAIRequest,
+    base_model_name: str,
+    settings: dict,
+    *,
+    is_image: bool = False,
+    is_search: bool = False,
+    native_stream: bool = False,
+    preserve_exact_empty_thought: bool = False,
+) -> tuple[OpenAIRequest, TextTransport] | None:
+    """若请求适用小猫套壳则返回 ``(重写后请求, text_transport)``，否则返回 None。
+
+    只封装 meow_wrap 分支；普通分支的 prepare_messages / prepare_transport 仍由
+    调用方模块直接调用，保留各上游模块命名空间上的 patch seam。
+    """
+    if not should_apply_meow_wrap(
+        request,
+        settings,
+        is_image=is_image,
+        is_search=is_search,
+    ):
+        return None
+    client_tool_names = frozenset(
+        fn_name
+        for tool in (request.tools or ())
+        if isinstance(tool, dict)
+        and tool.get("type", "function") == "function"
+        and isinstance((fn_name := (tool.get("function") or {}).get("name")), str)
+        and fn_name
+    )
+    request_obj, meow_schema = wrap_meow_request(request, base_model_name, settings)
+    text_transport = prepare_meow_wrap_transport(
+        request_obj,
+        base_model_name,
+        meow_schema,
+        native_stream=native_stream,
+        preserve_exact_empty_thought=preserve_exact_empty_thought,
+        client_tool_names=client_tool_names,
+    )
+    return request_obj, text_transport
+
+
+async def buffered_delivery(
+    payload: dict,
+    request_obj: OpenAIRequest,
+    *,
+    chunk_sse: Callable[..., AsyncIterator[str]] | None = None,
+    on_done: Callable[[], Any] | None = None,
+) -> AsyncIterator[str]:
+    """把整取完成的 OpenAI payload 渲染为假流式 SSE 帧。
+
+    命中 ``_select_buffered_order`` 的有限工具轮走 buffered_sse 单 delta 顺序，
+    其余走逐块分帧；遇到非 JSON 数据帧且 strip 后等于 ``[DONE]`` 的控制帧时，
+    先补 usage 尾块并触发 ``on_done`` 回调，再把原控制帧原样下发。
+    ``chunk_sse`` 由调用方注入（传入调用方模块级符号以保留 patch seam）。
+    """
+    select_order = request_obj._select_buffered_order
+    frames: AsyncIterator[str]
+    if select_order is not None and select_order(payload):
+        frames = buffered_sse(payload).body_iterator
+    else:
+        render = chunk_sse or chunk_openai_response_dict_for_sse
+        frames = render(openai_response_dict=payload)
+    include_usage = wants_usage(request_obj)
+    async for frame in frames:
+        if (not (type(frame) is str and frame.startswith("data: {"))
+                and frame.strip() == DONE_FRAME.strip()):
+            if include_usage:
+                yield make_usage_chunk(
+                    payload["id"],
+                    request_obj.model,
+                    payload.get("usage", {}),
+                    created=payload["created"],
+                )
+            if on_done is not None:
+                on_done()
+        yield frame

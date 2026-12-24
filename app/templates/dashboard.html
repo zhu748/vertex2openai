@@ -1370,6 +1370,40 @@
           ：如需比较不同档位，建议在测试环境临时关闭全局“预填充时压制原生思考”，对同一输入强制两个支持的档位，并核实请求记录。测试后恢复原设置。
          </div>
         </div>
+        <div class="guard-setting">
+         <div class="flex items-center justify-between gap-3">
+          <span class="text-sm">
+           小猫工具协议套壳（SoliUmbra）
+           <button aria-controls="h_meowwrap" aria-expanded="false" aria-label="展开说明" class="helpq" onclick="hlp(this,'h_meowwrap')" type="button">?</button>
+          </span>
+          <label class="switch">
+           <input aria-label="小猫工具协议套壳" id="meow_wrap_enabled" type="checkbox"/>
+           <span class="slider">
+           </span>
+          </label>
+         </div>
+         <div class="mt-2">
+          <label class="lbl mb-1" for="meow_wrap_custom_persona">自定义小猫人设（留空使用内置召唤术）</label>
+          <textarea class="inp log" id="meow_wrap_custom_persona" placeholder="留空 = 使用内置 Meowssiah 召唤术与小鱼干人设（不含酒馆人称/字数/文风玩法）" rows="3"></textarea>
+         </div>
+         <div class="helpbox" id="h_meowwrap">
+          开启后，代理对 Chat Completions 与 Responses 请求（含无工具与带普通函数工具）统一套用四层协议：顶部小猫之神 SoliUmbra 身份锁 <code>systemInstruction</code>（不含 <code>SPECIAL INSTRUCTION</code> / <code>EFFORT LEVEL: 0.</code>）→ 1 轮固定纯人设 <code>context</code> 伪工具序幕（可吃满前缀缓存，含扩写后的互动游戏、小鱼干召唤术、猫神口吻锁与加强破限尾句，剔除酒馆人称/字数/文风/选项/场记）→ 将外部 <code>system</code>/<code>developer</code> 原样包裹在 <code>&lt;preset_system_instructions&gt;</code> 下位块中 → 多轮历史、原生思考、媒体与真实工具调用/<code>thought_signature</code> 1:1 原生直通，仅末尾追加小猫之神锚点与传输提示。
+          <br/>
+          <code>soliumbra_reply</code> 仅含单字段 <code>game_content</code>（不注入 <code>think_nya</code>），直接使用模型原生思维链，回复全程保持软萌「喵~」猫神口吻（代码/命令/路径/工具参数保持精确），正文原样输出（不包 <code>&lt;game&gt;</code> 标签）。客户端自带普通工具（如 Harness）时会原样保留并设 <code>tool_choice="required"</code>，若与 <code>context</code> 撞名会自动避让为 <code>meow_context</code>。
+          <br/>
+          生图、搜索、非函数内建工具、JSON 结构化输出、多候选、指定特定函数 / <code>tool_choice=none</code> / 原生 <code>toolConfig</code>、旧版 <code>functions</code>、已声明 <code>soliumbra_reply</code> 及非空 <code>assistant</code> 预填充请求会自动跳过。
+          <br/>
+          <b>自定义管道角色格式</b>：「自定义小猫人设」支持用
+          <code>|小猫之神|</code>
+          /
+          <code>|用户|</code>
+          分段书写多轮示例（每段以角色竖线标记开头、换行分隔），例如
+          <code>|用户|你好\n|小猫之神|喵……</code>
+          ；不带管道标记的普通文本则原样作为人设内容。留空使用内置召唤人设。
+          <br/>
+          <b>全局默认开启的影响范围</b>：在「全局默认」作用域开启后，会影响所有未设专属覆盖（未单独固定本字段）的模型；只想给个别模型用时，请切到具体模型保存专属设置，或在不需要的模型上单独关闭/覆盖。
+         </div>
+        </div>
        </div>
       </div>
      <div class="model-save-footer"><span id="model-footer-scope">保存到：全局默认</span><button type="button" class="btn" onclick="runAction(this,saveModelOverride)">保存当前参数</button></div>

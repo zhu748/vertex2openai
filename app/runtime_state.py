@@ -20,6 +20,7 @@ from model_settings import (
     model_override_lookup_keys as model_override_lookup_keys,
 )
 from proxy_config import parse_proxy_list
+from proxies.protocols import mask_proxy_uri
 from proxy_pool import migration_draft, pool_urls, route as bound_proxy_route, route_snapshot, validate_order
 from state_channel_mode import ChannelModeMixin
 from state_credentials import CredentialsMixin
@@ -156,7 +157,7 @@ class AppState(ChannelModeMixin, CredentialsMixin, SettingsMixin, ModelOverrides
                 observed = os.fstat(handle.fileno())
                 try:
                     data = json.load(handle)
-                except (json.JSONDecodeError, UnicodeDecodeError):
+                except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
                     data = None
         except OSError as exc:
             raise StatePersistenceError("状态文件暂时无法读取；请检查存储后重试，原文件未改动。") from exc
@@ -487,15 +488,9 @@ def get_effective_proxy_uri_for_key(key_record=None) -> str:
 
 
 def mask_proxy_url(url: str) -> str:
-    """代理 URI 脱敏（多协议版）：凭据（密码/UUID）整体打码，保留协议与 host:port。
+    """代理 URI 脱敏（多协议版）：委托 proxies.protocols.mask_proxy_uri。
 
-    同时覆盖标准 URL（http/socks5）与分享链接（vless/trojan/ss/…）两种形态；
-    vmess（整体 base64）退化为长度标识，解析失败退化为哈希指纹。
-    用于启动日志、/healthz 等对外输出，避免凭据落进日志采集或监控截图。
+    凭据整体打码、保留协议与 host:port，解析失败退化为哈希指纹；用于启动
+    日志、/healthz 等对外输出，避免凭据落进日志采集或监控截图。
     """
-    try:
-        from proxy_resolver import mask_proxy_uri
-        return mask_proxy_uri(url)
-    except Exception:
-        return "(已配置，格式无法解析)"
-
+    return mask_proxy_uri(url)

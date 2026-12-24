@@ -4,6 +4,7 @@ import base64
 import json
 import time
 import uuid
+from dataclasses import dataclass
 from typing import Any, Optional
 
 import config as app_config
@@ -414,6 +415,130 @@ def _tool_result_parts(content: Any, model: str, call_id: str, name: str | None,
     return [{"text": f"[工具执行结果 · {name or 'tool'}]\n{body}"}, *media_parts]
 
 
+@dataclass(frozen=True, slots=True)
+class _ContentConvertContext:
+    """单次消息转换中不变的参数与历史图像策略。"""
+
+    model_name: str
+    native_tools: bool
+    history: Optional[ManagedImageHistory]
+    literal_text: bool
+    require_sig: bool
+    turn_start: int
+    destination: Optional[bytes]
+
+
+def _register_tool_call_names(msg: Any, literal_ids: Any, call_names: dict) -> None:
+    # Resolve against preceding calls only. A later turn may reuse a
+    # client-generated id and must not rename an earlier tool result.
+    for tc in msg.tool_calls or []:
+        tc_id = str(tc.get("id") or "")
+        fn_name = str((tc.get("function") or {}).get("name") or "")
+        if tc_id and fn_name:
+            call_names[tc_id] = fn_name
+            call_names[replay_tool_call_id(tc_id, literal_ids)] = fn_name
+
+
+def _tool_result_entry(
+    ctx: _ContentConvertContext, msg: Any, content: Any, call_names: dict, literal_ids: Any,
+) -> dict:
+    call_id = replay_tool_call_id(msg.tool_call_id or "", literal_ids)
+    name = msg.name or call_names.get(msg.tool_call_id or "") or call_names.get(call_id)
+    parts = _tool_result_parts(content, ctx.model_name, call_id, name, ctx.native_tools,
+                               anthropic_tool_result_is_error(msg))
+    return {"role": "user", "parts": parts}
+
+
+def _fallback_tool_turn_parts(ctx: _ContentConvertContext, msg: Any, content: Any, tool_calls: list) -> list[dict]:
+    """native_tools=False 兼容降级：工具调用写成文本行，同时保留图片历史不转文本。"""
+    lines = []
+    for tc in tool_calls:
+        fn = (tc or {}).get("function") or {}
+        lines.append(f"[请求调用工具 · {fn.get('name', 'unknown')}] 参数：{fn.get('arguments', '{}')}")
+    said = _plain_text_of(content)
+    if ctx.history and ctx.history.pattern.search(said):
+        # The compatibility transcript can omit native function
+        # calls, but must not convert image history back to text.
+        ordinary = _ordinary_wire_parts_from_extra(msg, ctx.history)
+        if ordinary is None:
+            ordinary = openai_content_to_wire_parts(content, ctx.history)
+            _attach_message_signature(ordinary, *standalone_message_signature(msg))
+        return [*ordinary, {"text": "\n".join(lines)}]
+    if said:
+        lines.insert(0, said)
+    return [{"text": "\n".join(lines)}]
+
+
+def _assistant_tool_turn(
+    ctx: _ContentConvertContext, msg: Any, content: Any, tool_calls: list,
+    index: int, literal_ids: Any,
+) -> dict:
+    """带 tool_calls 的 assistant/model 轮次 → model content（原生 functionCall 或文本降级）。"""
+    if not ctx.native_tools:
+        return {"role": "model", "parts": _fallback_tool_turn_parts(ctx, msg, content, tool_calls)}
+
+    call_parts = []
+    first = first_wire_call_index(msg)
+    for tool_index, tc in enumerate(tool_calls):
+        fn = (tc or {}).get("function") or {}
+        call_id, signature = history_call_signature(
+            msg, tool_index, ctx.require_sig and index >= ctx.turn_start, literal_ids,
+            first=tool_index == first, destination=ctx.destination)
+        part = {
+            "functionCall": {
+                "name": str(fn.get("name") or "unknown"),
+                "args": _parse_function_args(fn.get("arguments", {})),
+            }
+        }
+        if call_id:
+            part["functionCall"]["id"] = call_id
+        # thoughtSignature 是 GraphQL Bytes 标量：哨兵与真实签名一样
+        # base64 编码——字面量会被校验层拒绝（"invalid value for type
+        # Bytes"，真机对比实测见 signature_store 说明）。
+        encoded = encode_thought_signature(signature)
+        if encoded:
+            part["thoughtSignature"] = encoded
+        call_parts.append(part)
+
+    ordinary_parts = _ordinary_wire_parts_from_extra(msg, ctx.history)
+    exact_history = ordinary_parts is not None
+    if ordinary_parts is None:
+        ordinary_parts = []
+        reasoning = getattr(msg, "reasoning_content", None)
+        if reasoning:
+            ordinary_parts.extend(openai_content_to_wire_parts(reasoning, ctx.history, thought=True))
+        ordinary_parts.extend(openai_content_to_wire_parts(content, ctx.history, literal_text=ctx.literal_text))
+        _attach_message_signature(ordinary_parts, *standalone_message_signature(msg))
+
+    google = google_metadata(msg)
+    # part_order 交错重组收敛到 merge_replayed_parts（剩余块兜底顺序保留 Cookie 既有行为：调用块在前）。
+    parts = merge_replayed_parts(google, call_parts, ordinary_parts,
+                                 exact_history=exact_history, remainder_calls_first=True)
+    if parts is None:
+        parts = call_parts + ordinary_parts
+    return {"role": "model", "parts": parts}
+
+
+def _ordinary_turn_parts(ctx: _ContentConvertContext, msg: Any, content: Any, role: str) -> list[dict]:
+    """普通（无 tool_calls）user/assistant 轮次 → wire parts。"""
+    assistant = role in ("assistant", "model")
+    parts = _ordinary_wire_parts_from_extra(msg, ctx.history) if assistant else None
+    if parts is not None:
+        return parts
+    parts = openai_content_to_wire_parts(content, ctx.history if assistant else None, literal_text=ctx.literal_text)
+    if assistant:
+        reasoning = msg.reasoning_content
+        signature, kind = standalone_message_signature(msg)
+        # Preserve a supplied signed thought even outside a tool turn.
+        # Do not change the visibility of unsigned legacy thought text.
+        if reasoning and (ctx.literal_text or signature and kind == "thought"
+                          or "ordinary_parts" in google_metadata(msg)
+                          or ctx.history and ctx.history.pattern.search(reasoning)):
+            parts = openai_content_to_wire_parts(reasoning, ctx.history, thought=True) + parts
+        _attach_message_signature(parts, signature, kind)
+    return parts
+
+
 def _convert_messages_to_contents(messages: list, model_name: str = "", native_tools: bool = True, *,
                                   destination: bytes | None = None, literal_text: bool = False) -> tuple:
     """OpenAI messages → batchGraphql contents.
@@ -422,120 +547,35 @@ def _convert_messages_to_contents(messages: list, model_name: str = "", native_t
     ``native_tools=False`` is the controlled compatibility fallback used only
     after a clear schema/model rejection from the upstream.
     """
-    history = None if literal_text else ManagedImageHistory.for_request()
-    contents = []
-    system_parts = []
     require_sig = requires_signature(model_name)
-    call_names = {}
-    turn_start = current_signature_turn_start(messages) if require_sig else 0
+    ctx = _ContentConvertContext(
+        model_name=model_name,
+        native_tools=native_tools,
+        history=None if literal_text else ManagedImageHistory.for_request(),
+        literal_text=literal_text,
+        require_sig=require_sig,
+        turn_start=current_signature_turn_start(messages) if require_sig else 0,
+        destination=destination,
+    )
+    contents: list[dict] = []
+    system_parts: list[str] = []
+    call_names: dict[str, str] = {}
     for i, (msg, literal_ids) in enumerate(gemini_history_with_ids(messages, native=native_tools)):
         role = msg.role
         content = msg.replay_content()
-        # Resolve against preceding calls only. A later turn may reuse a
-        # client-generated id and must not rename an earlier tool result.
         if role in ("assistant", "model"):
-            for tc in msg.tool_calls or []:
-                tc_id = str(tc.get("id") or "")
-                fn_name = str((tc.get("function") or {}).get("name") or "")
-                if tc_id and fn_name:
-                    call_names[tc_id] = fn_name
-                    call_names[replay_tool_call_id(tc_id, literal_ids)] = fn_name
-
+            _register_tool_call_names(msg, literal_ids, call_names)
+        tool_calls = getattr(msg, "tool_calls", None)
         if role in ("system", "developer"):
             system_parts.extend(_text_parts(content))
-            continue
-        if role in ("tool", "function"):
-            call_id = replay_tool_call_id(msg.tool_call_id or "", literal_ids)
-            name = msg.name or call_names.get(msg.tool_call_id or "") or call_names.get(call_id)
-            parts = _tool_result_parts(content, model_name, call_id, name, native_tools,
-                                       anthropic_tool_result_is_error(msg))
-            contents.append({"role": "user", "parts": parts})
-            continue
-
-        tool_calls = getattr(msg, "tool_calls", None)
-        if role in ("assistant", "model") and tool_calls:
-            if not native_tools:
-                lines = []
-                for tc in tool_calls:
-                    fn = (tc or {}).get("function") or {}
-                    lines.append(
-                        f"[请求调用工具 · {fn.get('name', 'unknown')}] 参数：{fn.get('arguments', '{}')}"
-                    )
-                said = _plain_text_of(content)
-                if history and history.pattern.search(said):
-                    # The compatibility transcript can omit native function
-                    # calls, but must not convert image history back to text.
-                    ordinary = _ordinary_wire_parts_from_extra(msg, history)
-                    if ordinary is None:
-                        ordinary = openai_content_to_wire_parts(content, history)
-                        _attach_message_signature(ordinary, *standalone_message_signature(msg))
-                    contents.append({"role": "model", "parts": [*ordinary, {"text": "\n".join(lines)}]})
-                else:
-                    if said:
-                        lines.insert(0, said)
-                    contents.append({"role": "model", "parts": [{"text": "\n".join(lines)}]})
-                continue
-
-            call_parts = []
-            first = first_wire_call_index(msg)
-            for tool_index, tc in enumerate(tool_calls):
-                fn = (tc or {}).get("function") or {}
-                call_id, signature = history_call_signature(
-                    msg, tool_index, require_sig and i >= turn_start, literal_ids,
-                    first=tool_index == first, destination=destination)
-                part = {
-                    "functionCall": {
-                        "name": str(fn.get("name") or "unknown"),
-                        "args": _parse_function_args(fn.get("arguments", {})),
-                    }
-                }
-                if call_id:
-                    part["functionCall"]["id"] = call_id
-                # thoughtSignature 是 GraphQL Bytes 标量：哨兵与真实签名一样
-                # base64 编码——字面量会被校验层拒绝（"invalid value for type
-                # Bytes"，2026-11-16 真机对比实测，见 signature_store 说明）。
-                encoded = encode_thought_signature(signature)
-                if encoded:
-                    part["thoughtSignature"] = encoded
-                call_parts.append(part)
-
-            ordinary_parts = _ordinary_wire_parts_from_extra(msg, history)
-            exact_history = ordinary_parts is not None
-            if ordinary_parts is None:
-                ordinary_parts = []
-                reasoning = getattr(msg, "reasoning_content", None)
-                if reasoning:
-                    ordinary_parts.extend(openai_content_to_wire_parts(reasoning, history, thought=True))
-                ordinary_parts.extend(openai_content_to_wire_parts(content, history, literal_text=literal_text))
-                _attach_message_signature(ordinary_parts, *standalone_message_signature(msg))
-
-            google = google_metadata(msg)
-            # QUA-P2-3：part_order 交错重组收敛到 thought_signatures.merge_by_order
-            #（剩余块兕底顺序保留 Cookie 通道既有行为：调用块在前）。
-            parts = merge_replayed_parts(google, call_parts, ordinary_parts,
-                                         exact_history=exact_history, remainder_calls_first=True)
-            if parts is None:
-                parts = call_parts + ordinary_parts
-            contents.append({"role": "model", "parts": parts})
-            continue
-
-        gemini_role = "user" if role == "user" else "model"
-        parts = _ordinary_wire_parts_from_extra(msg, history) if role in ("assistant", "model") else None
-        if parts is None:
-            assistant = role in ("assistant", "model")
-            parts = openai_content_to_wire_parts(content, history if assistant else None, literal_text=literal_text)
-            if assistant:
-                reasoning = msg.reasoning_content
-                signature, kind = standalone_message_signature(msg)
-                # Preserve a supplied signed thought even outside a tool turn.
-                # Do not change the visibility of unsigned legacy thought text.
-                if reasoning and (literal_text or signature and kind == "thought"
-                                  or "ordinary_parts" in google_metadata(msg)
-                                  or history and history.pattern.search(reasoning)):
-                    parts = openai_content_to_wire_parts(reasoning, history, thought=True) + parts
-                _attach_message_signature(parts, signature, kind)
-        if parts:
-            contents.append({"role": gemini_role, "parts": parts})
+        elif role in ("tool", "function"):
+            contents.append(_tool_result_entry(ctx, msg, content, call_names, literal_ids))
+        elif role in ("assistant", "model") and tool_calls:
+            contents.append(_assistant_tool_turn(ctx, msg, content, tool_calls, i, literal_ids))
+        else:
+            parts = _ordinary_turn_parts(ctx, msg, content, role)
+            if parts:
+                contents.append({"role": "user" if role == "user" else "model", "parts": parts})
 
     system_text = "\n".join(t for t in system_parts if t) if system_parts else None
     return _merge_cookie_turns(contents), system_text
@@ -699,7 +739,13 @@ def _attach_tools(variables: dict, request: OpenAIRequest, model_name: str, prof
     if selected_declarations:
         variables["tools"] = [{"functionDeclarations": selected_declarations}]
         function_names = [item["name"] for item in selected_declarations]
-        variables["toolConfig"] = _build_tool_config(request.tool_choice, function_names)
+        allowed_override = getattr(request, "_allowed_function_names", None)
+        allowed_pool = (
+            [name for name in allowed_override if name in function_names] or function_names
+            if allowed_override
+            else function_names
+        )
+        variables["toolConfig"] = _build_tool_config(request.tool_choice, allowed_pool)
         # 实测（2026-10-30）：batchGraphql 接受 streamFunctionCallArguments 但从不返回
         # partialArgs 分片，工具对象只在生成结束后整块到达；不再请求该字段。
         # Key/Express 通道的参数分片由官方 SDK 支持，不受影响。

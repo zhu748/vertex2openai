@@ -16,10 +16,11 @@ async function main(beforeBootstrap){
  const settings={thinking_g3_level:'low',native_thinking_mode:'request',first_reply_timeout_seconds:15,anti_truncation_transport_tool_name:'',anti_truncation_meow_compat:false,anti_truncation_tag_stop:false,anti_truncation_stop_tag:'tucao',anti_truncation_stop_count:2,anti_truncation_stop_exempt_tag:'',anti_truncation_stop_usage_wait:'immediate',image_size:'4K',image_aspect_ratio:'16:9',sampling_policy:'auto',default_top_p:null,default_temperature:null,default_max_tokens:null,roundrobin:false,retry_backoff_mode:'fixed',image_max_concurrency:1,cookie_impersonate:'chrome',express_ua_profile:'sdk',retry_max:10,retry_backoff_seconds:5,retry_jitter_seconds:1,request_timeout_seconds:1800,upstream_max_concurrency:32,resumable_enabled:true,resumable_disconnect_grace_seconds:10,resumable_ttl_seconds:1800,resumable_max_streams:200,resumable_max_buffer_mb:64,resumable_max_total_mb:256,keepalive_interval:60,img_compress_enabled:true,img_compress_max_dim:1536,img_compress_max_mb:1.5,img_compress_quality:85,fake_streaming_interval:1,prefill_mode:'smart',express_location:'global'};
  const overrides={},builtins={text:{anti_truncation_mode:'both'}};
  settings.cookie_auto_refresh=true;settings.cookie_refresh_interval_seconds=600;settings.debug_failed_request_body=false;
+ settings.meow_wrap_enabled=false;settings.meow_wrap_custom_persona='';
+ const modelKeys=[...d.querySelectorAll('fieldset.model-scope-section input[id],fieldset.model-scope-section select[id],fieldset.model-scope-section textarea[id]')]
+  .filter(input=>input.id!=='model-sel'&&!input.hasAttribute('data-local')).map(input=>input.id);
  d.querySelector('meta[name="console-settings"]').content=JSON.stringify({
-  model_keys:['first_reply_timeout_seconds','anti_truncation_mode','anti_truncation_transport_tool_name','anti_truncation_meow_compat','anti_truncation_tag_stop','anti_truncation_stop_tag','anti_truncation_stop_count','anti_truncation_stop_exempt_tag','anti_truncation_stop_usage_wait','native_thinking_mode','thinking_g3_level',
-   'image_size','image_aspect_ratio','default_temperature','default_top_p','default_max_tokens','inject_system_instruction',
-   'inject_prefill','prefill_instruction','image_system_instruction','inject_prefill_for_image','sampling_policy','prefill_cot_guard'],
+  model_keys:modelKeys,
   numeric_defaults:Object.fromEntries(Object.entries(settings).filter(([,value])=>typeof value==='number'))
  });
  let mode='mixed';
@@ -251,6 +252,37 @@ async function main(beforeBootstrap){
   assert.equal(el('image-controls').hidden,true);
   assert.equal(el('thinking_g3_level').querySelector('[value=minimal]').disabled,true);
   check('Sparse model save, per-field inheritance, capability options and model drafts');
+
+  {
+   settings.meow_wrap_enabled=false;settings.meow_wrap_custom_persona='全局默认人设';overrides.text={};
+   await w.loadParams();edit('model-sel','text');
+   assert.equal(el('meow_wrap_enabled').checked,false);assert.equal(el('meow_wrap_custom_persona').value,'全局默认人设');
+   assert.match(el('source-meow_wrap_enabled').textContent,/继承全局/);
+   const persona='|用户|自定义提问\n|小猫之神|自定义回答喵',posts=()=>requests.filter(r=>r.path==='/api/model-overrides/text'&&r.method==='POST').length;
+   const before=posts();
+   edit('meow_wrap_enabled',true);edit('meow_wrap_custom_persona',persona);
+   edit('model-sel','image');edit('model-sel','text');
+   assert.equal(posts(),before);assert.equal(w.consoleForms.dirty(),true);
+   assert.equal(el('meow_wrap_enabled').checked,true);assert.equal(el('meow_wrap_custom_persona').value,persona);
+   await save('btn-scope-save');
+   assert.deepEqual(requests.filter(r=>r.path==='/api/model-overrides/text'&&r.method==='POST').at(-1).body,{
+    meow_wrap_enabled:true,meow_wrap_custom_persona:persona,
+    _expected:{meow_wrap_enabled:{present:false},meow_wrap_custom_persona:{present:false}}
+   });
+   assert.equal(overrides.text.meow_wrap_enabled,true);assert.equal(overrides.text.meow_wrap_custom_persona,persona);
+   assert.equal(w.consoleForms.dirty(),false);
+   w.setFieldInheritance('meow_wrap_enabled',true);w.setFieldInheritance('meow_wrap_custom_persona',true);
+   assert.equal(el('meow_wrap_enabled').checked,false);assert.equal(el('meow_wrap_custom_persona').value,'全局默认人设');
+   assert.equal(w.consoleForms.dirty(),true);await save('btn-scope-save');
+   const inheritBody=requests.filter(r=>r.path==='/api/model-overrides/text'&&r.method==='POST').at(-1).body;
+   assert.deepEqual([...inheritBody._inherit].sort(),['meow_wrap_custom_persona','meow_wrap_enabled']);
+   assert.equal(Object.hasOwn(inheritBody,'meow_wrap_enabled'),false);assert.equal(Object.hasOwn(inheritBody,'meow_wrap_custom_persona'),false);
+   assert.deepEqual(inheritBody._expected,{meow_wrap_enabled:{present:true,value:true},meow_wrap_custom_persona:{present:true,value:persona}});
+   assert.equal(Object.hasOwn(overrides.text,'meow_wrap_enabled'),false);assert.equal(Object.hasOwn(overrides.text,'meow_wrap_custom_persona'),false);
+   assert.equal(w.consoleForms.dirty(),false);
+   settings.meow_wrap_custom_persona='';overrides.text={};await w.loadParams();
+   check('meow_wrap per-model override save, cross-model draft retention and inheritance restore');
+  }
 
   {
    const old=overrides.text;edit('first_reply_timeout_seconds','29');

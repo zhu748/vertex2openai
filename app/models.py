@@ -118,6 +118,9 @@ class OpenAIRequest(BaseModel):
     _completion_target: Literal["chat", "responses"] = PrivateAttr(default="chat")
     # Only the Messages translator can request this provider/output behavior.
     _claude_disable_thinking: bool = PrivateAttr(default=False)
+    # Private allowlist set only by meow_wrapper when client tools coexist with
+    # the static prologue context tool, preventing the model from re-calling it.
+    _allowed_function_names: tuple[str, ...] | None = PrivateAttr(default=None)
     _responses_lineage: "ResponsesLineage | None" = PrivateAttr(default=None)
     _signature_output_prefix: bytes | None = PrivateAttr(default=None)
     _signature_origin_cutoff: int | None = PrivateAttr(default=None)

@@ -53,7 +53,11 @@ async def offline_server(tmp_path, monkeypatch, mode):
                    generation_config, cookie_request, cookie_proxy):
         monkeypatch.setattr(module, "app_state", state)
     manager = express_key_manager.ExpressKeyManager()
-    monkeypatch.setattr(main.app.state, "express_key_manager", manager)
+    # Starlette State stores attributes in _state; pytest 9.2 MonkeyPatch.setattr
+    # inspects instance __dict__ and deletes the key on undo instead of restoring it.
+    previous_manager = main.app.state._state.get("express_key_manager")
+    had_manager = "express_key_manager" in main.app.state._state
+    main.app.state.express_key_manager = manager
     monkeypatch.setattr(cookie_delivery, "build_headers", lambda *_: {"authorization": "offline"})
     sent = []
 
@@ -87,6 +91,10 @@ async def offline_server(tmp_path, monkeypatch, mode):
             monkeypatch.setattr(cookie_delivery, "open_upstream_client", open_studio)
             yield client, state, sent
     finally:
+        if had_manager:
+            main.app.state.express_key_manager = previous_manager
+        else:
+            delattr(main.app.state, "express_key_manager")
         console_auth.revoke_session(token)
         for instance in clients.values():
             await instance.aio.aclose()

@@ -35,7 +35,7 @@ from upstreams.cookie_request import (
     text_sampling_settings,
 )
 from cookie_auth import build_headers
-from upstreams.request_preparation import prepare_messages
+from upstreams.request_preparation import prepare_meow_request, prepare_messages
 from retry_policy import get_retry_settings
 from upstreams.cookie_delivery import (
     deliver_buffered_frames,
@@ -199,34 +199,33 @@ def _tool_selection(request_obj: OpenAIRequest) -> _ToolSelection:
     return _ToolSelection(force_builtin_search or forced_search, native_custom_tools, has_tools)
 
 
-def _prepare_cookie_generation(
-    request_obj: OpenAIRequest, fastapi_request: Request, credential_record: dict | None
-) -> CookieGeneration | JSONResponse:
-    """Validate credentials and snapshot model/delivery settings before streaming."""
+def _validate_cookie_openai_request(request_obj: OpenAIRequest) -> JSONResponse | None:
+    """协议与 Cookie 特性校验；失败返回 400 JSONResponse，通过返回 None。"""
     track_configure(mode="stream" if request_obj.stream else "json", channel="cookie")
     try:
         validate_openai_request(request_obj)
-        error = cookie_feature_error(request_obj, structured_output=app_state.get_setting("cookie_structured_output", False))
+        error = cookie_feature_error(
+            request_obj,
+            structured_output=app_state.get_setting("cookie_structured_output", False),
+        )
         if error:
             raise SchemaValidationError(error)
     except SchemaValidationError as exc:
         # 统一错误形状：message/type/code/param 四字段，与 Express 通道及
-        # OpenAI SDK 重试逻辑的读取口径一致（旧实现缺 code/param）。
+        # OpenAI SDK 重试逻辑的读取口径一致。
         return JSONResponse(
             status_code=400,
             content=create_openai_error_response(
                 400, str(exc), "invalid_request_error"
             ),
         )
+    return None
 
-    record = _cookie_credentials(request_obj, credential_record)
-    if isinstance(record, JSONResponse):
-        return record
-    project_id = record["project_id"]
 
-    tools = _tool_selection(request_obj)
-
-    # ===== 3. 解析模型名 =====
+def _resolve_cookie_model(
+    request_obj: OpenAIRequest, project_id: str
+) -> tuple[str, str, bool] | JSONResponse:
+    """解析模型别名与搜索后缀，返回 (展示模型名, 基础模型名, 后缀搜索开关)。"""
     model_display = request_obj.model
     base_model_name, _ = mc.split_model_alias(model_display)
     try:
@@ -237,54 +236,81 @@ def _prepare_cookie_generation(
     except SchemaValidationError as exc:
         return JSONResponse(status_code=400, content=create_openai_error_response(
             400, str(exc), "invalid_request_error"))
-    # Persist the parsed selection for every delivery/retry path. Inspecting the
-    # raw request model later misses whitespace and combined transport aliases.
-    force_builtin_search = tools.builtin_search or is_grounded_search
+    return model_display, base_model_name, is_grounded_search
 
-    _profile = mc.get_profile(base_model_name)
-    _inj_settings = app_state.get_model_settings(cookie_settings_model(model_display, project_id, base_model_name))
+
+@dataclass(frozen=True, slots=True)
+class _CookiePromptPlan:
+    request_obj: OpenAIRequest
+    prefill_text: str
+    prefill_active: bool
+    text_transport: TextTransport | None
+    tools: _ToolSelection
+
+
+def _prepare_cookie_prompt(
+    request_obj: OpenAIRequest,
+    base_model_name: str,
+    force_builtin_search: bool,
+    profile: dict,
+    inj_settings: dict,
+    tools: _ToolSelection,
+) -> _CookiePromptPlan:
+    """装配消息注入/预填充与文本传输桥；命中套壳时切换为原生工具交付。"""
+    meow_prepared = prepare_meow_request(
+        request_obj,
+        base_model_name,
+        inj_settings,
+        is_image=profile["is_image"],
+        is_search=force_builtin_search,
+    )
+    if meow_prepared is not None:
+        request_obj, text_transport = meow_prepared
+        return _CookiePromptPlan(
+            request_obj, "", False, text_transport,
+            _ToolSelection(False, True, True),
+        )
+
     request_obj, prefill_text, prefill_active = prepare_messages(
         request_obj,
-        _profile,
-        _inj_settings,
+        profile,
+        inj_settings,
         has_tools=tools.has_tools,
     )
-
     request_obj, text_transport = prepare_transport(
         request_obj,
         base_model_name,
-        _inj_settings,
+        inj_settings,
         search=force_builtin_search,
         prefill=prefill_active or bool(prefill_text),
     )
+    return _CookiePromptPlan(request_obj, prefill_text, prefill_active, text_transport, tools)
 
-    # ===== 4. HTTP 客户端配置 =====
-    # One account snapshot binds Cookie, project and proxy chain for this
-    # generation. The transport tries dedicated candidates before globals.
-    client_kwargs = cookie_generation_client_options(ProxyChain(record))
 
-    # 重试配置（控制台可调）；语义与 Express 通道统一：总尝试次数 = retry_max + 1
-    # 间隔为固定值 + 抖动（backoff ± jitter/2，不随次数放大）
-    retry_max, backoff_sec, jitter_sec = get_retry_settings()
+def _cookie_delivery_mode(
+    request_obj: OpenAIRequest,
+    is_image: bool,
+    text_transport: TextTransport | None,
+) -> Literal["json", "stream", "fake_stream"]:
+    if not request_obj.stream:
+        return "json"
+    buffered = (is_image or (text_transport and text_transport.mode == "nonstream")
+                or app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED))
+    return "fake_stream" if buffered else "stream"
 
-    is_image = _profile["is_image"]
-    mode = "json"
-    if request_obj.stream:
-        buffered = (is_image or (text_transport and text_transport.mode == "nonstream")
-                    or app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED))
-        mode = "fake_stream" if buffered else "stream"
-    start_time = time.time()
-    response_id = f"chatcmpl-studio-{int(start_time)}-{uuid.uuid4().hex[:8]}"
-    want_usage = wants_usage(request_obj)
-    cookie_debug = bool(
-        app_state.get_setting("debug_outbound", False)
-        or app_state.get_setting("cookie_debug", False)
-    )
 
+def _resolve_cookie_thinking(
+    base_model_name: str,
+    request_obj: OpenAIRequest,
+    inj_settings: dict,
+    prefill_active: bool,
+    cookie_debug: bool,
+) -> tuple[dict, bool]:
+    """解析思考配置并判定响应侧是否剥离思考块。"""
     # batchGraphql(Studio) 会忽略 includeThoughts=false（真机验证），因此当解析出的思考配置
     # 要求不回传思考时，由本通道在响应侧主动剥离思考块，生图同样适用。
     # Bind only the resolved decision: the body may be built after a console edit.
-    thinking = mc.resolve_thinking(base_model_name, request_obj, _inj_settings, prefill_active=prefill_active)
+    thinking = mc.resolve_thinking(base_model_name, request_obj, inj_settings, prefill_active=prefill_active)
     # The Claude translator is the final filter for an explicit disabled
     # request. Keep the original internal Part topology until that stage:
     # stripping a signed thinking Part here would leave an opaque slot and
@@ -296,6 +322,57 @@ def _prepare_cookie_generation(
         log.info(
             "🔎 [Studio 调试] 已启用响应侧思考剥离（batchGraphql 不支持 includeThoughts=false）。"
         )
+    return thinking, strip_thoughts
+
+
+def _prepare_cookie_generation(
+    request_obj: OpenAIRequest, fastapi_request: Request, credential_record: dict | None
+) -> CookieGeneration | JSONResponse:
+    """Validate credentials and snapshot model/delivery settings before streaming."""
+    validation_error = _validate_cookie_openai_request(request_obj)
+    if validation_error is not None:
+        return validation_error
+
+    record = _cookie_credentials(request_obj, credential_record)
+    if isinstance(record, JSONResponse):
+        return record
+    project_id = record["project_id"]
+
+    tools = _tool_selection(request_obj)
+    resolved_model = _resolve_cookie_model(request_obj, project_id)
+    if isinstance(resolved_model, JSONResponse):
+        return resolved_model
+    model_display, base_model_name, is_grounded_search = resolved_model
+    # Persist the parsed selection for every delivery/retry path. Inspecting the
+    # raw request model later misses whitespace and combined transport aliases.
+    force_builtin_search = tools.builtin_search or is_grounded_search
+
+    profile = mc.get_profile(base_model_name)
+    inj_settings = app_state.get_model_settings(cookie_settings_model(model_display, project_id, base_model_name))
+    prompt = _prepare_cookie_prompt(
+        request_obj, base_model_name, force_builtin_search, profile, inj_settings, tools,
+    )
+    request_obj = prompt.request_obj
+    text_transport = prompt.text_transport
+
+    # One account snapshot binds Cookie, project and proxy chain for this
+    # generation. The transport tries dedicated candidates before globals.
+    client_kwargs = cookie_generation_client_options(ProxyChain(record))
+    # 重试配置（控制台可调）：总尝试次数 = retry_max + 1，间隔为固定值 + 抖动。
+    retry_max, backoff_sec, jitter_sec = get_retry_settings()
+
+    is_image = profile["is_image"]
+    mode = _cookie_delivery_mode(request_obj, is_image, text_transport)
+    start_time = time.time()
+    response_id = f"chatcmpl-studio-{int(start_time)}-{uuid.uuid4().hex[:8]}"
+    want_usage = wants_usage(request_obj)
+    cookie_debug = bool(
+        app_state.get_setting("debug_outbound", False)
+        or app_state.get_setting("cookie_debug", False)
+    )
+    thinking, strip_thoughts = _resolve_cookie_thinking(
+        base_model_name, request_obj, inj_settings, prompt.prefill_active, cookie_debug,
+    )
 
     log.info(f"→ [Studio] {base_model_name} | {len(request_obj.messages)} 条消息 | {mode}")
     track_configure(mode=mode, thinking_level=thinking.get("level"))
@@ -315,14 +392,14 @@ def _prepare_cookie_generation(
         backoff_sec=backoff_sec,
         jitter_sec=jitter_sec,
         start_time=start_time,
-        prefill_text=prefill_text,
-        prefill_active=prefill_active,
+        prefill_text=prompt.prefill_text,
+        prefill_active=prompt.prefill_active,
         force_builtin_search=force_builtin_search,
-        native_custom_tools=tools.native_custom_tools,
+        native_custom_tools=prompt.tools.native_custom_tools,
         text_transport=text_transport,
         strip_thoughts=strip_thoughts,
         resolved_thinking=thinking,
-        sampling_settings=None if is_image else text_sampling_settings(_inj_settings),
+        sampling_settings=None if is_image else text_sampling_settings(inj_settings),
         want_usage=want_usage,
         cookie_debug=cookie_debug,
         mode=mode,

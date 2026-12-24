@@ -3,12 +3,13 @@
 import asyncio
 import os
 import threading
-import time
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 MAX_LOG_CHARS = 8 * 1024
+BEIJING_TZ = timezone(timedelta(hours=8))
 
 
 @dataclass
@@ -88,7 +89,7 @@ class SSELogger:
     def push(self, plain_text: str) -> None:
         if len(plain_text) > MAX_LOG_CHARS:
             plain_text = plain_text[:MAX_LOG_CHARS] + f"…（已截断，原长度 {len(plain_text)} 字符）"
-        formatted = f"[{time.strftime('%H:%M:%S')}] {plain_text}"
+        formatted = f"[{datetime.now(BEIJING_TZ).strftime('%H:%M:%S')}] {plain_text}"
         with self._lock:
             self._seq += 1
             item = (self._seq, formatted)

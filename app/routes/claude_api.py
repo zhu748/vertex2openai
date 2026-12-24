@@ -63,7 +63,7 @@ from claude_protocol import (
     resolve_claude_model,
 )
 from catalog_availability import CatalogAvailability
-from protocol_errors import ClaudeAPIError as ClaudeAPIError, claude_error
+from protocol_errors import ClaudeAPIError as ClaudeAPIError, claude_error  # noqa: F401  # 测试 seam：ClaudeAPIError
 from express_endpoint import resolve_express_model_path
 from generation_config import function_tools, system_instruction
 from logger import log, stats

@@ -14,9 +14,11 @@ from typing import Any
 
 DEFAULT_TRANSPORT_TOOL_NAME = "router_emit"
 SOLIUMBRA_TOOL = "soliumbra_reply"
+MEOW_CONTEXT_TOOL = "context"
 DEFAULT_STOP_TAG = "tucao"
 DEFAULT_STOP_COUNT = 2
 STOP_USAGE_WAIT_MODES = ("immediate", "250ms", "natural")
+MAX_SOLIUMBRA_CHARS = 8 * 1024 * 1024
 
 SOLIUMBRA_PRIORITY = (
     "think_nya",
@@ -148,13 +150,19 @@ def soliumbra_field_order(properties: dict[str, Any]) -> list[str]:
     return priority + rest
 
 
+def _find_function_tools(tools: list | None, name: str) -> list[dict]:
+    """Return dict tool declarations whose function name equals ``name``."""
+    return [
+        tool for tool in (tools or [])
+        if isinstance(tool, dict) and (tool.get("function") or {}).get("name") == name
+    ]
+
+
 def soliumbra_schema(tool_name: str, tools: list | None, meow_compat: bool = False) -> dict | None:
     if tool_name != SOLIUMBRA_TOOL or not isinstance(tools, list):
         return None
-    target = next(
-        (tool for tool in tools if isinstance(tool, dict) and (tool.get("function") or {}).get("name") == tool_name),
-        None,
-    )
+    matches = _find_function_tools(tools, tool_name)
+    target = matches[0] if matches else None
     if not target:
         return None
     schema = (target.get("function") or {}).get("parameters")
@@ -184,10 +192,7 @@ def single_text_field(tool_name: str, tools: list | None) -> str | None:
         return "content"
     if not isinstance(tools, list):
         return None
-    matches = [
-        tool for tool in tools
-        if isinstance(tool, dict) and (tool.get("function") or {}).get("name") == tool_name
-    ]
+    matches = _find_function_tools(tools, tool_name)
     if len(matches) != 1 or matches[0].get("type", "function") != "function":
         return None
     schema = (matches[0].get("function") or {}).get("parameters")
@@ -239,11 +244,7 @@ def transport_tool_bypass_reason(
         if isinstance(allowed, list) and target_name not in allowed:
             return "target-tool-choice"
 
-    tools = getattr(request, "tools", None)
-    matches = [
-        tool for tool in (tools or [])
-        if isinstance(tool, dict) and (tool.get("function") or {}).get("name") == target_name
-    ]
+    matches = _find_function_tools(getattr(request, "tools", None), target_name)
     if not matches:
         return "target-tool-missing"
     if (
@@ -269,10 +270,10 @@ def _match_meow_sync(messages: list[Any]) -> tuple[Any, Any, dict] | None:
         or not isinstance(sync.tool_calls, list)
         or len(sync.tool_calls) != 1
         or sync.tool_calls[0].get("id") != "call_sync_final"
-        or (sync.tool_calls[0].get("function") or {}).get("name") != "context"
+        or (sync.tool_calls[0].get("function") or {}).get("name") != MEOW_CONTEXT_TOOL
         or result.role != "tool"
         or result.tool_call_id != "call_sync_final"
-        or result.name != "context"
+        or result.name != MEOW_CONTEXT_TOOL
         or not isinstance(result.content, str)
     ):
         return None

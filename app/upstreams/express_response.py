@@ -374,6 +374,59 @@ def _google_extra(indexer: Optional[ToolCallIndexer], output_index: int, openai_
     return extra_content
 
 
+def _build_candidate_delta(
+    candidate: Any,
+    indexer: Optional[ToolCallIndexer],
+    output_index: int,
+    structured_output: bool,
+) -> tuple[dict, Any, PendingCallSignatures]:
+    """提取单个候选的 delta 内容、OpenAI finish_reason 与待发布签名。"""
+    delta_payload: dict = {}
+    raw_gemini_finish_reason = getattr(candidate, "finish_reason", None)
+    openai_finish_reason = map_finish_reason_to_openai(raw_gemini_finish_reason, default=None)
+
+    # Collect every parallel call and keep signatures on their exact tool-call
+    # deltas. Message-level signatures cover ordinary/signature-only Parts.
+    projection = (
+        _project_candidate_parts(candidate, indexer, output_index)
+        if (hasattr(candidate, "content") and hasattr(candidate.content, "parts") and candidate.content.parts)
+        else _PartProjection()
+    )
+    tool_call_deltas = projection.tool_call_deltas
+    pending_signatures = projection.pending_signatures
+    # Google often emits the functionCall in one chunk and a final STOP in a
+    # later empty chunk. Normal completion after any call must remain
+    # tool_calls; truncation and filtering
+    # must survive so clients do not execute an incomplete tool request.
+    if tool_call_deltas or (indexer and indexer.has_tool_calls(output_index)):
+        openai_finish_reason = map_finish_reason_to_openai(
+            raw_gemini_finish_reason, default=None, has_tool_calls=True
+        )
+
+    if tool_call_deltas:
+        delta_payload["tool_calls"] = tool_call_deltas
+
+    reasoning_text, normal_text = parse_gemini_response_for_reasoning_and_content(candidate)
+    # Only append safety ratings to the final chunk.
+    if openai_finish_reason:
+        normal_text += safety_ratings_presentation(
+            getattr(candidate, "safety_ratings", None), structured_output=structured_output)
+
+    if reasoning_text:
+        delta_payload["reasoning_content"] = reasoning_text
+    if normal_text:
+        delta_payload["content"] = normal_text
+    elif tool_call_deltas:
+        delta_payload["content"] = None
+    elif not reasoning_text and openai_finish_reason is None:
+        delta_payload["content"] = ""
+
+    google_extra = _google_extra(indexer, output_index, openai_finish_reason, projection)
+    if google_extra is not None:
+        delta_payload["extra_content"] = google_extra
+    return delta_payload, openai_finish_reason, pending_signatures
+
+
 def build_chunk_payload(
     chunk: Any,
     model_name: str,
@@ -384,72 +437,24 @@ def build_chunk_payload(
 ) -> dict:
     """构造单条 OpenAI chunk 的 payload dict（不序列化）。
 
-    热路径优化：真流式循环里每个 chunk 要做判空、预填充去重再输出，
-    旧实现“dict→json.dumps→str→json.loads→dict→改→json.dumps→str”
-    往返两次序列化；拆出本函数后判空/去重直接操作 dict，只在最终
-    yield 时经 sse_frame 序列化一次，
-    外部调用方与测试脚本行为不变）。
+    热路径优化：判空、预填充去重直接操作 dict，只在最终 yield 时经
+    sse_frame 序列化一次；签名仅在完整 chunk 定稿后发布。
     """
-    delta_payload = {}
+    delta_payload: dict = {}
     pending_signatures: PendingCallSignatures = []
     openai_finish_reason = None
     output_index = candidate_index
 
-    if (
-        hasattr(chunk, "candidates")
-        and chunk.candidates
-        and len(chunk.candidates) > candidate_index
-    ):
-        candidate = chunk.candidates[candidate_index]
+    has_candidate = bool(
+        hasattr(chunk, "candidates") and chunk.candidates and len(chunk.candidates) > candidate_index
+    )
+    candidate = chunk.candidates[candidate_index] if has_candidate else None
+    if has_candidate:
         if getattr(candidate, "index", None) is not None:
             output_index = candidate.index
-        raw_gemini_finish_reason = getattr(candidate, "finish_reason", None)
-        openai_finish_reason = map_finish_reason_to_openai(
-            raw_gemini_finish_reason, default=None
+        delta_payload, openai_finish_reason, pending_signatures = _build_candidate_delta(
+            candidate, indexer, output_index, structured_output,
         )
-
-        # Collect every parallel call and keep signatures on their exact tool-call
-        # deltas. Message-level signatures cover ordinary/signature-only Parts.
-        projection = (
-            _project_candidate_parts(candidate, indexer, output_index)
-            if (hasattr(candidate, "content") and hasattr(candidate.content, "parts") and candidate.content.parts)
-            else _PartProjection()
-        )
-        tool_call_deltas = projection.tool_call_deltas
-        pending_signatures = projection.pending_signatures
-        # Google often emits the functionCall in one chunk and a final STOP in a
-        # later empty chunk. Normal completion after any call must remain
-        # tool_calls; truncation and filtering
-        # must survive so clients do not execute an incomplete tool request.
-        if tool_call_deltas or (indexer and indexer.has_tool_calls(output_index)):
-            openai_finish_reason = map_finish_reason_to_openai(
-                raw_gemini_finish_reason, default=None, has_tool_calls=True
-            )
-
-        if tool_call_deltas:
-            delta_payload["tool_calls"] = tool_call_deltas
-
-        reasoning_text, normal_text = parse_gemini_response_for_reasoning_and_content(
-            candidate
-        )
-
-        # Only append safety ratings to the final chunk.
-        if openai_finish_reason:
-            normal_text += safety_ratings_presentation(
-                getattr(candidate, "safety_ratings", None), structured_output=structured_output)
-
-        if reasoning_text:
-            delta_payload["reasoning_content"] = reasoning_text
-        if normal_text:
-            delta_payload["content"] = normal_text
-        elif tool_call_deltas:
-            delta_payload["content"] = None
-        elif not reasoning_text and openai_finish_reason is None:
-            delta_payload["content"] = ""
-
-        google_extra = _google_extra(indexer, output_index, openai_finish_reason, projection)
-        if google_extra is not None:
-            delta_payload["extra_content"] = google_extra
     if not delta_payload and openai_finish_reason is None:
         delta_payload["content"] = ""
 
@@ -460,15 +465,7 @@ def build_chunk_payload(
     }
     # 流式 logprobs：读真实字段 logprobs_result（旧实现误用 hasattr(candidate,
     # "logprobs") 恒 False），与 OpenAI 流式格式一致地挂在 choice 层级。
-    logprobs_payload = (
-        logprobs_payload_from_candidate(chunk.candidates[candidate_index])
-        if (
-            hasattr(chunk, "candidates")
-            and chunk.candidates
-            and len(chunk.candidates) > candidate_index
-        )
-        else None
-    )
+    logprobs_payload = logprobs_payload_from_candidate(candidate) if has_candidate else None
     if logprobs_payload is not None:
         choice_item["logprobs"] = logprobs_payload
     chunk_data = {
@@ -563,6 +560,69 @@ def _content_chunks(content: str) -> tuple[Any, bool, float]:
     return pieces, len(starts) > 1, 0.01
 
 
+async def _choice_openai_sse_frames(
+    choice: dict, choice_idx: int, resp_id: str, model_name: str, created_time: int,
+) -> AsyncIterator[str]:
+    """把单个 choice 的完整 message 按假流式顺序展开为 SSE 帧（role 只在首帧注入）。"""
+    message = choice.get("message", {})
+    final_finish_reason = choice.get("finish_reason", "stop")
+    first_delta = True
+
+    def _sse(delta: dict, *, finish_reason: Optional[str] = None, logprobs: Optional[dict] = None) -> str:
+        nonlocal first_delta
+        if first_delta:
+            delta = {"role": "assistant", **delta}
+            first_delta = False
+        item = {"index": choice_idx, "delta": delta, "finish_reason": finish_reason}
+        if logprobs is not None:
+            item["logprobs"] = logprobs
+        return sse_frame({
+            "id": resp_id, "object": "chat.completion.chunk",
+            "created": created_time, "model": model_name, "choices": [item],
+        })
+
+    if message.get("extra_content") is not None:
+        yield _sse({"extra_content": message["extra_content"]})
+
+    reasoning_content = message.get("reasoning_content", "")
+    actual_content = message.get("content")
+    if reasoning_content:
+        pause = 0.0 if len(reasoning_content) > GIANT_CONTENT_THRESHOLD else 0.01
+        for piece in iter_giant_content(reasoning_content):
+            yield _sse({"reasoning_content": piece})
+            await asyncio.sleep(pause)
+
+    if actual_content is not None:
+        if not actual_content and not reasoning_content:
+            yield _sse({"content": ""})
+        else:
+            pieces, multi_frame, frame_pause = _content_chunks(actual_content)
+            for piece in pieces:
+                yield _sse({"content": piece})
+                if multi_frame:
+                    await asyncio.sleep(frame_pause)
+
+    for tc_item_idx, tool_call_item in enumerate(message.get("tool_calls") or []):
+        tool_delta = {
+            "index": tc_item_idx,
+            "id": tool_call_item["id"],
+            "type": "function",
+            "function": {
+                "name": tool_call_item["function"]["name"],
+                "arguments": "",
+            },
+        }
+        if tool_call_item.get("extra_content") is not None:
+            tool_delta["extra_content"] = tool_call_item["extra_content"]
+        yield _sse({"tool_calls": [tool_delta]})
+        await asyncio.sleep(0.01)
+        yield _sse({"tool_calls": [{"index": tc_item_idx, "function": {"arguments": tool_call_item["function"]["arguments"]}}]})
+        await asyncio.sleep(0.01)
+
+    # The aggregate belongs to this choice, not every synthetic text slice.
+    yield _sse({}, finish_reason=final_finish_reason, logprobs=choice.get("logprobs"))
+
+
 async def chunk_openai_response_dict_for_sse(
     openai_response_dict: Dict[str, Any],
     response_id_override: Optional[str] = None,
@@ -586,79 +646,8 @@ async def chunk_openai_response_dict_for_sse(
     indexed = ((pos if choice.get("index") is None else choice["index"], choice)
                for pos, choice in enumerate(choices))
     for choice_idx, choice in sorted(indexed, key=lambda pair: pair[0]):
-        message = choice.get("message", {})
-        final_finish_reason = choice.get("finish_reason", "stop")
-        first_delta_pending = {"v": True}
-
-        def _sse(delta: dict, *, finish_reason: Optional[str] = None,
-                 logprobs: Optional[dict] = None, _first: dict = first_delta_pending,
-                 _choice_idx: int = choice_idx) -> str:
-            if _first["v"]:
-                delta = {"role": "assistant", **delta}
-                _first["v"] = False
-            item = {"index": _choice_idx, "delta": delta, "finish_reason": finish_reason}
-            if logprobs is not None:
-                item["logprobs"] = logprobs
-            return sse_frame({
-                "id": resp_id,
-                "object": "chat.completion.chunk",
-                "created": created_time,
-                "model": model_name,
-                "choices": [item],
-            })
-
-        if message.get("extra_content") is not None:
-            yield _sse({"extra_content": message["extra_content"]})
-
-        reasoning_content = message.get("reasoning_content", "")
-        actual_content = message.get("content")
-        if reasoning_content:
-            pause = 0.0 if len(reasoning_content) > GIANT_CONTENT_THRESHOLD else 0.01
-            for piece in iter_giant_content(reasoning_content):
-                yield _sse({"reasoning_content": piece})
-                await asyncio.sleep(pause)
-
-        if actual_content is not None:
-            if not actual_content and not reasoning_content:
-                yield _sse({"content": ""})
-            else:
-                pieces, multi_frame, frame_pause = _content_chunks(actual_content)
-                for piece in pieces:
-                    yield _sse({"content": piece})
-                    if multi_frame:
-                        await asyncio.sleep(frame_pause)
-
-        for tc_item_idx, tool_call_item in enumerate(message.get("tool_calls") or []):
-            tool_delta = {
-                "index": tc_item_idx,
-                "id": tool_call_item["id"],
-                "type": "function",
-                "function": {
-                    "name": tool_call_item["function"]["name"],
-                    "arguments": "",
-                },
-            }
-            if tool_call_item.get("extra_content") is not None:
-                tool_delta["extra_content"] = tool_call_item["extra_content"]
-            yield _sse({"tool_calls": [tool_delta]})
-            await asyncio.sleep(0.01)
-            yield _sse(
-                {
-                    "tool_calls": [
-                        {
-                            "index": tc_item_idx,
-                            "function": {
-                                "arguments": tool_call_item["function"]["arguments"]
-                            },
-                        }
-                    ]
-                }
-            )
-            await asyncio.sleep(0.01)
-
-        # The aggregate belongs to this choice, not every synthetic text slice.
-        yield _sse({}, finish_reason=final_finish_reason, logprobs=choice.get("logprobs"))
-
+        async for frame in _choice_openai_sse_frames(choice, choice_idx, resp_id, model_name, created_time):
+            yield frame
     yield "data: [DONE]\n\n"
 
 

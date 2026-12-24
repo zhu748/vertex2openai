@@ -238,6 +238,7 @@ def custom_print(*args, **kwargs):
     _in_hook.active = True
     try:
         raw_msg = ""
+        redacted = ""
         if kwargs.get("file") is None:
             # 仅当调用方未显式指定 file 时才捕获进控制台日志流。旧实现
             # 无条件覆盖 file= ——开发者只想写 stderr 的内容被广播进 web
@@ -250,6 +251,7 @@ def custom_print(*args, **kwargs):
                 original_print(*args, **kwargs_for_buffer)
                 raw_msg = buf.getvalue().strip()
             except Exception:
+                # 缓冲捕获失败只丢控制台副本，不能改变调用方原本的 print 结果。
                 pass
 
         try:
@@ -287,6 +289,7 @@ def custom_print(*args, **kwargs):
             else:
                 original_print(*args, **kwargs)
         except Exception:
+            # 钩子边界：脱敏/追踪/输出任一环节失败都不得影响业务调用方的 print。
             pass
 
         if not redacted:
@@ -303,6 +306,7 @@ def custom_print(*args, **kwargs):
                 trace.log(message)
             rt_logger.push(message)
         except Exception:
+            # 推流与 trace 是旁路：失败不得打断主流程或重复输出原消息。
             pass
     finally:
         _in_hook.active = False

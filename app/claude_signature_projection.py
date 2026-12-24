@@ -7,12 +7,9 @@ IDs are stored here. A single shared TTL/LRU entry holds the whole batch so
 conflicts/eviction cannot leave a misleading subset of its signatures.
 """
 
-import base64
-import binascii
-
 import signature_origin as origins
-from signature_store import SKIP_VALIDATOR_SENTINELS, SignatureRecord, SignatureState
-from thought_signatures import google_metadata
+from signature_store import SignatureRecord, SignatureState
+from thought_signatures import google_metadata, strict_signature_bytes
 
 
 def _scope(metadata):
@@ -32,7 +29,6 @@ def _scope(metadata):
 
 
 _MAX_PUBLIC_TEXT_BLOCKS = origins.MAX_BLOCKS
-_LENGTH_BYTES = 4
 _PUBLIC_FINISH = {"tool_calls": "tool_use", "length": "max_tokens", "content_filter": "refusal"}
 
 
@@ -62,22 +58,6 @@ def _request_shape(message):
             return None
         _shape_field(shape, piece)
     return shape.digest()
-
-
-def _unpack_slot(data, count, slot):
-    """Length-delimited bytes; empty slots are observably unsigned."""
-    item, offset = None, 0
-    for i in range(count):
-        if offset + _LENGTH_BYTES > len(data):
-            return None
-        size = int.from_bytes(data[offset:offset + _LENGTH_BYTES], "big")
-        offset += _LENGTH_BYTES
-        if size > origins.MAX_SIGNATURE_BYTES or offset + size > len(data):
-            return None
-        if i == slot:
-            item = data[offset:offset + size]
-        offset += size
-    return item if offset == len(data) else None
 
 
 def bind_omitted_claude_projection(request, metadata, *, disabled=False):
@@ -110,11 +90,10 @@ def omitted_signature_record(message, index):
     record = origins.signature_store.get_record(key)
     if record is None or record.state is not SignatureState.SIGNED:
         return record
-    sig = _unpack_slot(record.signature, len(message.tool_calls), index)
-    if sig is None:
+    slot = origins.receipt_slot_record(record.signature, len(message.tool_calls), index, record.destination)
+    if slot is None:
         return SignatureRecord(SignatureState.AMBIGUOUS)
-    state = SignatureState.SIGNED if sig else SignatureState.UNSIGNED_FOLLOWER
-    return SignatureRecord(state, sig or None, record.destination)
+    return slot
 
 
 class OmittedClaudeProjection:
@@ -282,7 +261,7 @@ class OmittedClaudeProjection:
                     else:
                         signatures.append(signature)
                         remaining_sig -= len(signature)
-        except (AttributeError, binascii.Error, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        except origins.PROOF_INPUT_ERRORS:
             self.discard()
             return
         if not tags or self._ordered_count is not None and self._ordered_count != len(tags):
@@ -294,8 +273,7 @@ class OmittedClaudeProjection:
             _shape_field(self._shape, self._text_block.result())
             self._text_block = None
         key = _batch_key(self.scope, origins.slot_keys(prefix, tags), self._shape.digest(), disabled=self.disabled)
-        proof = (None if self._withheld else
-                 b"".join(len(signature).to_bytes(_LENGTH_BYTES, "big") + signature for signature in signatures))
+        proof = None if self._withheld else origins.pack_signature_slots(signatures)
         self._proof = key, proof
 
     def _signature(self, encoded, remaining):
@@ -303,12 +281,8 @@ class OmittedClaudeProjection:
             return b""
         if not isinstance(encoded, str) or len(encoded) > self.max_encoded_signature:
             return None
-        try:
-            signature = base64.b64decode(encoded, validate=True)
-        except (binascii.Error, ValueError):
-            return None
-        if (not signature or len(signature) > min(remaining, origins.MAX_SIGNATURE_BYTES)
-                or signature in SKIP_VALIDATOR_SENTINELS or base64.b64encode(signature).decode() != encoded):
+        signature = strict_signature_bytes(encoded)
+        if (not signature or len(signature) > min(remaining, origins.MAX_SIGNATURE_BYTES)):
             return None
         return signature
 

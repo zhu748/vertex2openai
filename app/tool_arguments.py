@@ -11,6 +11,11 @@ def plain_argument_is_blank(text: str) -> bool:
     return not text or text.isspace()
 
 
+def argument_text_is_blank(value) -> bool:
+    """Blank JSON text; exact strings avoid copying padded arguments."""
+    return plain_argument_is_blank(value) if type(value) is str else not value.strip()
+
+
 def parse_tool_arguments(value, *, label="tool arguments") -> dict:
     """Missing/empty arguments mean {}; malformed input must never become {}."""
     if value is None or (isinstance(value, str) and (

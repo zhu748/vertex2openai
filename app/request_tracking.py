@@ -422,6 +422,38 @@ class RequestTrace:
         if content:
             self.milestone("first_sent_content", "首段正文已通过服务端 ASGI 发送；不代表客户端已渲染。")
 
+    @staticmethod
+    def _accumulate_choice_counts(payload, reasons):
+        """Count Chat-style choices; return (content, reasoning, tools)."""
+        content = reasoning = tools = 0
+        for choice in payload.get("choices") or []:
+            delta = choice.get("delta") or choice.get("message") or {}
+            content += len(delta.get("content") or "")
+            reasoning += len(delta.get("reasoning_content") or "")
+            tools += len(delta.get("tool_calls") or [])
+            if choice.get("finish_reason"):
+                reasons.append(redact(choice["finish_reason"])[:100])
+        return content, reasoning, tools
+
+    @staticmethod
+    def _accumulate_candidate_counts(payload, reasons):
+        """Count native Gemini candidates; return (content, reasoning, tools, other_reply)."""
+        content = reasoning = tools = 0
+        other_reply = False
+        for candidate in payload.get("candidates") or []:
+            for part in (candidate.get("content") or {}).get("parts") or []:
+                text = part.get("text")
+                if isinstance(text, str):
+                    if part.get("thought"):
+                        reasoning += len(text)
+                    else:
+                        content += len(text)
+                tools += int(native_function_call_has_reply(part))
+                other_reply = other_reply or native_other_part_has_reply(part)
+            if candidate.get("finishReason"):
+                reasons.append(redact(candidate["finishReason"])[:100])
+        return content, reasoning, tools, other_reply
+
     def inspect_payload(self, payload, *, sent=False):
         if not isinstance(payload, dict):
             return
@@ -441,26 +473,14 @@ class RequestTrace:
         content, reasoning, tools = (_anthropic_sent_counts(payload)
                                      if sent and "type" in payload else (0, 0, 0))
         reasons = []
-        other_reply = False
-        for choice in payload.get("choices") or []:
-            delta = choice.get("delta") or choice.get("message") or {}
-            content += len(delta.get("content") or "")
-            reasoning += len(delta.get("reasoning_content") or "")
-            tools += len(delta.get("tool_calls") or [])
-            if choice.get("finish_reason"):
-                reasons.append(redact(choice["finish_reason"])[:100])
-        for candidate in payload.get("candidates") or []:
-            for part in (candidate.get("content") or {}).get("parts") or []:
-                text = part.get("text")
-                if isinstance(text, str):
-                    if part.get("thought"):
-                        reasoning += len(text)
-                    else:
-                        content += len(text)
-                tools += int(native_function_call_has_reply(part))
-                other_reply = other_reply or native_other_part_has_reply(part)
-            if candidate.get("finishReason"):
-                reasons.append(redact(candidate["finishReason"])[:100])
+        content_delta, reasoning_delta, tools_delta = self._accumulate_choice_counts(payload, reasons)
+        content += content_delta
+        reasoning += reasoning_delta
+        tools += tools_delta
+        content_delta, reasoning_delta, tools_delta, other_reply = self._accumulate_candidate_counts(payload, reasons)
+        content += content_delta
+        reasoning += reasoning_delta
+        tools += tools_delta
         if sent:
             self._observe_sent(content, reasoning, tools, other_reply)
             return

@@ -13,7 +13,7 @@ from model_resource import parse_google_model_resource
 from upstream_errors import create_openai_error_response
 from anti_truncation import prepare_transport
 from upstreams.base import BaseUpstream
-from upstreams.request_preparation import prepare_messages
+from upstreams.request_preparation import prepare_meow_request, prepare_messages
 from upstreams.express_pipeline import execute_gemini_call
 from message_processing import create_gemini_prompt
 from client_pool import get_pooled_express_client
@@ -39,6 +39,7 @@ from express_key_probe import mask_key  # noqa: E402
 from logger import log
 
 
+# 公开模型名归一入口（routes/claude_api.py 直接导入，无需跨模块引用私有名）。
 def normalize_model_name(model_name: str) -> tuple[str, bool, str | None]:
     base_model_name, _ = mc.split_model_alias(model_name)
     if base_model_name == LEGACY_EXPRESS_PREFIX.strip():
@@ -143,7 +144,7 @@ def _log_resolved_endpoint(client: Any) -> None:
             "Express Key 模式下具体区域由 Google 后端路由，无法在客户端指定"
             "（如需强制指向某端点，可设环境变量 VERTEX_BASE_URL）。"
         )
-    except Exception as e:
+    except (AttributeError, TypeError) as e:
         log.warn(f"[上游端点] 读取端点解析结果失败（不影响调用）：{e}")
 
 
@@ -248,7 +249,8 @@ class ExpressSDKUpstream(BaseUpstream):
                     all_records = get_records()
                     idx = next((i for i, r in enumerate(all_records)
                                 if r.get("key") == express_api_key), None)
-                except Exception:
+                except Exception as exc:
+                    log.debug(f"[上游端点] 读取 Express Key 列表失败，按当前 Key 描述（不影响定位）：{exc}")
                     idx = None
             pos = f"第 {idx + 1} 个" if idx is not None else "当前"
             pid = (key_record or {}).get("project_id") or "未绑定"
@@ -280,9 +282,6 @@ class ExpressSDKUpstream(BaseUpstream):
             pin_route_identity=pin_route_identity,
             backup_locations=express_backup_locations(_inj_settings),
         )
-
-
-# 公共别名（2026-11 P2-7）：claude_api 不再 import 下划线私有名。
 
     def _admit_express_request(self, request_obj: OpenAIRequest, fastapi_request: Request,
                                    credential_record: dict | None) -> Response | tuple[str, bool, dict]:
@@ -337,23 +336,36 @@ class ExpressSDKUpstream(BaseUpstream):
             search_settings, exact_row = app_state.get_model_settings_with_owner(search_alias)
             if exact_row:
                 generation_policy = search_settings
-        request_obj, prefill_text, prefill_active = prepare_messages(
-            request_obj, profile, generation_policy
-        )
-
-        # Only Chat exposes this exact Part extension. Claude's shared SDK
-        # adapter must retain its existing buffered block ordering.
-        request_obj, text_transport = prepare_transport(
+        meow_prepared = prepare_meow_request(
             request_obj,
             base_model_name,
-            settings,
-            search=is_grounded_search,
-            # Record request/model eligibility; the actual SDK method is chosen
-            # after prompt preparation, which may span a Console settings save.
+            generation_policy,
+            is_image=profile["is_image"],
+            is_search=is_grounded_search,
             native_stream=True,
-            prefill=prefill_active or bool(prefill_text),
             preserve_exact_empty_thought=route_path == "/v1/chat/completions",
         )
+        if meow_prepared is not None:
+            request_obj, text_transport = meow_prepared
+            prefill_text, prefill_active = "", False
+        else:
+            request_obj, prefill_text, prefill_active = prepare_messages(
+                request_obj, profile, generation_policy
+            )
+
+            # Only Chat exposes this exact Part extension. Claude's shared SDK
+            # adapter must retain its existing buffered block ordering.
+            request_obj, text_transport = prepare_transport(
+                request_obj,
+                base_model_name,
+                settings,
+                search=is_grounded_search,
+                # Record request/model eligibility; the actual SDK method is chosen
+                # after prompt preparation, which may span a Console settings save.
+                native_stream=True,
+                prefill=prefill_active or bool(prefill_text),
+                preserve_exact_empty_thought=route_path == "/v1/chat/completions",
+            )
         # Only identical lookup keys share the prepared sampling defaults. Aliases
         # may own a distinct raw row; the final method still owns any unary output ceiling.
         sampling = settings if not profile["is_image"] and request_obj.model.strip() == base_model_name else None

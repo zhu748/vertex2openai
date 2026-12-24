@@ -5,9 +5,10 @@ import config as app_config
 from claude_signature_projection import omitted_signature_record
 from models import OpenAIMessage, normalize_content_part
 from parallel_result_order import order_parallel_results
-from signature_origin import UNRESTORABLE_ORIGIN, origin_slot, responses_item_record
-from thought_signatures import (google_metadata, has_partial_projection, historical_literal_id, merge_by_order, replay_tool_call_id,
-                                resolve_tool_call_signature, signature_from_extra)
+from signature_origin import UNRESTORABLE_ORIGIN, responses_item_record
+from thought_signatures import (google_metadata, has_partial_projection, literal_tool_ids, meow_skip_signature,
+                                merge_by_order, origin_slot, replay_tool_call_id, resolve_tool_call_signature,
+                                signature_from_extra)
 
 
 def has_tool_history(messages: Sequence[OpenAIMessage]) -> bool:
@@ -20,6 +21,9 @@ def current_signature_turn_start(messages: Sequence[OpenAIMessage]) -> int:
     for i in range(len(messages) - 1, -1, -1):
         msg = messages[i]
         if msg.role != "user":
+            continue
+        bridge = (msg.extra_content or {}).get("vertex2openai") if isinstance(msg.extra_content, dict) else None
+        if isinstance(bridge, dict) and bridge.get("meow_transport_nudge") is True:
             continue
         if isinstance(msg.content, str) and msg.content:
             return i
@@ -47,6 +51,10 @@ def history_call_signature(message, index, current_required, literal_ids, *, fir
                            defer_recovery=False):
     call = message.tool_calls[index]
     ident = str(call.get("id") or "")
+    if meow_skip_signature(call):
+        # The bridge's own synthetic call already carries its documented
+        # sentinel; skip origin recovery, strict pre-flight and the WARN.
+        return resolve_tool_call_signature(ident, literal_id=ident in literal_ids, source_call=call)
     strict = app_config.GEMINI_STRICT_THOUGHT_SIGNATURES
     explicit, _ = signature_from_extra(call, strict_encoding=strict)
     scope = origin_slot(message, index)
@@ -105,10 +113,7 @@ def gemini_history_with_ids(
         if not calls:
             yield message, empty
             continue
-        literal_ids = frozenset(ident for n, call in enumerate(calls) if
-                                (ident := historical_literal_id(call, origin_slot(message, n),
-                                                                message._claude_literal_tool_ids,
-                                                                opaque_ids=message._opaque_tool_call_ids)) is not None)
+        literal_ids = literal_tool_ids(message)
         yield message, literal_ids
         if len(calls) < 2 and not literal_ids:
             continue

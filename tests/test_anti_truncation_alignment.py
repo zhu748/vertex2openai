@@ -318,6 +318,107 @@ class TagStopUnitTests(unittest.TestCase):
 
 
 class SoliumbraAndMeowUnitTests(unittest.TestCase):
+    def test_think_to_reasoning_requires_plain_mode(self):
+        schema = {
+            "type": "object",
+            "properties": {"think_nya": {"type": "string"}, "game_content": {"type": "string"}},
+            "required": ["think_nya", "game_content"],
+        }
+        with self.assertRaises(ValueError):
+            SoliumbraReply(schema, think_to_reasoning=True)
+        with self.assertRaises(ValueError):
+            at.TextDecoder(SOLIUMBRA_TOOL, soliumbra_schema=schema, think_to_reasoning=True)
+        with self.assertRaises(ValueError):
+            at.TextTransport(SOLIUMBRA_TOOL, "stream", think_to_reasoning=True)
+
+        for plain in (False, True):
+            self.assertFalse(SoliumbraReply(schema, plain_mode=plain, think_to_reasoning=False).think_to_reasoning)
+            self.assertFalse(at.TextDecoder(SOLIUMBRA_TOOL, plain_reply=plain).think_to_reasoning)
+            self.assertFalse(at.TextTransport("t", "stream", plain_reply=plain).think_to_reasoning)
+        self.assertTrue(SoliumbraReply(schema, plain_mode=True, think_to_reasoning=True).think_to_reasoning)
+        self.assertTrue(at.TextDecoder(SOLIUMBRA_TOOL, plain_reply=True, think_to_reasoning=True).think_to_reasoning)
+        self.assertTrue(at.TextTransport(SOLIUMBRA_TOOL, "stream", plain_reply=True, think_to_reasoning=True).think_to_reasoning)
+
+    def test_finish_truncating_thought_tail_is_not_marked_visible(self):
+        from types import SimpleNamespace
+
+        schema = {
+            "type": "object",
+            "properties": {"think_nya": {"type": "string"}, "game_content": {"type": "string"}},
+            "required": ["think_nya", "game_content"],
+        }
+        transport = at.TextTransport(
+            SOLIUMBRA_TOOL,
+            "stream",
+            native_stream=True,
+            text_field="game_content",
+            soliumbra_schema=schema,
+            meow_compat=True,
+            plain_reply=True,
+            think_to_reasoning=True,
+        )
+
+        thought_only = transport.decoder()
+        thought_only.seen = True
+        thought_only.closed = False
+        thought_only.soliumbra_reply = SimpleNamespace(
+            finish_segments=lambda cut_short=False: [("thought", "残片思考")],
+            validate_required=lambda: None,
+        )
+        with self.assertRaises(at.AntiTruncationError):
+            thought_only.restore_sdk(response(finish="MAX_TOKENS"), buffered=True)
+        self.assertTrue(thought_only.visible_reasoning)
+        self.assertFalse(thought_only.visible)
+
+        mixed = transport.decoder()
+        mixed.seen = True
+        mixed.closed = False
+        mixed.soliumbra_reply = SimpleNamespace(
+            finish_segments=lambda cut_short=False: [("thought", "思考"), ("text", "正文")],
+            validate_required=lambda: None,
+        )
+        restored_mixed = mixed.restore_sdk(response(finish="MAX_TOKENS"), buffered=True)
+        parts_mixed = [(bool(p.thought), p.text) for p in restored_mixed.candidates[0].content.parts]
+        self.assertEqual(parts_mixed, [(True, "思考"), (False, "正文")])
+        self.assertTrue(mixed.visible)
+        mixed.validate_end()
+
+    def test_shared_surrogate_folder_and_rule_helpers(self):
+        from anti_truncation_rules import (
+            MEOW_CONTEXT_TOOL,
+            STOP_USAGE_WAIT_MODES as RULE_WAIT_MODES,
+            _find_function_tools,
+        )
+        from anti_truncation_soliumbra import fold_surrogates
+        from anti_truncation_tag_stop import STOP_USAGE_WAIT_MODES as TAG_WAIT_MODES, _usage_val
+
+        self.assertIs(MEOW_CONTEXT_TOOL, at.MEOW_CONTEXT_TOOL)
+        self.assertEqual(MEOW_CONTEXT_TOOL, "context")
+        self.assertEqual(RULE_WAIT_MODES, TAG_WAIT_MODES)
+
+        ascii_text = "pure ascii"
+        folded, high = fold_surrogates("", ascii_text)
+        self.assertIs(folded, ascii_text)
+        self.assertEqual(high, "")
+        folded, high = fold_surrogates("", "a\ud83d")
+        self.assertEqual((folded, high), ("a", "\ud83d"))
+        folded, high = fold_surrogates(high, "\ude00b")
+        self.assertEqual((folded, high), ("😀b", ""))
+        with self.assertRaises(at.AntiTruncationError):
+            fold_surrogates("\ud83d", "x")
+
+        tools = [
+            {"type": "function", "function": {"name": "a", "parameters": {}}},
+            {"type": "web_search"},
+            {"type": "function", "function": {"name": "a", "parameters": {}}},
+        ]
+        self.assertEqual(len(_find_function_tools(tools, "a")), 2)
+        self.assertEqual(_find_function_tools(None, "a"), [])
+
+        self.assertEqual(_usage_val({"promptTokenCount": 3, "prompt_token_count": 9}, "promptTokenCount", "prompt_token_count"), 3)
+        self.assertEqual(_usage_val({"prompt_token_count": 7}, "promptTokenCount", "prompt_token_count"), 7)
+        self.assertEqual(_usage_val(types.GenerateContentResponseUsageMetadata(prompt_token_count=5), "promptTokenCount", "prompt_token_count"), 5)
+
     def test_early_story_vs_meow_compat_preset_order(self):
         schema = {
             "type": "object",

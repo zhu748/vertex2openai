@@ -15,8 +15,9 @@ from models import ContentPartText, MAX_CANDIDATES
 from parallel_result_order import order_parallel_results
 from signature_destination import UNTRUSTED
 from signature_store import SignatureRecord, SignatureState, signature_store
-from thought_signatures import (google_metadata, historical_literal_id, ordinary_signature,
-                                replay_tool_call_id, signature_from_extra)
+from thought_signatures import (checked_part_order, google_metadata, literal_tool_ids, ordinary_signature,
+                                origin_slot as origin_slot, replay_tool_call_id, signature_from_extra,
+                                signature_target_index)
 
 
 _KEY = secrets.token_bytes(32)
@@ -36,6 +37,8 @@ _UTF8_CHUNK = 16384
 _NULL_SDK_FIELDS = frozenset(("annotations", "audio", "function_call"))
 _RESPONSES_ITEM_ID = re.compile(r"fc_[0-9a-f]{32}\Z")
 _RECEIPT_LENGTH_BYTES = 4
+# Inputs that can make a proof unsupported; callers treat them as "no proof".
+PROOF_INPUT_ERRORS = (TypeError, AttributeError, KeyError, ValueError, OverflowError, RecursionError)
 
 
 class _Unsupported(ValueError):
@@ -297,15 +300,11 @@ def _plain_google(extra, count):
     order = google.get("part_order")
     if order is None:
         return google
-    if not isinstance(order, list) or len(order) != len(parts) + count:
+    slots = checked_part_order(order, len(parts), count)
+    if slots != [("ordinary", n) for n in range(len(parts))] + [("tool_call", n) for n in range(count)]:
         raise _Unsupported
     # Thin clients cannot prove an interleaved ordinary/tool order. Only accept
     # the unambiguous presentation: ordinary public fields then the ordered batch.
-    for n, slot in enumerate(order):
-        kind, index = ("ordinary", n) if n < len(parts) else ("tool_call", n - len(parts))
-        if (not isinstance(slot, dict) or slot.keys() != {"type", "index"} or slot.get("type") != kind or
-                type(slot.get("index")) is not int or slot["index"] != index):
-            raise _Unsupported
     return google
 
 
@@ -407,7 +406,7 @@ def _responses_ordinary_tag(google, content, reasoning, budget):
         if kind in ("text", "thought"):
             # Same target rule as both adapters: no witness for a signature
             # whose explicitly typed owner was removed from the public turn.
-            i = next((i for i in range(len(parts) - 1, -1, -1) if parts[i][0] == kind), None)
+            i = signature_target_index(parts, kind)
             if i is None:
                 raise _Unsupported
             parts[i] = (*parts[i][:2], sig)
@@ -433,7 +432,7 @@ def responses_ordinary_witness(message):
         google = _plain_google(message.get("extra_content"), len(message["tool_calls"]))
         return _responses_ordinary_tag(google, _tool_text(message.get("content")),
                                        message.get("reasoning_content"), Budget())
-    except (TypeError, AttributeError, KeyError, ValueError):
+    except PROOF_INPUT_ERRORS:
         return None
 
 
@@ -492,11 +491,6 @@ def _history_tag(message, budget):
                  budget.encode(message.tool_call_id or "", _MAX_ID_BYTES))
 
 
-def origin_slot(message, index):
-    slots = getattr(message, "_signature_slots", ())
-    return slots[index] if index < len(slots) else (b"" if getattr(message, "_signature_scoped", False) else None)
-
-
 def _proof_history(messages, stop):
     """Use the adapter order only for immediately adjacent, complete result runs."""
     i = 0
@@ -515,10 +509,7 @@ def _proof_history(messages, stop):
         # Proof only accepts natural call order (validated by _plain_metadata),
         # so no further projection is needed. Compute literal IDs after the
         # caller has bound the just-yielded assistant slots.
-        literals = frozenset(marked for index, call in enumerate(calls)
-                             if (marked := historical_literal_id(
-                                 call, origin_slot(message, index), message._claude_literal_tool_ids,
-                                 opaque_ids=message._opaque_tool_call_ids)) is not None)
+        literals = literal_tool_ids(message)
 
         def result_key(value, literals=literals):
             return replay_tool_call_id(value, literals) if isinstance(value, str) and len(value) <= _MAX_ID_BYTES else ""
@@ -533,12 +524,8 @@ def _compatible_sdk_defaults(extra):
         for key, value in (extra or {}).items())
 
 
-def bind_signature_origins(request, api_key):
-    """Mark exact prior turn scopes on this private request instance, never on the wire."""
-    if not isinstance(api_key, str) or not api_key:
-        return
-    request._signature_output_prefix = None
-    request._responses_lineage = None
+def _isolate_tool_messages(request):
+    """Isolate request-private origin slots; return whether any tools remain."""
     has_tools = bool(request.tools)
     isolated = False
     for i, m in enumerate(request.messages):
@@ -553,7 +540,56 @@ def bind_signature_origins(request, api_key):
             m._omitted_signature_key = None
             m._signature_scoped = True
             has_tools = True
-    if not has_tools:
+    return has_tools
+
+
+def _bind_responses_lineage(m, keys, calls, witness, ordinary, legacy, lineage, budget):
+    item_key = _responses_item_key(keys, witness, lineage.key, ordinary)
+    issued = _responses_receipt(item_key) if item_key else None
+    if (issued is not None and lineage.permits(issued.destination)
+            and _responses_carriers_match(issued.signature, calls, budget)):
+        # A matching, live receipt proves the whole batch. A contradictory
+        # explicit carrier is still sent, but cannot combine inferred slots
+        # from another lineage.
+        m._signature_slots = (item_key,) * len(keys)
+        return ResponsesLineage(item_key, issued.destination, False,
+                                lineage.signed_ordinary or bool(ordinary))
+    return ResponsesLineage(None, legacy_only=legacy)
+
+
+def _bind_tool_batch(m, calls, prefix, lineage, budget):
+    if m.role != "assistant" or m.name or m.tool_call_id:
+        raise _Unsupported
+    google = _plain_google(m.extra_content, len(calls))
+    tool_text = _tool_text(m.content)
+    text_tag = budget.visible(tool_text)
+    reason_tag = (budget.observed(m._signature_observed_reasoning) if m._signature_observed_reasoning
+                  else budget.visible(m.reasoning_content))
+    tags = [call_tag(c, budget) for c in calls]
+    if len({c["id"] for c in calls}) != len(calls):
+        raise _Unsupported
+    prefix = step_prefix(prefix, text_tag, reason_tag)
+    keys = slot_keys(prefix, tags)
+    witness = m._responses_item_witness
+    ordinary = (_responses_ordinary_tag(google, tool_text, m.reasoning_content, budget)
+                if lineage is not None else b"")
+    legacy = witness is None and not ordinary and (lineage is None or lineage.legacy_only)
+    if legacy and lineage is not None:
+        legacy = not _responses_legacy_contradicts(keys, calls, budget)
+    if legacy:
+        m._signature_slots = keys
+    if lineage is not None:
+        lineage = _bind_responses_lineage(m, keys, calls, witness, ordinary, legacy, lineage, budget)
+    return hash(b"tool-step-v1", prefix, *tags), lineage
+
+
+def bind_signature_origins(request, api_key):
+    """Mark exact prior turn scopes on this private request instance, never on the wire."""
+    if not isinstance(api_key, str) or not api_key:
+        return
+    request._signature_output_prefix = None
+    request._responses_lineage = None
+    if not _isolate_tool_messages(request):
         return
     try:
         budget = Budget()
@@ -571,46 +607,13 @@ def bind_signature_origins(request, api_key):
             if len(calls) > MAX_CALLS:
                 raise _Unsupported
             if calls:
-                if m.role != "assistant" or m.name or m.tool_call_id:
-                    raise _Unsupported
-                google = _plain_google(m.extra_content, len(calls))
-                tool_text = _tool_text(m.content)
-                text_tag = budget.visible(tool_text)
-                reason_tag = (budget.observed(m._signature_observed_reasoning) if m._signature_observed_reasoning
-                              else budget.visible(m.reasoning_content))
-                tags = [call_tag(c, budget) for c in calls]
-                if len({c["id"] for c in calls}) != len(calls):
-                    raise _Unsupported
-                prefix = step_prefix(prefix, text_tag, reason_tag)
-                keys = slot_keys(prefix, tags)
-                witness = m._responses_item_witness
-                ordinary = (_responses_ordinary_tag(google, tool_text, m.reasoning_content, budget)
-                            if lineage is not None else b"")
-                legacy = witness is None and not ordinary and (lineage is None or lineage.legacy_only)
-                if legacy and lineage is not None:
-                    legacy = not _responses_legacy_contradicts(keys, calls, budget)
-                if legacy:
-                    m._signature_slots = keys
-                if lineage is not None:
-                    item_key = _responses_item_key(keys, witness, lineage.key, ordinary)
-                    issued = _responses_receipt(item_key) if item_key else None
-                    if (issued is not None and lineage.permits(issued.destination)
-                            and _responses_carriers_match(issued.signature, calls, budget)):
-                        # A matching, live receipt proves the whole batch.
-                        # A contradictory explicit carrier is still sent, but
-                        # cannot combine inferred slots from another lineage.
-                        m._signature_slots = (item_key,) * len(keys)
-                        lineage = ResponsesLineage(item_key, issued.destination, False,
-                                                   lineage.signed_ordinary or bool(ordinary))
-                    else:
-                        lineage = ResponsesLineage(None, legacy_only=legacy)
-                prefix = hash(b"tool-step-v1", prefix, *tags)
-                continue
-            prefix = hash(b"tool-message-v2", prefix, _history_tag(m, budget))
+                prefix, lineage = _bind_tool_batch(m, calls, prefix, lineage, budget)
+            else:
+                prefix = hash(b"tool-message-v2", prefix, _history_tag(m, budget))
         if cutoff is None and stop == len(request.messages):
             request._signature_output_prefix = prefix
             request._responses_lineage = lineage
-    except (TypeError, AttributeError, KeyError, ValueError, OverflowError, RecursionError):
+    except PROOF_INPUT_ERRORS:
         # Only complete prefixes are valid. A previously marked earlier turn
         # still has a complete prefix; never bind the incomplete suffix.
         return
@@ -647,6 +650,20 @@ def _commit_origin(keys, signatures, destination):
         signature_store.register_origin_batch(keys, signatures, destination)
 
 
+def pack_signature_slots(signatures) -> bytes:
+    """Pack optional per-slot originals into one length-delimited receipt."""
+    # OriginBatch already bounded each original and the total. Directly join
+    # headers and originals for a large, ordinary primary signature; for small
+    # batches of bytes the extra join slices cost more.
+    if (type(signatures) is tuple and 1 < len(signatures) <= MAX_CALLS
+            and type(signatures[0]) is bytes and len(signatures[0]) >= 8192
+            and all(raw is None or type(raw) is bytes for raw in signatures)):
+        return b"".join(piece for raw in signatures
+                        for piece in (len(raw or b"").to_bytes(_RECEIPT_LENGTH_BYTES, "big"), raw or b""))
+    return b"".join(len(raw or b"").to_bytes(_RECEIPT_LENGTH_BYTES, "big") + (raw or b"")
+                    for raw in signatures)
+
+
 def publish_responses_item_origins(keys: tuple[bytes, ...], signatures: tuple[bytes | None, ...] | None,
                                    destination: bytes | None, witness: bytes | None, *,
                                    lineage: ResponsesLineage, ordinary: bytes | None) -> None:
@@ -663,19 +680,10 @@ def publish_responses_item_origins(keys: tuple[bytes, ...], signatures: tuple[by
     if signatures is None or destination is None or destination == UNTRUSTED:
         mark_unrestorable_origin(key)
         return
-    # OriginBatch already bounded each original and the total. One TTL/LRU
-    # entry holds every ordered slot, including genuinely unsigned slots.
-    # Directly join headers and originals for a large, ordinary primary
-    # signature. For small batches of bytes the extra join slices cost more.
-    if (type(signatures) is tuple and 1 < len(signatures) <= MAX_CALLS
-            and type(signatures[0]) is bytes and len(signatures[0]) >= 8192
-            and all(raw is None or type(raw) is bytes for raw in signatures)):
-        packed = b"".join(piece for raw in signatures
-                          for piece in (len(raw or b"").to_bytes(_RECEIPT_LENGTH_BYTES, "big"), raw or b""))
-    else:
-        packed = b"".join(len(raw or b"").to_bytes(_RECEIPT_LENGTH_BYTES, "big") + (raw or b"")
-                          for raw in signatures)
-    signature_store.put_record(key, SignatureRecord(SignatureState.SIGNED, packed, destination))
+    # One TTL/LRU entry holds every ordered slot, including genuinely unsigned
+    # slots.
+    signature_store.put_record(key, SignatureRecord(SignatureState.SIGNED, pack_signature_slots(signatures),
+                                                    destination))
 
 
 def _responses_receipt(scope: bytes) -> SignatureRecord | None:
@@ -699,6 +707,17 @@ def _responses_slot_bounds(data, count):
             return ()
         bounds.append((start, offset))
     return bounds if offset == len(data) else ()
+
+
+def receipt_slot_record(data, count: int, index: int, destination: bytes | None = None) -> SignatureRecord | None:
+    """Derive one slot record from a packed batch; None means unreadable bounds."""
+    bounds = _responses_slot_bounds(data, count)
+    if not bounds or not 0 <= index < count:
+        return None
+    start, end = bounds[index]
+    state = (SignatureState.SIGNED if end > start else SignatureState.UNSIGNED_FOLLOWER if index
+             else SignatureState.UNKNOWN)
+    return SignatureRecord(state, data[start:end] or None, destination)
 
 
 def _responses_carrier_original(call, encoded, budget):
@@ -746,13 +765,8 @@ def responses_item_record(scope: bytes | None, count: int, index: int) -> Signat
     record = _responses_receipt(scope)
     if record is None:
         return UNRESTORABLE_ORIGIN
-    bounds = _responses_slot_bounds(record.signature, count)
-    if not bounds:
-        return UNRESTORABLE_ORIGIN
-    start, end = bounds[index]
-    state = (SignatureState.SIGNED if end > start else SignatureState.UNSIGNED_FOLLOWER if index
-             else SignatureState.UNKNOWN)
-    return SignatureRecord(state, record.signature[start:end] or None, record.destination)
+    slot = receipt_slot_record(record.signature, count, index, record.destination)
+    return slot if slot is not None else UNRESTORABLE_ORIGIN
 
 
 class DeliveredOrigin:
@@ -949,7 +963,7 @@ class OriginBatch:
                 raise _Unsupported
             if self.can_fence_terminal:
                 self.can_fence_terminal = is_complete_terminal_call(call, len(self.tags))
-        except (TypeError, AttributeError, KeyError, ValueError, OverflowError, RecursionError):
+        except PROOF_INPUT_ERRORS:
             self.discard()
             return
         self.ids.add(ident)
@@ -964,7 +978,7 @@ class OriginBatch:
             if self.signature_bytes_left < 0 or len(signature or b"") > MAX_SIGNATURE_BYTES:
                 raise _Unsupported
             self.signatures.append(signature)
-        except (TypeError, AttributeError, KeyError, ValueError, OverflowError, RecursionError):
+        except PROOF_INPUT_ERRORS:
             self.withhold()
 
     def finish_plain_parts(self, parts, order, *, finish_reason="tool_calls", stage_origin=None, destination=None):

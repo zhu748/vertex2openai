@@ -72,6 +72,14 @@ def resolved_proxy_scope(raw, resolved):
         _resolved_proxy.reset(token)
 
 
+def _startup_cancelled_error() -> ProxyResolveError:
+    """请求结束或进程退出时取消启动的统一错误（不可换端口重试、不计节点故障）。"""
+    return ProxyResolveError(
+        "请求已结束或服务正在退出，已取消代理启动。",
+        retry_new_port=False, node_failure=False,
+    )
+
+
 class ProxyUsage:
     """Keep transports/proxy listeners alive until their request scope closes."""
 
@@ -350,18 +358,14 @@ class ProxyProcessManager:
         if usage is not None:
             usage.include(self, uri)
         if self._startup_cancelled(uri):
-            raise ProxyResolveError(
-                "请求已结束或服务正在退出，已取消代理启动。", retry_new_port=False, node_failure=False
-            )
+            raise _startup_cancelled_error()
         cached = self._cached_local_socks5(uri)
         if cached is not None:
             return cached
 
         with self._uri_lock(uri):  # 按 URI 串行：不同代理的启动互不阻塞
             if self._startup_cancelled(uri):
-                raise ProxyResolveError(
-                    "请求已结束或服务正在退出，已取消代理启动。", retry_new_port=False, node_failure=False
-                )
+                raise _startup_cancelled_error()
             cached = self._cached_local_socks5(uri)
             if cached is not None:
                 return cached
@@ -394,9 +398,7 @@ class ProxyProcessManager:
                     self._instances[uri] = inst
             if closed:  # Do not hold the shared lock while waiting for a process.
                 self._terminate(inst)
-                raise ProxyResolveError(
-                    "请求已结束或服务正在退出，已取消代理启动。", retry_new_port=False, node_failure=False
-                )
+                raise _startup_cancelled_error()
             return f"socks5://127.0.0.1:{inst.port}"
 
     def _cached_local_socks5(self, uri):
@@ -543,6 +545,42 @@ class ProxyProcessManager:
             pass
 
 
+def _write_private_json(path: str, payload) -> None:
+    """Write a credential-bearing JSON config with owner-only permissions."""
+    # 0600：配置含节点凭据（uuid/密码），默认 umask 的 0644 会让同机其他本地
+    # 账号读到完整代理凭证。os.open 的 mode 仅在创建时生效，文件已存在
+    # （残留清理失败等）则靠 chmod 兜底。
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _spawn_logged(argv, log_path: str, *, append: bool = False):
+    """Spawn a child with stdout/stderr routed to an owner-only log file."""
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
+    log_fd = os.open(log_path, flags, 0o600)
+    log_file = os.fdopen(log_fd, "ab", buffering=0)
+    try:
+        try:
+            os.chmod(log_path, 0o600)
+        except OSError:
+            pass
+        return subprocess.Popen(
+            argv,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,  # 进程组独立，Ctrl+C 不误杀
+        )
+    finally:
+        # 子进程已继承句柄；父进程立刻关闭（成功/失败路径都不泄漏 fd）。
+        log_file.close()
+
+
 class SingboxManager(ProxyProcessManager):
     engine_name = "sing-box"
 
@@ -597,43 +635,20 @@ class SingboxManager(ProxyProcessManager):
             "route": {"final": "proxy"},
         }
         try:
-            # 0600：配置含节点凭据（uuid/密码），默认 umask 的 0644 会让
-            # 同机其他本地账号读到完整代理凭证。os.open 的 mode 仅在创建时
-            # 生效，文件已存在（残留清理失败等）则靠 chmod 兑底。
-            fd = os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(config, f, ensure_ascii=False, indent=2)
-            try:
-                os.chmod(config_path, 0o600)
-            except OSError:
-                pass
+            _write_private_json(config_path, config)
         except OSError as e:
             raise ProxyResolveError(f"无法写入 sing-box 配置文件（{config_path}）：{e}") from e  # B904
 
-        # 日志同样收紧权限（可能带节点信息）；打开失败按既定错误契约抛
-        # ProxyResolveError（旧实现裸抛 OSError，调用链只捕本类型会变未分类 500）。
         try:
-            log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            log_file = os.fdopen(log_fd, "ab", buffering=0)
-            try:
-                os.chmod(log_path, 0o600)
-            except OSError:
-                pass
-        except OSError as e:
-            raise ProxyResolveError(f"无法打开 sing-box 日志文件（{log_path}）：{e}") from e  # B904
-        try:
-            process = subprocess.Popen(
+            # 日志同样收紧权限（可能带节点信息）；打开/启动失败按既定错误契约抛
+            # ProxyResolveError（旧实现裸抛 OSError，调用链只捕本类型会变未分类 500）。
+            process = _spawn_logged(
                 [binary, "run", "-c", config_path, "-D", directory],
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                start_new_session=True,  # 进程组独立，Ctrl+C 不误杀
+                log_path,
+                append=True,
             )
         except OSError as e:
             raise ProxyResolveError(f"启动 sing-box 失败（{binary}）：{e}") from e  # B904
-        finally:
-            # 子进程已继承句柄；父进程立刻关闭（成功/失败路径都不泄漏 fd）。
-            log_file.close()
 
         inst = _SingboxInstance(uri, port, process, config_path, log_path)
         # 协议级就绪检查：SOCKS5 握手应答 + 进程存活双条件（见函数 docstring）
@@ -648,9 +663,7 @@ class SingboxManager(ProxyProcessManager):
             tail = inst.log_tail()
             self._terminate(inst)
             if self._startup_cancelled(uri):
-                raise ProxyResolveError(
-                    "请求已结束或服务正在退出，已取消代理启动。", retry_new_port=False, node_failure=False
-                )
+                raise _startup_cancelled_error()
             if not alive:
                 detail = f"sing-box 启动后即退出（配置或节点参数大概率有误）。日志尾部：{tail or '（无输出）'}"
             else:
@@ -703,6 +716,41 @@ def _wait_bridge_ready(instance, ready_file, timeout, cancelled=None):
             )
         time.sleep(0.05)
     return False
+
+
+# ⚠️ 跨进程契约（与 Go 侧同步维护）：本错误码本必须覆盖 proxybridge 启动期
+# （ready 文件写出前）可达的全部受控码。新增/修改 Go 侧启动路径错误码时，
+# 必须同步更新本字典：
+#   - proxybridge/main.go      （run() 的配置/监听/协议分发错误）
+#   - proxybridge/turn.go      （tlsConfig / dialServer 探测错误）
+#   - proxybridge/sstp.go      （startSSTP 握手与栈初始化错误）
+#   - proxybridge/turn_anonymous.go （仅探测阶段经 detectTURNMode
+#     间接可达；拨号期的 turn_* 码不会出现在启动日志里）
+# 遗漏不会报错，只会退化为笼统文案（2026-11 审查修复：
+# 曾遗漏 sstp_packet_bridge_failed 等启动期可达码）。
+_BRIDGE_STARTUP_ERRORS = {
+    "ca_read_failed": "无法读取 CA 证书文件",
+    "ca_invalid_pem": "CA 文件不是有效的 PEM 证书",
+    # ENG-P3-3（2026-11 收尾）：SSL_CERT_FILE 设置失败不再静默
+    "ca_setenv_failed": "无法设置 CA 环境变量（路径含非法字符）",
+    "config_read_failed": "无法读取转换器配置文件",
+    "server_connect_failed": "无法连接代理服务器（TCP 层）",
+    "server_tls_failed_check_ca_sni": "代理服务器 TLS 握手失败（检查 CA 证书与 SNI）",
+    # ENG-P3-2（2026-11 收尾）：包装 conn 防御分支（dialer 未来变更时触发）
+    "server_transport_unsupported": "代理服务器连接返回非 TCP 传输（dialer 包装异常）",
+    "sstp_custom_ca_requires_linux": "SSTP 自定义 CA 当前需要 Linux",
+    "sstp_auth_failed_requires_mschapv2": "SSTP 认证失败，需正确的 MS-CHAPv2 账号密码",
+    "sstp_handshake_failed_check_tls_credentials_and_mschapv2": "SSTP TLS / PPP 握手失败",
+    "sstp_handshake_timeout": "SSTP 握手超时（包含 TCP / TLS / PPP 的 30 秒总预算）",
+    "sstp_ipv4_address_missing": "SSTP 服务器未分配可用的 IPv4 地址",
+    "sstp_network_stack_failed": "SSTP 用户态网络栈初始化失败",
+    "sstp_packet_bridge_failed": "SSTP 虚拟网卡桥接初始化失败（内核不支持或资源不足）",
+    "turn_probe_failed_check_server": "TURN 服务器探测失败：连接或分配请求无响应",
+    "unsupported_protocol": "不支持的代理协议（仅 TURN / TURNS / SSTP）",
+    "listen_failed": "本地端口绑定失败",
+    "ready_write_failed": "无法写入转换器就绪标记",
+    "invalid_config": "转换器配置无效",
+}
 
 
 class ProxyBridgeManager(ProxyProcessManager):
@@ -823,18 +871,8 @@ class ProxyBridgeManager(ProxyProcessManager):
             self._sweep_orphan_files(directory)
             for stale in glob.glob(os.path.join(directory, prefix + "*")):
                 os.unlink(stale)
-            fd = os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as file:
-                json.dump(config, file)
-            log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(log_fd, "ab", buffering=0) as log_file:
-                process = subprocess.Popen(
-                    [binary, "-config", config_path],
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
+            _write_private_json(config_path, config)
+            process = _spawn_logged([binary, "-config", config_path], log_path)
             inst = _SingboxInstance(uri, port, process, config_path, log_path)
             timeout = 35.0 if config["scheme"] == "sstp" else 10.0
             if (
@@ -848,56 +886,18 @@ class ProxyBridgeManager(ProxyProcessManager):
             ):
                 self._terminate(inst)
                 if self._startup_cancelled(uri):
-                    raise ProxyResolveError(
-                        "请求已结束或服务正在退出，已取消代理启动。",
-                        retry_new_port=False,
-                        node_failure=False,
-                    )
+                    raise _startup_cancelled_error()
                 # Never forward arbitrary child-process output: custom helpers or
                 # malformed peers could echo credentials in an error message.
-                #
-                # ⚠️ 跨进程契约（与 Go 侧同步维护）：这里的错误码本必须覆盖
-                # proxybridge 启动期（ready 文件写出前）可达的全部受控码。
-                # 新增/修改 Go 侧启动路径错误码时，必须同步更新本字典：
-                #   - proxybridge/main.go      （run() 的配置/监听/协议分发错误）
-                #   - proxybridge/turn.go      （tlsConfig / dialServer 探测错误）
-                #   - proxybridge/sstp.go      （startSSTP 握手与栈初始化错误）
-                #   - proxybridge/turn_anonymous.go （仅探测阶段经 detectTURNMode
-                #     间接可达；拨号期的 turn_* 码不会出现在启动日志里）
-                # 遗漏不会报错，只会退化为下方的笼统文案（2026-11 审查修复：
-                # 曾遗漏 sstp_packet_bridge_failed 等启动期可达码）。
-                known = {
-                    "ca_read_failed": "无法读取 CA 证书文件",
-                    "ca_invalid_pem": "CA 文件不是有效的 PEM 证书",
-                    # ENG-P3-3（2026-11 收尾）：SSL_CERT_FILE 设置失败不再静默
-                    "ca_setenv_failed": "无法设置 CA 环境变量（路径含非法字符）",
-                    "config_read_failed": "无法读取转换器配置文件",
-                    "server_connect_failed": "无法连接代理服务器（TCP 层）",
-                    "server_tls_failed_check_ca_sni": "代理服务器 TLS 握手失败（检查 CA 证书与 SNI）",
-                    # ENG-P3-2（2026-11 收尾）：包装 conn 防御分支（dialer 未来变更时触发）
-                    "server_transport_unsupported": "代理服务器连接返回非 TCP 传输（dialer 包装异常）",
-                    "sstp_custom_ca_requires_linux": "SSTP 自定义 CA 当前需要 Linux",
-                    "sstp_auth_failed_requires_mschapv2": "SSTP 认证失败，需正确的 MS-CHAPv2 账号密码",
-                    "sstp_handshake_failed_check_tls_credentials_and_mschapv2": "SSTP TLS / PPP 握手失败",
-                    "sstp_handshake_timeout": "SSTP 握手超时（包含 TCP / TLS / PPP 的 30 秒总预算）",
-                    "sstp_ipv4_address_missing": "SSTP 服务器未分配可用的 IPv4 地址",
-                    "sstp_network_stack_failed": "SSTP 用户态网络栈初始化失败",
-                    "sstp_packet_bridge_failed": "SSTP 虚拟网卡桥接初始化失败（内核不支持或资源不足）",
-                    "turn_probe_failed_check_server": "TURN 服务器探测失败：连接或分配请求无响应",
-                    "unsupported_protocol": "不支持的代理协议（仅 TURN / TURNS / SSTP）",
-                    "listen_failed": "本地端口绑定失败",
-                    "ready_write_failed": "无法写入转换器就绪标记",
-                    "invalid_config": "转换器配置无效",
-                }
                 code = next(
                     (
                         line.strip()
                         for line in reversed(inst.log_tail().splitlines())
-                        if line.strip() in known
+                        if line.strip() in _BRIDGE_STARTUP_ERRORS
                     ),
                     "",
                 )
-                detail = known.get(code, "启动超时或子进程退出")
+                detail = _BRIDGE_STARTUP_ERRORS.get(code, "启动超时或子进程退出")
                 raise ProxyResolveError(
                     f"{config['scheme'].upper()} 转换失败：{detail}。"
                     "请检查服务器连通性、账号密码、TLS 证书，以及 TURN RFC6062 / SSTP MS-CHAPv2 支持。",
@@ -1053,9 +1053,7 @@ async def resolve_proxy_uri_async(uri: Optional[str]) -> str:
     if usage is not None:
         usage.include(manager, value)
     if manager._startup_cancelled(value):
-        raise ProxyResolveError(
-            "请求已结束或服务正在退出，已取消代理启动。", retry_new_port=False, node_failure=False
-        )
+        raise _startup_cancelled_error()
     cached = manager._cached_local_socks5(value)
     if cached is not None:
         return cached

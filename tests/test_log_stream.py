@@ -4,10 +4,11 @@ import asyncio
 import os
 import threading
 import unittest
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import console_auth
-from log_stream import SSELogger
+from log_stream import BEIJING_TZ, SSELogger
 from main import app
 from routes import console
 
@@ -40,6 +41,16 @@ def sequences(queue):
 
 
 class LogBackpressureTests(unittest.TestCase):
+    def test_push_uses_beijing_time_regardless_of_system_timezone(self):
+        logger = SSELogger()
+        utc_now = datetime(2026, 12, 24, 6, 15, 30, tzinfo=UTC)
+        self.assertEqual(BEIJING_TZ.utcoffset(utc_now), timedelta(hours=8))
+        with patch("log_stream.datetime") as mock_dt:
+            mock_dt.now.return_value = utc_now.astimezone(BEIJING_TZ)
+            logger.push("hello beijing")
+        mock_dt.now.assert_called_once_with(BEIJING_TZ)
+        self.assertEqual(logger.snapshot_history()[0][1], "[14:15:30] hello beijing")
+
     def test_inherited_logger_renews_its_epoch_once_in_new_process(self):
         logger = SSELogger()
         original = logger.epoch
@@ -137,7 +148,7 @@ class LogReconnectHTTPTests(unittest.IsolatedAsyncioTestCase):
         done = asyncio.Event()
         start = {}
         wire = bytearray()
-        end_markers = (f"] {tail}\n\n".encode(), b": keep-alive heartbeat\n\n")
+        end_markers = (f"] {tail}\n\n".encode(), b": keep-alive\n\n")
 
         async def receive():
             await done.wait()

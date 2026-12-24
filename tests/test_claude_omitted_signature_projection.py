@@ -4,16 +4,17 @@ import json
 import unittest
 from contextlib import ExitStack
 from copy import deepcopy
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import signature_origin
 import thought_signatures
 from claude_protocol import ClaudeStreamState
-from claude_signature_projection import OmittedClaudeProjection
+from claude_signature_projection import OmittedClaudeProjection, omitted_signature_record
 from fastapi.responses import StreamingResponse
 from starlette.requests import ClientDisconnect
 from routes.claude_api import _claude_stream_response
-from signature_store import SignatureState, SignatureStore
+from signature_store import SignatureRecord, SignatureState, SignatureStore
 from test_claude_buffered_tool_order import read_events, reconstruct
 from test_schema_contract_fidelity import SchemaRouteHarness
 from upstreams import cookie_response
@@ -271,3 +272,39 @@ class ClaudeProjectionTerminals(unittest.IsolatedAsyncioTestCase):
                                      [SignatureState.AMBIGUOUS] if fault is None else [])
                     pending = projection if omitted else fence
                     self.assertFalse(pending.ready)
+
+
+class OmittedSignatureSlotStates(unittest.TestCase):
+    def test_first_unsigned_slot_is_unknown_not_a_follower(self):
+        message = SimpleNamespace(
+            tool_calls=[{"id": "first"}, {"id": "second"}, {"id": "third"}],
+            _omitted_signature_key=b"fixture-omitted-key",
+        )
+        cache = SignatureStore()
+        cache.put_record(
+            message._omitted_signature_key,
+            SignatureRecord(SignatureState.SIGNED, signature_origin.pack_signature_slots((None, b"second", None)),
+                            b"fixture-destination"),
+        )
+        with patch.object(signature_origin, "signature_store", cache):
+            first = omitted_signature_record(message, 0)
+            second = omitted_signature_record(message, 1)
+            third = omitted_signature_record(message, 2)
+        self.assertEqual(first.state, SignatureState.UNKNOWN)
+        self.assertIsNone(first.signature)
+        self.assertEqual(second.state, SignatureState.SIGNED)
+        self.assertEqual(second.signature, b"second")
+        self.assertEqual(third.state, SignatureState.UNSIGNED_FOLLOWER)
+        self.assertIsNone(third.signature)
+
+    def test_unreadable_receipt_bounds_remain_ambiguous(self):
+        message = SimpleNamespace(tool_calls=[{"id": "only"}], _omitted_signature_key=b"fixture-bad-key")
+        cache = SignatureStore()
+        cache.put_record(
+            message._omitted_signature_key,
+            SignatureRecord(SignatureState.SIGNED, b"\x00\x00\x00\x05ab", b"fixture-destination"),
+        )
+        with patch.object(signature_origin, "signature_store", cache):
+            record = omitted_signature_record(message, 0)
+        self.assertEqual(record.state, SignatureState.AMBIGUOUS)
+        self.assertIsNone(record.signature)

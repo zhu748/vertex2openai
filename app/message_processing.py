@@ -9,9 +9,10 @@ import time
 import uuid
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from google.genai import types
+from pydantic import ValidationError
 from image_history import ManagedImageHistory
 from image_processing import (
     MAX_REMOTE_IMAGE_BYTES,
@@ -50,6 +51,7 @@ from thought_signatures import (
     signature_bytes,
     standalone_message_signature,
     sdk_thought_signature_field,
+    signature_target_index,
     thought_signature_extra,
 )
 from usage import map_usage
@@ -155,6 +157,22 @@ def logprobs_payload_from_candidate(candidate: Any) -> Optional[Dict[str, Any]]:
 _DATA_URL_RE = re.compile(r"data:([^;]+);base64,(.+)", re.DOTALL)
 
 
+def _decode_or_fetch_image(url: str) -> tuple[bytes, str]:
+    """Resolve one explicit image URL; callers translate ValueError into their own errors."""
+    if url.startswith("data:"):
+        match = _DATA_URL_RE.fullmatch(url)
+        if not match:
+            raise ValueError("无效的图片 data URL。")
+        mime, encoded = match.groups()
+        return decode_data_url_image(encoded), mime
+    if url.startswith(("http://", "https://")):
+        fetched = fetch_remote_image(url)
+        if not fetched or not fetched[0]:
+            raise ValueError("工具图片无法下载。")
+        return fetched
+    raise ValueError("工具图片仅支持 data URL 或 HTTP(S) 地址。")
+
+
 _MARKDOWN_INLINE_IMAGE = re.compile(r"!\[[^\]]*\]\(data:(image/[a-zA-Z0-9+.-]+);base64,([^)]*)\)")
 
 
@@ -172,7 +190,7 @@ def _extract_markdown_images_to_parts(text: str) -> Tuple[List[types.Part], str]
         kept.append(text[cursor:match.start()])
         try:
             parts.append(_markdown_image_part(match))
-        except Exception as e:
+        except ValueError as e:
             log.warn(f"[图片处理] 提取 Markdown 图片失败，已跳过该图片：{e}")
             # Never forward rejected Base64 as text, even if every image failed.
             kept.append("[图片无法处理，已省略]")
@@ -275,7 +293,7 @@ def tool_response_with_media(content: Any, model_name: str = "", *, error_conten
     media = []
     total_bytes = 0
 
-    def convert(blocks: list):
+    def convert(blocks: list) -> list:
         nonlocal total_bytes
         converted = []
         for block in blocks:
@@ -304,19 +322,7 @@ def tool_response_with_media(content: Any, model_name: str = "", *, error_conten
             if not isinstance(url, str):
                 raise SchemaValidationError("工具图片缺少有效地址。")
             try:
-                if url.startswith("data:"):
-                    match = _DATA_URL_RE.fullmatch(url)
-                    if not match:
-                        raise ValueError("无效的图片 data URL。")
-                    mime, encoded = match.groups()
-                    raw = decode_data_url_image(encoded)
-                elif url.startswith(("http://", "https://")):
-                    fetched = fetch_remote_image(url)
-                    if fetched is None:
-                        raise ValueError("工具图片无法下载。")
-                    raw, mime = fetched
-                else:
-                    raise ValueError("工具图片仅支持 data URL 或 HTTP(S) 地址。")
+                raw, mime = _decode_or_fetch_image(url)
                 raw, mime = optimize_image_bytes(raw, mime)
                 if mime not in ("image/png", "image/jpeg", "image/webp"):
                     raise ValueError("工具图片仅支持 PNG、JPEG 或 WebP。")
@@ -401,7 +407,7 @@ def _tool_result_parts(
             resp_part = types.Part(
                 function_response=types.FunctionResponse(**func_resp_kwargs)
             )
-        except Exception as e:
+        except (ValidationError, TypeError, ValueError) as e:
             if media:
                 raise SchemaValidationError("当前 SDK 无法构造工具图片结果。") from e
             log.warn(f"⚠️ [工具调用] 构造 FunctionResponse 失败，将回退为基础形式：{e}")
@@ -443,7 +449,7 @@ def _assistant_tool_parts(
                 #（见 thought_signatures.sdk_thought_signature_field）。
                 part_kwargs["thought_signature"] = sdk_thought_signature_field(thought_sig_bytes)
             fc_part = types.Part(**part_kwargs)
-        except Exception as e:
+        except (ValidationError, TypeError, ValueError) as e:
             log.warn(f"⚠️ [工具调用] 构造 FunctionCall 失败，将回退为基础形式：{e}")
             fc_part = types.Part.from_function_call(
                 name=function_name, args=parsed_arguments
@@ -507,7 +513,8 @@ def _assistant_tool_parts(
     return parts
 
 
-def _restored_ordinary_parts(message: OpenAIMessage, history: ManagedImageHistory | None = None):
+def _restored_ordinary_parts(message: OpenAIMessage,
+                             history: ManagedImageHistory | None = None) -> Optional[List[types.Part]]:
     def image(block: dict) -> types.Part | None:
         if block["type"] == "image_url":
             return _sdk_image_part(_image_part_url(block), history)
@@ -545,7 +552,7 @@ def _ordinary_message_parts(message: OpenAIMessage, history: ManagedImageHistory
         parts.extend(_text_media_parts(content, history, parse_inline=not literal_text))
 
     elif exact_ordinary_parts is None and isinstance(content, list):
-        def _emit_text(text_content: str):
+        def _emit_text(text_content: str) -> None:
             # F-1：pydantic 会把标准 part 解析成 ContentPartText / ContentPartImage 实例，
             # 归一成 dict 后只保留一条处理路径（原先 dict 与实例两套分支已出现行为分歧：
             # 实例分支直接 from_text，跳过了 markdown 内联图片抽取）。
@@ -645,48 +652,21 @@ def create_gemini_prompt(
     return _merge_gemini_turns(contents)
 
 
-def _rindex_by_identity(seq: list, item: Any) -> int:
-    """从后往前按**对象身份**查找下标。
-
-    list.index 按 == 匹配：parts 里存在等值重复 part 时会命中第一个，
-    而思考签名的 target 是从后往前（reversed）选出的——用 index 反查
-    会把签名挂到错误的 part 上，破坏 Gemini 3 “签名必须在正确 part”
-    的校验。找不到时抛 ValueError（防御性，正常路径不可能发生）。
-    """
-    for i in range(len(seq) - 1, -1, -1):
-        if seq[i] is item:
-            return i
-    raise ValueError("签名目标 part 不在列表中（不应发生）")
-
-
 def _attach_message_signature(parts: list, message_sig: bytes, signature_kind: str | None) -> None:
     """A typed text/thought signature cannot outlive its owning kind of Part.
 
     Exact descriptors take precedence elsewhere. Keep the legacy untyped
     fallback, and preserve signature_only as its own independent carrier.
     """
-    target = None
-    if signature_kind == "thought":
-        target = next((p for p in reversed(parts) if getattr(p, "thought", None)
-                       and getattr(p, "text", None) is not None), None)
-    elif signature_kind == "text":
-        target = next(
-            (
-                p
-                for p in reversed(parts)
-                if getattr(p, "text", None) is not None
-                and not getattr(p, "thought", None)
-            ),
-            None,
-        )
-    if target is None and signature_kind in ("text", "thought"):
-        return  # The client no longer supplied the original kind of carrier.
-    if target is None and signature_kind != "signature_only":
-        target = parts[-1] if parts else None
-    if target is None:
+    index = signature_target_index(parts, signature_kind)
+    if index is None:
+        if signature_kind in ("text", "thought"):
+            return  # The client no longer supplied the original kind of carrier.
+        index = len(parts) - 1 if signature_kind != "signature_only" and parts else None
+    if index is None:
         parts.append(types.Part(text="", thought_signature=sdk_thought_signature_field(message_sig)))
         return
-    parts[_rindex_by_identity(parts, target)] = target.model_copy(
+    parts[index] = parts[index].model_copy(
         update={"thought_signature": sdk_thought_signature_field(message_sig)}
     )
 
@@ -754,20 +734,15 @@ def _required_image_bytes(image_url: str, history: ManagedImageHistory | None = 
         match = _DATA_URL_RE.fullmatch(image_url)
         if not match or not re.fullmatch(r"image/[a-z0-9.+-]+", match[1], re.I | re.ASCII):
             raise SchemaValidationError(source_help)
-        mime = match[1]
-        try:
-            raw = decode_data_url_image(match[2])
-        except ValueError:
-            raise SchemaValidationError("image_url 的 data: 图片无法解码。请使用有效且符合大小限制的 Base64 图片。") from None
+        failure = "image_url 的 data: 图片无法解码。请使用有效且符合大小限制的 Base64 图片。"
     elif image_url.startswith(("http://", "https://")):
-        fetched = fetch_remote_image(image_url)
-        if not fetched or not fetched[0]:
-            raise SchemaValidationError(
-                "无法读取 image_url 中的图片。请提供服务可访问的图片地址，或使用 data: 图片 URL。"
-            )
-        raw, mime = fetched
+        failure = "无法读取 image_url 中的图片。请提供服务可访问的图片地址，或使用 data: 图片 URL。"
     else:
         raise SchemaValidationError(source_help)
+    try:
+        raw, mime = _decode_or_fetch_image(image_url)
+    except ValueError:
+        raise SchemaValidationError(failure) from None
     try:
         return optimize_image_bytes(raw, mime)
     except ValueError:
@@ -790,8 +765,36 @@ _AUDIO_FORMATS = {"wav": "audio/wav", "mp3": "audio/mpeg", "flac": "audio/flac",
                   "pcm16": "audio/pcm"}
 
 
-def _attachment_string(*values) -> str:
+def _attachment_string(*values: Any) -> str:
     return next((value.strip() for value in values if isinstance(value, str) and value.strip()), "")
+
+
+def _attachment_inline_bytes(raw: str) -> bytes:
+    if len(raw) > 4 * ((MAX_REMOTE_IMAGE_BYTES + 2) // 3):
+        raise SchemaValidationError("附件超过 20 MB 上限。")
+    try:
+        payload = base64.b64decode(raw, validate=True)
+    except ValueError:
+        raise SchemaValidationError("附件的 Base64 数据无效。") from None
+    if not payload or len(payload) > MAX_REMOTE_IMAGE_BYTES:
+        raise SchemaValidationError("附件为空或超过 20 MB 上限。")
+    return payload
+
+
+def _attachment_remote_payload(url: str, parsed: SplitResult, host: str | None, port: int | None,
+                               mime: str) -> tuple[bytes | str, str]:
+    if (parsed.scheme in ("http", "https") and host in _YOUTUBE_HOSTS and parsed.path.strip("/")
+            and parsed.username is None and parsed.password is None and port is None):
+        return url, "video/mp4"
+    if parsed.scheme == "gs" and host and parsed.path.strip("/") and not parsed.username:
+        return url, mime
+    if parsed.scheme in ("http", "https"):
+        fetched = fetch_remote_media(url)
+        if not fetched or not fetched[0]:
+            raise SchemaValidationError("无法读取远程附件。请检查地址、响应大小和可访问性。")
+        payload, fetched_mime = fetched
+        return payload, fetched_mime if fetched_mime != "application/octet-stream" else mime
+    raise SchemaValidationError("附件 URL 必须使用 HTTP(S) 或 gs://。")
 
 
 def _attachment_media(part: dict) -> tuple[bytes | str, str]:
@@ -821,28 +824,9 @@ def _attachment_media(part: dict) -> tuple[bytes | str, str]:
     mime = mime or mimetypes.guess_type(filename, strict=False)[0] or ""
 
     if raw:
-        if len(raw) > 4 * ((MAX_REMOTE_IMAGE_BYTES + 2) // 3):
-            raise SchemaValidationError("附件超过 20 MB 上限。")
-        try:
-            payload = base64.b64decode(raw, validate=True)
-        except ValueError:
-            raise SchemaValidationError("附件的 Base64 数据无效。") from None
-        if not payload or len(payload) > MAX_REMOTE_IMAGE_BYTES:
-            raise SchemaValidationError("附件为空或超过 20 MB 上限。")
-    elif (parsed.scheme in ("http", "https") and host in _YOUTUBE_HOSTS and parsed.path.strip("/")
-          and parsed.username is None and parsed.password is None and port is None):
-        return url, "video/mp4"
-    elif parsed.scheme == "gs" and host and parsed.path.strip("/") and not parsed.username:
-        payload = url
-    elif parsed.scheme in ("http", "https"):
-        fetched = fetch_remote_media(url)
-        if not fetched or not fetched[0]:
-            raise SchemaValidationError("无法读取远程附件。请检查地址、响应大小和可访问性。")
-        payload, fetched_mime = fetched
-        if fetched_mime != "application/octet-stream":
-            mime = fetched_mime
+        payload: bytes | str = _attachment_inline_bytes(raw)
     else:
-        raise SchemaValidationError("附件 URL 必须使用 HTTP(S) 或 gs://。")
+        payload, mime = _attachment_remote_payload(url, parsed, host, port, mime)
     if not re.fullmatch(r"(?:application|audio|image|text|video)/[a-z0-9.+-]+", mime, re.ASCII):
         raise SchemaValidationError("无法识别附件的 MIME 类型。请提供 mime_type 或带扩展名的文件名。")
     if isinstance(payload, bytes) and mime.startswith("image/"):
@@ -880,7 +864,7 @@ def openai_content_to_wire_parts(content: Any, history: ManagedImageHistory | No
     if content is None:
         return parts
 
-    def _add_text_with_inline_images(text: str):
+    def _add_text_with_inline_images(text: str) -> None:
         if not text:
             return
         for item in _text_media_segments(text, history, parse_inline=not thought and not literal_text):
@@ -917,12 +901,8 @@ def _convert_image_to_markdown(image_data: bytes, mime_type: str) -> str:
     # 四份全量拷贝同时驻留），512MB 容器（Render 免费档）叠加上游解析
     # 与 SSE 分帧会被直接 OOMKill。一步拼出最终串，b64encode 的中间
     # bytes 在 .decode() 后即刻释放，峰值驻留减半（b64 str + markdown）。
-    try:
-        b64_data = base64.b64encode(image_data).decode("utf-8")
-        return f"![Image](data:{mime_type};base64,{b64_data})"
-    except Exception as e:
-        log.warn(f"[图片处理] 将 Gemini 图片转换为 Markdown 失败：{e}")
-        return "[Image could not be displayed]"
+    b64_data = base64.b64encode(image_data).decode("utf-8")
+    return f"![Image](data:{mime_type};base64,{b64_data})"
 
 
 def _sdk_ordinary_part_fields(part: Any, signature: Optional[bytes], omitted: bool) -> Optional[tuple[str, str]]:
@@ -968,16 +948,7 @@ def parse_gemini_response_for_reasoning_and_content(
 ) -> Tuple[str, str]:
     reasoning_text_parts = []
     normal_text_parts = []
-    candidate_part_text = ""
-    if (
-        hasattr(gemini_response_candidate, "text")
-        and gemini_response_candidate.text is not None
-    ):
-        candidate_part_text = str(gemini_response_candidate.text)
-
-    gemini_candidate_content = None
-    if hasattr(gemini_response_candidate, "content"):
-        gemini_candidate_content = gemini_response_candidate.content
+    gemini_candidate_content = getattr(gemini_response_candidate, "content", None)
 
     if (
         gemini_candidate_content
@@ -1007,20 +978,13 @@ def parse_gemini_response_for_reasoning_and_content(
             elif part_text:
                 normal_text_parts.append(part_text)
 
-    elif candidate_part_text:
-        normal_text_parts.append(candidate_part_text)
+    elif getattr(gemini_response_candidate, "text", None) is not None:
+        normal_text_parts.append(str(gemini_response_candidate.text))
     elif (
         gemini_candidate_content
-        and hasattr(gemini_candidate_content, "text")
-        and gemini_candidate_content.text is not None
+        and getattr(gemini_candidate_content, "text", None) is not None
     ):
         normal_text_parts.append(str(gemini_candidate_content.text))
-    elif (
-        hasattr(gemini_response_candidate, "text")
-        and gemini_response_candidate.text is not None
-        and not gemini_candidate_content
-    ):
-        normal_text_parts.append(str(gemini_response_candidate.text))
 
     return "".join(reasoning_text_parts), "".join(normal_text_parts)
 
@@ -1132,7 +1096,8 @@ def process_gemini_response_to_openai_dict(
         fallback_text = getattr(gemini_response_obj, "text", None)
         choices.append({
             "index": 0,
-            "message": {"role": "assistant", "content": (fallback_text or "") if fallback_text is not None else None},
+            "message": {"role": "assistant",
+                        "content": None if fallback_text is None else (fallback_text or "")},
             "finish_reason": "stop",
         })
 

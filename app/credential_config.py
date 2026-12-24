@@ -160,6 +160,8 @@ def credential_target(channel: str, record: dict | None) -> str:
     if not record:
         return ""
     if channel == "express" and (key := record.get("key")):
+        # 16 位十六进制控制台引用；与 proxy_pool.account_ref 的 24 位 key: 哈希
+        # 是两种独立标识（长度不同），不要合并。
         return "key:" + sha256(key.encode()).hexdigest()[:16]
     if channel == "cookie" and (account_id := record.get("id")):
         return "cookie:" + account_id

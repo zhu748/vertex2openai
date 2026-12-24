@@ -1416,8 +1416,9 @@ async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any], *
                             await terminal_close(accepted_outcome)
                         else:
                             await aclose()
-            except Exception:
-                pass
+            except Exception as exc:
+                # 关闭上游只是清理旁路：错误不得覆盖已发布的缓冲终态。
+                log.debug(f"[续传缓冲] {buf.id} 关闭上游读取失败（已忽略）：{type(exc).__name__}: {exc}")
 
 
 async def sse_from_buffer(buf: ResumableBuffer, start_seq: int = 0, *,

@@ -110,6 +110,36 @@ class ResponsesMediaError(ResponsesProjectionError):
         super().__init__("Media output is not supported by this Responses endpoint.")
 
 
+_COMPLETED_FINISH_REASONS = frozenset(("stop", "tool_calls", "length", "content_filter"))
+
+
+def completed_choice_parts(choices) -> tuple[dict, str, list]:
+    """Return (message, finish_reason, tool_calls) for one completed OpenAI choice.
+
+    Validates only the shared single-choice envelope; protocol adapters keep
+    their own assistant-message and tool-consistency rules.
+    """
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        raise IncompleteResponseError("Upstream completion must contain exactly one candidate.")
+    choice = choices[0]
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        raise IncompleteResponseError("Upstream completion lacks an assistant message.")
+    finish = choice.get("finish_reason")
+    if not isinstance(finish, str) or finish not in _COMPLETED_FINISH_REASONS:
+        raise IncompleteResponseError("Upstream completion lacks a supported finish reason.")
+    for field in ("content", "reasoning_content"):
+        value = message.get(field)
+        if value is not None and not isinstance(value, str):
+            raise IncompleteResponseError(f"Upstream completion field {field} must be a string.")
+    calls = message.get("tool_calls")
+    if calls is None:
+        calls = []
+    if not isinstance(calls, list):
+        raise IncompleteResponseError("Upstream completion tool_calls must be an array.")
+    return message, finish, calls
+
+
 # These native payloads are separate Part kinds, not metadata on text or on a
 # client function call. Their signatures cannot be replayed on a blank Part.
 _NATIVE_TOOL_ARMS = (

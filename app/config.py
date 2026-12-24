@@ -1,3 +1,4 @@
+import os
 import re
 from typing import Optional
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -21,6 +22,13 @@ _EXPRESS_REGION = re.compile(r"(?:global|[a-z]+(?:-[a-z]+)+[0-9]+)", re.ASCII)
 
 def express_location_is_valid(value) -> bool:
     return isinstance(value, str) and len(value) <= 48 and _EXPRESS_REGION.fullmatch(value) is not None
+
+
+def _alias(primary, legacy, default=None):
+    """主键优先、旧别名兜底，都未设置时返回 default（兼容历史环境变量名）。"""
+    if primary is not None:
+        return primary
+    return legacy if legacy is not None else default
 
 
 class AppSettings(BaseSettings):
@@ -110,42 +118,21 @@ VERTEX_BASE_URL = _settings.VERTEX_BASE_URL
 KEEPALIVE_URL = _settings.KEEPALIVE_URL
 KEEPALIVE_INTERVAL_SECONDS = _settings.KEEPALIVE_INTERVAL
 
-ANTI_TRUNCATION_TRANSPORT_TOOL_NAME = (
-    _settings.ANTI_TRUNCATION_TRANSPORT_TOOL_NAME
-    if _settings.ANTI_TRUNCATION_TRANSPORT_TOOL_NAME is not None
-    else (_settings.TRANSPORT_TOOL_NAME or "")
+ANTI_TRUNCATION_TRANSPORT_TOOL_NAME = _alias(
+    _settings.ANTI_TRUNCATION_TRANSPORT_TOOL_NAME, _settings.TRANSPORT_TOOL_NAME, ""
 ).strip()
-ANTI_TRUNCATION_MEOW_COMPAT = bool(
-    _settings.ANTI_TRUNCATION_MEOW_COMPAT
-    if _settings.ANTI_TRUNCATION_MEOW_COMPAT is not None
-    else (_settings.MEOW_COMPAT or False)
-)
-ANTI_TRUNCATION_TAG_STOP = bool(
-    _settings.ANTI_TRUNCATION_TAG_STOP
-    if _settings.ANTI_TRUNCATION_TAG_STOP is not None
-    else (_settings.TAG_STOP or False)
-)
-ANTI_TRUNCATION_STOP_TAG = (
-    _settings.ANTI_TRUNCATION_STOP_TAG
-    if _settings.ANTI_TRUNCATION_STOP_TAG is not None
-    else (_settings.STOP_TAG or "tucao")
-).strip() or "tucao"
-_raw_stop_count = (
-    _settings.ANTI_TRUNCATION_STOP_COUNT
-    if _settings.ANTI_TRUNCATION_STOP_COUNT is not None
-    else _settings.STOP_COUNT
-)
+ANTI_TRUNCATION_MEOW_COMPAT = bool(_alias(
+    _settings.ANTI_TRUNCATION_MEOW_COMPAT, _settings.MEOW_COMPAT, False))
+ANTI_TRUNCATION_TAG_STOP = bool(_alias(
+    _settings.ANTI_TRUNCATION_TAG_STOP, _settings.TAG_STOP, False))
+ANTI_TRUNCATION_STOP_TAG = _alias(
+    _settings.ANTI_TRUNCATION_STOP_TAG, _settings.STOP_TAG, "tucao").strip() or "tucao"
+_raw_stop_count = _alias(_settings.ANTI_TRUNCATION_STOP_COUNT, _settings.STOP_COUNT)
 ANTI_TRUNCATION_STOP_COUNT = _raw_stop_count if isinstance(_raw_stop_count, int) and 1 <= _raw_stop_count <= 1000 else 2
-ANTI_TRUNCATION_STOP_EXEMPT_TAG = (
-    _settings.ANTI_TRUNCATION_STOP_EXEMPT_TAG
-    if _settings.ANTI_TRUNCATION_STOP_EXEMPT_TAG is not None
-    else (_settings.STOP_EXEMPT_TAG or "")
-).strip()
-_raw_stop_wait = (
-    _settings.ANTI_TRUNCATION_STOP_USAGE_WAIT
-    if _settings.ANTI_TRUNCATION_STOP_USAGE_WAIT is not None
-    else (_settings.STOP_USAGE_WAIT or "immediate")
-).strip()
+ANTI_TRUNCATION_STOP_EXEMPT_TAG = _alias(
+    _settings.ANTI_TRUNCATION_STOP_EXEMPT_TAG, _settings.STOP_EXEMPT_TAG, "").strip()
+_raw_stop_wait = _alias(
+    _settings.ANTI_TRUNCATION_STOP_USAGE_WAIT, _settings.STOP_USAGE_WAIT, "immediate").strip()
 ANTI_TRUNCATION_STOP_USAGE_WAIT = _raw_stop_wait if _raw_stop_wait in ("immediate", "250ms", "natural") else "immediate"
 
 GOOGLE_COOKIE = _settings.GOOGLE_COOKIE
@@ -187,6 +174,9 @@ DEFAULT_SETTINGS = {
     "anti_truncation_stop_count": ANTI_TRUNCATION_STOP_COUNT,
     "anti_truncation_stop_exempt_tag": ANTI_TRUNCATION_STOP_EXEMPT_TAG,
     "anti_truncation_stop_usage_wait": ANTI_TRUNCATION_STOP_USAGE_WAIT,
+    # 小猫工具协议套壳（代理侧主动包装普通请求为 context + soliumbra_reply）
+    "meow_wrap_enabled": False,
+    "meow_wrap_custom_persona": "",
     # 思考
     "thinking_g3_level": "",              # 空=按模型各自默认(3.6-flash=medium/pro=high/flash-lite=minimal/4-neon·4-hydrogen=high)；也可强制 minimal|low|medium|high|xhigh（xhigh 仅 4 Neon/Hydrogen，其余模型就近压到 high）
     # 生图
@@ -406,6 +396,8 @@ PER_MODEL_KEYS = [
     "anti_truncation_stop_count",
     "anti_truncation_stop_exempt_tag",
     "anti_truncation_stop_usage_wait",
+    "meow_wrap_enabled",
+    "meow_wrap_custom_persona",
     "native_thinking_mode",
     "thinking_g3_level",
     "image_size",
@@ -439,8 +431,6 @@ PER_MODEL_KEYS = [
 # 业务语义（钳位范围、缓存、开关组合）留在使用方。AppSettings（pydantic）
 # 已有的声明式清单不迁移。
 # 布尔口径统一为 1/true/yes/on（大小写与首尾空白不敏感）。
-
-import os
 
 
 def env_raw(name: str) -> str:

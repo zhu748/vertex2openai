@@ -16,7 +16,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterator, List
 
 import config as app_config
 import model_capabilities as mc
-from anti_truncation import TextTransport, buffered_sse, supports_argument_stream
+from anti_truncation import TextTransport, supports_argument_stream
 from anti_truncation_tag_stop import STOP_USAGE_WAIT_SECONDS
 from express_endpoint import available_express_model_path, is_location_pin_failure
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -103,6 +103,7 @@ from upstreams.express_response import (  # noqa: F401
     responses_sdk_source,
     iter_giant_chunk_payload,
 )
+from upstreams.request_preparation import buffered_delivery
 from usage import make_usage_chunk, map_usage, merge_usage_metadata, usage_snapshot_unchanged, wants_usage
 
 
@@ -324,29 +325,20 @@ async def _fake_stream_response_frames(
     raw_gemini_response = None
     # 巨帧标记：发射完成后据此触发针对性 GC（见下）。
     _giant = _response_has_giant_content(openai_response_dict)
-    select_order = request_obj._select_buffered_order
     # Only a small, complete Claude tool turn needs its one authoritative delta.
     # Standard OpenAI fake streaming and giant/media frame pacing stay unchanged.
-    if select_order is not None and select_order(openai_response_dict):
-        frames = buffered_sse(openai_response_dict).body_iterator
-    else:
-        frames = chunk_openai_response_dict_for_sse(openai_response_dict=openai_response_dict)
-    async for chunk_sse in frames:
-        # Canonical JSON object frames cannot be a DONE token. Avoid stripping
-        # (and copying) large frames; retain legacy matching for other spellings/types.
-        if (not (type(chunk_sse) is str and chunk_sse.startswith("data: {"))
-                and chunk_sse.strip() == DONE_FRAME.strip()):
-            if wants_usage(request_obj):
-                yield make_usage_chunk(
-                    openai_response_dict["id"],
-                    request_obj.model,
-                    openai_response_dict.get("usage", {}),
-                    created=openai_response_dict["created"],
-                )
-            note_accepted_destination(request_obj, destination)
-            publish_completed_origins(request_obj._signature_output_prefix, openai_response_dict["choices"],
-                                      stage_origin=request_obj._stage_signature_origin,
-                                      destination=destination)
+    def _publish_done() -> None:
+        note_accepted_destination(request_obj, destination)
+        publish_completed_origins(request_obj._signature_output_prefix, openai_response_dict["choices"],
+                                  stage_origin=request_obj._stage_signature_origin,
+                                  destination=destination)
+
+    async for chunk_sse in buffered_delivery(
+        openai_response_dict,
+        request_obj,
+        chunk_sse=chunk_openai_response_dict_for_sse,
+        on_done=_publish_done,
+    ):
         yield chunk_sse
     # 发射完毕先断开本帧对 25MB+ content 的最后一处本地引用（走引用
     # 计数即时释放主体），再触发 GC 回收引用环。
@@ -611,6 +603,101 @@ class _AttemptFrameState:
     has_yielded: bool = False
 
 
+@dataclass
+class _RetryWindowState:
+    """退避窗口共享的保活时钟与断连标记（跨窗口保留下一次心跳时间）。"""
+
+    heartbeat_due: float = 0.0
+    disconnected: bool = False
+
+
+async def _wait_retry_window(
+    request: Any,
+    delay: float,
+    state: _RetryWindowState,
+    *,
+    heartbeat_interval: float,
+    use_wait_for_retry: bool = False,
+) -> AsyncIterator[str]:
+    """在一个退避窗口内等待并发送心跳；客户端断连时置 ``state.disconnected`` 并停止。"""
+    deadline = time.monotonic() + delay
+    if use_wait_for_retry and await _request_disconnected(request):
+        state.disconnected = True
+        return
+    while (remaining := deadline - time.monotonic()) > 0 and not retry_expedited():
+        if use_wait_for_retry:
+            if not await wait_for_retry(request, min(3.0, remaining)):
+                state.disconnected = True
+                return
+            if time.monotonic() < deadline and not retry_expedited():
+                yield HEARTBEAT_FRAME
+        else:
+            await asyncio.sleep(min(0.5, remaining))
+            if await _request_disconnected(request):
+                state.disconnected = True
+                return
+            if heartbeat_interval > 0 and time.monotonic() >= state.heartbeat_due and not retry_expedited():
+                yield HEARTBEAT_FRAME
+                state.heartbeat_due = time.monotonic() + heartbeat_interval
+
+
+class _AttemptChunkTrace:
+    """单次尝试的诊断分片摘要与在途工具增量计数（_emit_attempt_frames 辅助）。"""
+
+    def __init__(self, gen_config_dict: dict, text_transport: Optional[TextTransport]) -> None:
+        self.trace = current_trace.get()
+        self.capture = self.trace is not None and app_state.get_setting("request_diagnostics", True)
+        self.declared_names: frozenset[str] = frozenset()
+        self.transport_name: str | None = None
+        self.transport_streaming = False
+        self.pending_calls = 0
+        if self.capture:
+            self.declared_names = frozenset(
+                declaration["name"] for tool in gen_config_dict.get("tools") or ()
+                for declaration in tool.get("function_declarations") or ()
+                if declaration.get("name")
+            )
+            self.transport_name = text_transport.tool_name if text_transport else None
+            self.transport_streaming = bool(text_transport and text_transport.native_stream)
+            self.trace.pending_upstream_tools(0)
+
+    def note_chunk(self, chunk: Any, active_calls: Any) -> tuple[str, ...]:
+        kinds: tuple[str, ...] = ()
+        if self.capture:
+            kinds, names, finishes = sdk_fragment_summary(
+                chunk, self.declared_names, transport_name=self.transport_name,
+                transport_streaming=self.transport_streaming,
+                active_calls=active_calls,
+            )
+            self.trace.upstream_chunk(kinds=kinds, tool_names=names, finish_reasons=finishes)
+        elif self.trace is not None:
+            self.trace.upstream_chunk()
+        return kinds
+
+    def note_pending_tools(self, tool_assembler: Any) -> None:
+        if self.capture and (remaining := sum(map(len, tool_assembler.active.values()))) != self.pending_calls:
+            self.pending_calls = remaining
+            self.trace.pending_upstream_tools(remaining)
+
+
+def _require_attempt_output(
+    meters: _StreamMeters, prefills: Optional["ChoicePrefills"], reasons: str,
+) -> None:
+    # 结束标记或签名单独到达也会设置 has_yielded，但它们不是回复内容。
+    # 安全拦截允许空正文；只有思考的合法响应保留，同时明确提示诊断。
+    if (meters.has_any_output() or (prefills and prefills.received_text())
+            or "content_filter" in meters.finish_reasons):
+        return
+    hint = (
+        "请降低思考档位或提高输出 token 上限。"
+        if "length" in meters.finish_reasons
+        else "请检查上游响应与生成参数。"
+    )
+    raise IncompleteResponseError(
+        f"上游流式响应没有正文、思考或工具调用（结束原因：{reasons}）。{hint}"
+    )
+
+
 
 
 @dataclass(kw_only=True)
@@ -778,7 +865,7 @@ class SDKGeneration:
         started = time.monotonic()
         retries = _SDKRetries(self)
         interval = app_state.get_setting("fake_streaming_interval", app_config.FAKE_STREAMING_INTERVAL_SECONDS)
-        heartbeat_due = 0.0
+        window_state = _RetryWindowState()
         route = _SDKAttempt(self.signature_replay)
         try:
             while True:
@@ -788,9 +875,9 @@ class SDKGeneration:
                     await retries.start()
                     async with self._background_call(route) as task:
                         while not task.done():
-                            if interval > 0 and time.monotonic() >= heartbeat_due:
+                            if interval > 0 and time.monotonic() >= window_state.heartbeat_due:
                                 yield HEARTBEAT_FRAME
-                                heartbeat_due = time.monotonic() + interval
+                                window_state.heartbeat_due = time.monotonic() + interval
                             await asyncio.wait({task}, timeout=0.5)
                             if await _request_disconnected(self.fastapi_request):
                                 return
@@ -802,14 +889,13 @@ class SDKGeneration:
                         raise
                     if retries.delay is None:
                         continue
-                    deadline = time.monotonic() + retries.delay
-                    while (remaining := deadline - time.monotonic()) > 0 and not retry_expedited():
-                        await asyncio.sleep(min(0.5, remaining))
-                        if await _request_disconnected(self.fastapi_request):
-                            return
-                        if interval > 0 and time.monotonic() >= heartbeat_due and not retry_expedited():
-                            yield HEARTBEAT_FRAME
-                            heartbeat_due = time.monotonic() + interval
+                    async for frame in _wait_retry_window(
+                        self.fastapi_request, retries.delay, window_state,
+                        heartbeat_interval=interval,
+                    ):
+                        yield frame
+                    if window_state.disconnected:
+                        return
 
             if response is None:
                 raise ValueError("上游未返回任何响应（重试已耗尽）。")
@@ -881,14 +967,14 @@ class SDKGeneration:
                         raise
                     if retries.delay is None:
                         continue
-                    retry_at = time.monotonic() + retries.delay
-                    if await _request_disconnected(self.fastapi_request):
+                    window_state = _RetryWindowState()
+                    async for frame in _wait_retry_window(
+                        self.fastapi_request, retries.delay, window_state,
+                        heartbeat_interval=0.0, use_wait_for_retry=True,
+                    ):
+                        yield frame
+                    if window_state.disconnected:
                         return
-                    while (remaining := retry_at - time.monotonic()) > 0 and not retry_expedited():
-                        if not await wait_for_retry(self.fastapi_request, min(3.0, remaining)):
-                            return
-                        if time.monotonic() < retry_at and not retry_expedited():
-                            yield HEARTBEAT_FRAME
         except asyncio.CancelledError:
             log.info(f"[取消归因] {await _cancel_attribution(self.fastapi_request)}，真流式请求已终止。")
             raise
@@ -921,7 +1007,8 @@ class SDKGeneration:
                         tail_chunk = await anext(source_iter)
                 except (StopAsyncIteration, TimeoutError):
                     break
-                except Exception:
+                except Exception as exc:
+                    log.debug(f"[标签截停] 读取最终用量尾包异常（不影响截停收尾）：{type(exc).__name__}: {exc}")
                     break
                 tag_stop.observe_sdk_frame(tail_chunk)
                 if tag_stop.usage_wait == "250ms" and tag_stop.has_final_sdk_usage():
@@ -963,24 +1050,8 @@ class SDKGeneration:
     ) -> AsyncIterator[str]:
         """Stream one attempt. Only the caller decides whether it is safe to retry."""
         st = self._new_frame_state()
-        meters, text_decoder, tool_assembler = st.meters, st.text_decoder, st.tool_assembler
-        trace = current_trace.get()
-        capture_fragments = trace is not None and app_state.get_setting("request_diagnostics", True)
-        pending_calls = 0
-        if capture_fragments:
-            declared_names = frozenset(
-                declaration["name"] for tool in self.gen_config_dict.get("tools") or ()
-                for declaration in tool.get("function_declarations") or ()
-                if declaration.get("name")
-            )
-            transport_name = self.text_transport.tool_name if self.text_transport else None
-            transport_streaming = bool(self.text_transport and self.text_transport.native_stream)
-            trace.pending_upstream_tools(0)
-
-        def can_discard_on_cap(index: int) -> bool:
-            # A converted call disqualifies this choice even if it was held
-            # in pending metadata. Do not borrow text from another choice.
-            return index in st.model_text_choices and not st.tool_indexer.has_tool_calls(index)
+        meters, text_decoder = st.meters, st.text_decoder
+        diag = _AttemptChunkTrace(self.gen_config_dict, self.text_transport)
 
         # 按 choice index 追踪首帧：OpenAI 官方帧序的首个 delta
         # 携带 role:"assistant"（Cookie 通道同口径；旧实现缺失，
@@ -991,56 +1062,25 @@ class SDKGeneration:
         async for chunk_item_call in first_reply.iterate(
             source_iter, sdk_has_reply
         ):
-            kinds = ()
-            if capture_fragments:
-                kinds, names, finishes = sdk_fragment_summary(
-                    chunk_item_call, declared_names, transport_name=transport_name,
-                    transport_streaming=transport_streaming,
-                    active_calls=tool_assembler.active if tool_assembler else None,
-                )
-                trace.upstream_chunk(kinds=kinds, tool_names=names, finish_reasons=finishes)
-            elif trace:
-                trace.upstream_chunk()
+            kinds = diag.note_chunk(
+                chunk_item_call, st.tool_assembler.active if st.tool_assembler else None,
+            )
             meters.received_chunks += 1
             if meters.received_chunks == 1:
-                # 归因到当前出口的尝试起点：多出口切换后
-                # attempt_started_at() 会重置，不把已失败出口
-                # 的等待时间累加进来（外层 attempt_started 只随
-                # 换 key 重试重置，口径是整次尝试总耗时）。
-                elapsed = time.monotonic() - (
-                    attempt_started_at() or attempt_started
-                )
+                # 归因到当前出口的尝试起点：多出口切换后 attempt_started_at() 会重置。
+                elapsed = time.monotonic() - (attempt_started_at() or attempt_started)
                 kind_summary = f"，类型 {' / '.join(kinds)}" if kinds else ""
                 log.info(f"📥 [首个上游分片] {self.request_obj.model}：第 {attempt + 1} 次尝试等待 "
                          f"{elapsed:.1f} 秒收到分片{kind_summary}。")
             if not has_tag_stop and getattr(chunk_item_call, "usage_metadata", None):
                 meters.note_usage(chunk_item_call.usage_metadata)
 
+            chunk_item_call, tag_cutoff = self._restore_attempt_chunk(chunk_item_call, st, has_tag_stop)
+            if st.tool_assembler and not tag_cutoff:
+                diag.note_pending_tools(st.tool_assembler)
+
             # 支持 n>1：按候选序号逐个输出
-            require_unblocked_response(chunk_item_call)
-            chunk_item_call = meters.check_candidates(chunk_item_call)
-            if text_decoder:
-                chunk_item_call = text_decoder.restore_sdk(
-                    chunk_item_call, allow_public_partial=tool_assembler is not None
-                )
-                if has_tag_stop and getattr(chunk_item_call, "usage_metadata", None):
-                    meters.note_usage(chunk_item_call.usage_metadata)
-            tag_cutoff = bool(text_decoder and text_decoder.stopped_by_tag)
-            if tag_cutoff:
-                meters.mark_tag_stop()
-                if tool_assembler:
-                    tool_assembler.active.clear()
-                    tool_assembler.queues.clear()
-            elif tool_assembler:
-                chunk_item_call = tool_assembler.restore_sdk(
-                    chunk_item_call, can_discard_on_cap=can_discard_on_cap, _lend_unchanged=True)
-                if capture_fragments and (remaining := sum(map(len, tool_assembler.active.values()))) != pending_calls:
-                    pending_calls = remaining
-                    trace.pending_upstream_tools(pending_calls)
-            num_candidates = len(
-                getattr(chunk_item_call, "candidates", None) or []
-            )
-            for ci in range(num_candidates):
+            for ci in range(len(getattr(chunk_item_call, "candidates", None) or [])):
                 for frame in self._emit_candidate_frames(
                     st, chunk_item_call, ci, attempt=attempt, attempt_started=attempt_started,
                     first_reply=first_reply,
@@ -1052,6 +1092,35 @@ class SDKGeneration:
 
         for frame in self._finish_attempt_frames(st, route, stream_started):
             yield frame
+
+    def _restore_attempt_chunk(
+        self, chunk_item_call: Any, st: _AttemptFrameState, has_tag_stop: bool,
+    ) -> tuple[Any, bool]:
+        """对单个 SDK chunk 做拦截校验、传输/流式工具还原与用量累计，返回 (chunk, tag_cutoff)。"""
+        meters, text_decoder, tool_assembler = st.meters, st.text_decoder, st.tool_assembler
+        require_unblocked_response(chunk_item_call)
+        chunk_item_call = meters.check_candidates(chunk_item_call)
+        if text_decoder:
+            chunk_item_call = text_decoder.restore_sdk(
+                chunk_item_call, allow_public_partial=tool_assembler is not None
+            )
+            if has_tag_stop and getattr(chunk_item_call, "usage_metadata", None):
+                meters.note_usage(chunk_item_call.usage_metadata)
+        tag_cutoff = bool(text_decoder and text_decoder.stopped_by_tag)
+        if tag_cutoff:
+            meters.mark_tag_stop()
+            if tool_assembler:
+                tool_assembler.active.clear()
+                tool_assembler.queues.clear()
+        elif tool_assembler:
+            def can_discard_on_cap(index: int) -> bool:
+                # A converted call disqualifies this choice even if it was held
+                # in pending metadata. Do not borrow text from another choice.
+                return index in st.model_text_choices and not st.tool_indexer.has_tool_calls(index)
+
+            chunk_item_call = tool_assembler.restore_sdk(
+                chunk_item_call, can_discard_on_cap=can_discard_on_cap, _lend_unchanged=True)
+        return chunk_item_call, tag_cutoff
 
     def _finish_attempt_frames(
         self, st: _AttemptFrameState, route: _SDKAttempt, stream_started: float,
@@ -1082,21 +1151,7 @@ class SDKGeneration:
             f"正文 {meters.content_chars} 字符，思考 {meters.reasoning_chars} 字符，"
             f"工具增量 {meters.tool_deltas}，结束原因={reasons}。"
         )
-        # 结束标记或签名单独到达也会设置 has_yielded，但它们不是回复内容。
-        # 安全拦截允许空正文；只有思考的合法响应保留，同时明确提示诊断。
-        if not (
-            meters.has_any_output()
-            or (prefills and prefills.received_text())
-            or "content_filter" in meters.finish_reasons
-        ):
-            hint = (
-                "请降低思考档位或提高输出 token 上限。"
-                if "length" in meters.finish_reasons
-                else "请检查上游响应与生成参数。"
-            )
-            raise IncompleteResponseError(
-                f"上游流式响应没有正文、思考或工具调用（结束原因：{reasons}）。{hint}"
-            )
+        _require_attempt_output(meters, prefills, reasons)
         if meters.reasoning_chars and not (
             meters.content_chars or meters.tool_deltas
         ):
@@ -1105,6 +1160,21 @@ class SDKGeneration:
                 f"结束原因={reasons}；请检查思考档位和输出 token 上限。"
             )
         stats.add_tokens(meters.final_p_tk, meters.final_c_tk)
+        yield from self._emit_attempt_terminal_chunks(st, text_decoder)
+
+        note_accepted_destination(self.request_obj, route.destination)
+        publish_stream_origins(st.tool_indexer.signature_origins, stage_origin=self.request_obj._stage_signature_origin,
+                               destination=route.destination)
+        yield "data: [DONE]\n\n"
+        log.info(
+            f"✅ [Express] {self.request_obj.model} | 流式传输顺利完毕 | 耗时 {time.monotonic() - stream_started:.1f}s"
+        )
+
+    def _emit_attempt_terminal_chunks(
+        self, st: _AttemptFrameState, text_decoder: Any,
+    ) -> Iterator[str]:
+        """发出收尾的暂存元数据、延迟 finish 帧与可选 usage 尾块。"""
+        meters = st.meters
         # A content-filter terminal may leave signed metadata buffered. Preserve
         # its original position before deferred finish events even without text.
         for metadata in st.pending_metadata.drain():
@@ -1128,14 +1198,6 @@ class SDKGeneration:
                 },
                 created=self.stream_created,
             )
-
-        note_accepted_destination(self.request_obj, route.destination)
-        publish_stream_origins(st.tool_indexer.signature_origins, stage_origin=self.request_obj._stage_signature_origin,
-                               destination=route.destination)
-        yield "data: [DONE]\n\n"
-        log.info(
-            f"✅ [Express] {self.request_obj.model} | 流式传输顺利完毕 | 耗时 {time.monotonic() - stream_started:.1f}s"
-        )
 
     def _emit_candidate_frames(
         self, st: "_AttemptFrameState", chunk_item_call: Any, ci: int, *, attempt: int,

@@ -58,6 +58,7 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
 | `app/thought_signatures.py`、`app/signature_store.py`、`app/signature_origin.py` | 思考签名编码与回放；有界 TTL/LRU 保存来源摘要及拓扑，冲突不选择最后写入者 |
 | `app/tool_history.py`、`app/parallel_result_order.py` | 两条转译通道共用的工具历史遍历、调用 ID 关联与并行结果排序 |
 | `app/prefill.py` | 消息注入、预填充兼容、标签守卫与输出去重 |
+| `app/meow_wrapper.py` | 小猫工具协议套壳：把 Chat 与 Responses 请求（含/不含函数工具）改写为「顶部 SoliUmbra 身份锁 `systemInstruction` + 固定 1 轮扩写纯人设 `context` 序幕 + `<preset_system_instructions>` 下位包裹 + 原生历史/真实签名直通 + 末尾猫神锚点与单字段 `soliumbra_reply(game_content)`」四层格式，直接使用原生思维链并锁猫神口吻；只允许双通道适配器、共享请求准备与控制台预览调用 |
 | `app/upstreams/express_pipeline.py` | SDK 调用与重试编排；`SDKGeneration` 管理单次请求、流式与非流式交付 |
 | `app/retry_policy.py`、`app/streaming.py` | 重试配置、可重试性、等待、断连检查和流式心跳 |
 | `app/tool_stream.py` | Express（官方 SDK）工具参数分片的有界合并；保留调用 ID、签名及 Part 顺序，完整校验后交付。Cookie 私有接口实测不返回分片，完整调用直接解析 |
@@ -89,6 +90,69 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
 | 传输与代理 | `app/sdk_stream.py` / `app/sdk_sse.py` / `app/sdk_provider_envelope.py` SDK 读取物理 HTTPX 响应的所有权、SSE 行与 provider 状态保留；`app/curl_transport.py` curl_cffi 响应头到达前的取消所有权；`app/http_options.py` 出站 HTTP 客户端选项；`app/express_fingerprint.py` Express 客户端标签与兼容覆盖；`app/express_key_manager.py` Express Key 池与轮询；`app/cookie_auth.py` / `app/cookie_refresh.py` Cookie 认证头计算 / 短期令牌续期；`app/proxy_tls.py` HTTPS 代理的 TLS 信任；`app/stream_cleanup.py` 异步传输关闭的取消安全所有权；`app/wire_size.py` 序列化字节计量 |
 | 状态与观测 | `app/metrics_store.py` 持久化控制台指标；`app/failed_request_bodies.py` 可选的失败请求体本地副本；`app/image_client_pool.py` / `app/image_delivery.py` / `app/image_history.py` 图片下载租约 / 落盘交付 / 历史中的图片 Markdown 还原 |
 
+## Domain Taxonomy（D1–D13）
+
+`app/**/*.py` 共 142 个文件：`app/__init__.py` 由门禁单独约束（不得导入应用模块），
+其余 141 个模块（含 `proxies` / `routes` / `upstreams` 三个包入口）按职责归入 D1–D12；
+控制台 20 个静态 JS 归入 D13。域内模块的依赖方向由 `scripts/check_architecture.py` 的
+`LEAF_BOUNDARIES` / `ADAPTER_ONLY` 约束；本表只做归属索引，不改变物理目录。
+
+| 编号 | 域 | 职责与边界 | Python 模块（数量） | 前端 JS |
+| --- | --- | --- | --- | --- |
+| D1 | 入口与生命周期 | ASGI 组装、中间件、启动/关闭、请求体边界、保活与控制台资源版本 | `main`、`middleware`、`lifecycle`、`request_connection`、`request_ingress`、`keepalive`、`console_assets`（7） | — |
+| D2 | 鉴权、安全与错误边界 | API Key / 控制台会话、状态加密、各协议错误形状与共享错误映射 | `auth`、`console_auth`、`state_crypto`、`request_errors`、`protocol_errors`、`upstream_errors`（6） | — |
+| D3 | HTTP 路由与接口 | 各协议与控制台 HTTP 端点；只做公开协议解析、鉴权与交付，不含转换规则 | `routes` 及 13 个 `routes.*`（14） | — |
+| D4 | 配置、状态与凭证 | 已提交设置、落盘事务、mixin、Express/Cookie 凭证与 Key 池、设置校验 | `config`、`runtime_state`、`state_channel_mode`、`state_credentials`、`state_settings`、`credential_config`、`credential_manager`、`credential_repository`、`express_endpoint`、`express_fingerprint`、`express_key_manager`、`express_key_probe`、`cookie_auth`、`cookie_probe`、`cookie_refresh`、`settings_validation`（16） | — |
+| D5 | 模型目录、能力与设置 | 模型清单、能力档案、别名/覆盖、目录分页与可达性、每模型设置查找 | `model_loader`、`model_catalog`、`model_capabilities`、`capability_overrides`、`model_resource`、`catalog_availability`、`catalog_pagination`、`translated_catalog`、`models`、`channel_capabilities`、`model_settings`（11） | — |
+| D6 | 请求校验与准备 | 两通道共用的消息/工具/JSON Schema 校验、生成参数映射、预填充、消息与图片处理、用量映射 | `request_validation`、`schema_validation`、`response_validation`、`generation_config`、`prefill`、`message_processing`、`image_processing`、`media_tasks`、`usage`（9） | — |
+| D7 | 协议转换与原生投影 | Anthropic/Responses 转换、ProtoJSON、原生 SSE/思考/视图、安全评分、回放事件、有界 JSON 编码 | `claude_protocol`、`responses_protocol`、`protojson`、`native_thinking`、`native_sse`、`native_sdk_view`、`native_signature_fallback`、`ordinary_history`、`safety_ratings`、`replay_event`、`json_stream`、`json_encoding`（12） | — |
+| D8 | 签名与工具历史 | 思考签名编解码/来源/存储/回放/目标、Claude 投影兜底、工具历史与参数校验、并行结果排序 | `thought_signatures`、`signature_store`、`signature_origin`、`signature_destination`、`signature_replay`、`claude_signature_projection`、`tool_history`、`tool_policy`、`tool_arguments`、`tool_stream`、`parallel_result_order`（11） | — |
+| D9 | 上游编排 | Express SDK 与 Cookie 双通道编排、共享请求准备、原生透传/目录、响应转换与交付 | `upstreams` 及 15 个 `upstreams.*`（16） | — |
+| D10 | 生成交付、续传与抗截断 | 通道调度与准入、缓冲续传、首回复、重试策略、流式心跳、抗截断/小猫套壳、生成预算 | `channel_dispatch`、`streaming`、`resumable`、`admission`、`first_reply`、`retry_policy`、`stream_cleanup`、`generation_policy`、`anti_truncation`、`anti_truncation_rules`、`anti_truncation_soliumbra`、`anti_truncation_tag_stop`、`meow_wrapper`（13） | — |
+| D11 | 传输、代理与连接 | HTTP 选项/读取、curl 与 SDK 传输所有权、客户端/图片池、TLS、代理配置/池/解析/导入 | `http_io`、`http_options`、`curl_transport`、`client_pool`、`image_client_pool`、`impersonate`、`sdk_stream`、`sdk_sse`、`sdk_provider_envelope`、`wire_size`、`proxy_config`、`proxy_failover`、`proxy_import`、`proxy_pool`、`proxy_resolver`、`proxy_tls`、`proxies`、`proxies.protocols`（18） | — |
+| D12 | 观测、日志与诊断 | 日志脱敏/stdout、日志流、请求追踪、持久化指标、失败请求体、历史与图片交付 | `logger`、`log_stream`、`request_tracking`、`metrics_store`、`failed_request_bodies`、`console_history`、`image_history`、`image_delivery`（8） | — |
+| D13 | 控制台前端 | 无构建的本地 classic scripts（`defer`）；模板中的 script 标签是加载顺序的唯一清单 | — | 20 个 `app/static/*.js`（分组见下表） |
+
+### D13 前端 JS 分组（20 个）
+
+| 分组 | JS | 职责 |
+| --- | --- | --- |
+| 基础与启动（3） | `dashboard.js`、`console-bootstrap.js`、`login.js` | 共用 DOM/API 辅助与通道模式、启动绑定与可选编辑器恢复、独立登录页 |
+| 模型与参数（2） | `console-models.js`、`console-forms.js` | 模型选择/能力摘要/模型级草稿保存、专项设置表单校验与保存 |
+| 概览与监控（6） | `app.js`、`console-overview.js`、`request-monitor.js`、`console-polling.js`、`console-logs.js`、`console-records.js` | 页签/主题/概览与实时脉搏、近期诊断、请求监控、轮询状态、SSE 日志与持久化记录 |
+| 通道与代理（4） | `channel-config.js`、`credential-list.js`、`proxy-editor.js`、`proxy-pool.js` | Cookie 账号与回退、Express 凭证共享列表骨架、代理编辑弹窗、代理池 |
+| 实验台与主题（5） | `console-lab.js`、`console-audio.js`、`theme-fx.js`、`theme-icons.js`、`theme-scene-data.js` | 连通实测实验台、界面音效、主题注册/切换特效、离线图标与场景数据 |
+
+### 命名约定
+
+- **Express / SDK / Cookie / Native**：`express_*` 指官方 SDK（`google-genai`）通道
+  （`express_sdk`、`express_pipeline`、`express_response`、`express_key_manager`、
+  `express_endpoint`、`express_fingerprint`），不是 Web 框架 Express；`cookie_*` 指
+  Cookie（`web_proxy`）通道；`sdk_*`（`sdk_stream`、`sdk_sse`、`sdk_provider_envelope`）
+  指读取 SDK 响应/SSE 的传输层；`native_*` 指 Gemini 原生接口（透传、SSE、思考与 SDK 视图）。
+- **`signature_*` 与 `thought_signatures`**：`thought_signatures` 负责签名编解码与回放；
+  `signature_origin` 记录来源槽位与绑定；`signature_store` 是有界 TTL/LRU 存储；
+  `signature_destination` 分类实际尝试目标；`signature_replay` 保存每请求的 SDK 回放位置；
+  `claude_signature_projection` 是 Claude 工具轮次隐藏思考的兜底投影。
+- **`credential_*` 与 `state_*`**：`credential_config` 负责环境凭证导入与混合账号选择；
+  `credential_manager` 管理 Cookie 与项目绑定及健康隔离；`credential_repository` 归一化、
+  版本比较并写入 `AppState`；`state_channel_mode` / `state_credentials` / `state_settings`
+  是 `AppState` 的方法组 mixin，宿主仍是 `runtime_state.AppState`。
+- **`state_crypto`**：`web_state.json` 的可选静态加密（`STATE_ENCRYPTION_KEY` 启用；
+  Fernet = AES-128-CBC + HMAC-SHA256，PBKDF2-HMAC-SHA256 派生密钥；密文信封缺密钥或
+  密钥错误时拒绝启动，明文文件在设置密钥后下次保存自动升级）。
+- **`request_*` / `response_*` / `tool_*`**：`request_errors`、`request_ingress`、
+  `request_connection`、`request_tracking`、`request_validation` 分别负责入口错误形状、
+  框架解析前限制、断连广播、生命周期追踪与请求校验；`response_validation` 与
+  `tool_history` / `tool_arguments` / `tool_stream` / `tool_policy` 是两通道共用的
+  响应与工具规则。
+- **抗截断与小猫套壳**：`anti_truncation` 编排可选传输与解码，`anti_truncation_rules`
+  提供常量与规则，`anti_truncation_soliumbra` 处理小猫字段与 `think_nya`，
+  `anti_truncation_tag_stop` 处理标签截停；`meow_wrapper` 负责请求套壳与响应字段映射，
+  只允许白名单调用方（见 `ADAPTER_ONLY`）。
+- **模块私有名**：模块内部名字以下划线开头；跨模块引用的顶层名不带下划线，由
+  `scripts/check_architecture.py` 强制。
+
 ## 依赖方向与请求内状态
 
 解析、传输和响应转换模块不反向导入路由或上游编排器。Cookie 的 OpenAI 适配器、
@@ -110,8 +174,17 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
 `upstreams.express_pipeline.execute_gemini_call()`）；被模块外引用的顶层名不带下划线，
 `scripts/check_architecture.py` 对跨模块私有名引用报错。`call_upstream()` 由
 `channel_dispatch.py` 提供，Chat、Messages 和 Responses 路由分别负责公开协议与交付。
-`scripts/check_architecture.py` 禁止路由互相导入，静态检查入口鉴权、错误响应、凭证、模型设置、Cookie 传输、模型目录与日志投递模块的反向依赖（含函数内导入），
-并检查应用模块加载时的导入环；动态导入和运行时调用关系仍需人工复查。
+`scripts/check_architecture.py` 是静态门禁（不导入应用）：禁止路由互相导入；
+对 `LEAF_BOUNDARIES` 中的叶子模块（含 2026-12 锁定的 20 个零依赖叶子，统一以
+`LEAF_UPPER` 注册）禁止反向依赖适配器、通道编排、交付、状态与入口层（含函数内导入）；
+`ADAPTER_ONLY` 限制 `meow_wrapper` 只被 Express/Cookie 双通道适配器、共享请求准备
+（`upstreams.request_preparation`）与控制台预览（`routes.console_lab`）调用；跨模块
+私有名引用（绝对/相对 `from m import _x`、`m._x`、`getattr(m, "_x")` 字面量）报错；
+检查应用模块加载期导入环（`if TYPE_CHECKING:` 与 `if typing.TYPE_CHECKING:` 不计入）；
+校验边界表完整性（`LEAF_BOUNDARIES` key、`ADAPTERS`、`ADAPTER_ONLY` 调用方都必须存在）；
+`app/__init__.py` 不得导入应用模块；`main.py` 的 `include_router` 必须覆盖全部
+`routes/*.py`；静态 JS 与模板无孤儿、模板引用的静态资源必须存在。动态导入和运行时
+调用关系仍需人工复查。
 目录规则从 `model_catalog.py` 引入；`anti_truncation.py` 只负责可选传输与解码
 （目录函数的兼容导出已于 2026-12 删除，直接从 `model_catalog.py` / `model_capabilities.py` 取用）。
 模型清单与能力档案单向衔接：`model_loader.py` 导入 `model_capabilities.py` 失效缓存，
@@ -128,7 +201,7 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
 | --- | --- |
 | `dashboard.js` | 共用 DOM/API 辅助函数、页签、通道模式和 Express 凭证 |
 | `console-models.js` | 模型选择、能力摘要、全局/模型配置草稿与保存 |
-| `console-overview.js` | 概览统计与近期指标刷新，内部持有轮询状态 |
+| `console-overview.js` | 近 15 分钟近期诊断（`/api/recent-metrics` 成功率、首回复分位与错误数），暴露 `window.fetchRecentMetrics`；定时刷新由 `console-bootstrap.js` 驱动 |
 | `console-logs.js` | 有界 SSE 日志、过滤和滚动，暴露 `consoleLogs.onShow()` |
 | `channel-config.js` | Cookie 账号与回退策略 |
 | `proxy-editor.js` | 共用代理编辑器：草稿、测试、导入（经 `proxyEditorKit` 命名空间协作） |
@@ -141,7 +214,7 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
 | `theme-scene-data.js` | 静态主题场景、背景世界与 Hero SVG 模板数据 |
 | `console-lab.js` | 连通实测实验台、请求结构预览与凭证调用统计 |
 | `console-records.js` | 持久化调用记录列表、筛选、展开状态与清空 |
-| `app.js` | 页面导航、概览与实时脉搏渲染及周期刷新 |
+| `app.js` | 共用 DOM/API 与主题辅助、页签/URL 导航、概览统计（`fetchStats`，仅概览页签拉取）与实时脉搏/头像驱动（`fetchLive`）的周期刷新和失败重试 |
 | `login.js` | 独立登录页表单交互 |
 
 控制台继续使用本地 classic scripts 和 `defer`，无需运行时打包；模板中的 script 标签

@@ -29,7 +29,7 @@ from console_auth import (
     require_auth,
 )
 from console_assets import versioned_assets
-from streaming import SSE_NO_BUFFER_HEADERS
+from streaming import HEARTBEAT_FRAME, SSE_NO_BUFFER_HEADERS
 from logger import log, rt_logger, stats
 from request_tracking import console_request_actions, request_registry
 from runtime_state import app_state
@@ -84,10 +84,11 @@ _plain_http_warned = False
 
 
 def _request_is_https(request: Request) -> bool:
-    """动态判定请求是否经 TLS 抵达（反代场景看 x-forwarded-proto）。"""
+    """动态判定请求是否经 TLS 抵达（仅在可信反代部署下采信 x-forwarded-proto）。"""
     if request.url.scheme == "https":
         return True
-    return request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip() == "https"
+    return (proxy_headers_trusted()
+            and request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip() == "https")
 
 
 @router.post("/api/login")
@@ -129,11 +130,9 @@ async def login(body: LoginBody, request: Request):
             samesite="lax",
             max_age=SESSION_TTL_SECONDS,
             path="/",
-            # 反代后 request.url.scheme 可能是 http，这里同时看 x-forwarded-proto；
-            # FORCE_SECURE_COOKIE（SEC-P2-4）强制带 Secure，覆盖反代不传头的场景。
-            secure=(_FORCE_SECURE_COOKIE
-                    or request.url.scheme == "https"
-                    or request.headers.get("x-forwarded-proto", "") == "https"),
+            # 与明文 HTTP 告警共用 _request_is_https 口径（仅可信反代才采信
+            # x-forwarded-proto）；FORCE_SECURE_COOKIE（SEC-P2-4）强制带 Secure。
+            secure=_FORCE_SECURE_COOKIE or _request_is_https(request),
         )
         return resp
 
@@ -256,10 +255,9 @@ async def stream_logs_endpoint(request: Request, _auth: bool = Depends(require_a
         # 只能去 Docker 日志看完整版（2026-10-04 修复）。
         #
         # EventSource echoes the whole ID. Sequence numbers alone overlap after a restart.
-        yield f"id: {epoch}:{seq}\n"
-        for line in msg.splitlines() or [""]:
-            yield f"data: {line}\n"
-        yield "\n"
+        # 单条事件拼成一次 yield，避免每条日志产生 N+2 个独立 ASGI body 帧。
+        body = "".join(f"data: {line}\n" for line in (msg.splitlines() or [""]))
+        yield f"id: {epoch}:{seq}\n{body}\n"
 
     async def log_generator():
         q = logger.subscribe()
@@ -284,7 +282,7 @@ async def stream_logs_endpoint(request: Request, _auth: bool = Depends(require_a
                         yield chunk
                     last_id = seq
                 except TimeoutError:
-                    yield ": keep-alive heartbeat\n\n"
+                    yield HEARTBEAT_FRAME
         finally:
             logger.unsubscribe(q)
 

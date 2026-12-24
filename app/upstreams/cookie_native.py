@@ -74,9 +74,9 @@ from upstreams.cookie_candidate_metadata import check_grounding_references, merg
 from upstreams.cookie_native_parts import UserFunctionCallPart
 from upstreams.cookie_response import RawSampler
 from upstreams.cookie_transport import (
+    CookieBackoffPolicy,
     event_has_reply,
     cookie_generation_client_options,
-    cookie_retry_backoff_heartbeats,
     stream_events,
 )
 from upstreams.cookie_request import (
@@ -103,7 +103,7 @@ def _bridge_response_budget(model: str) -> int:
     """原生桥响应预算：图像模型按放宽后的 128MB，其余维持 64MB。"""
     try:
         is_image = bool(mc.get_profile(model)["is_image"])
-    except Exception:
+    except (KeyError, TypeError):
         is_image = False
     return IMAGE_RESPONSE_BYTES if is_image else MAX_RESPONSE_BYTES
 
@@ -868,6 +868,8 @@ async def _events_with_retry(fastapi_request: Request, record: dict, body: dict,
     client_kwargs = cookie_generation_client_options(ProxyChain(record))
 
     retry_max, backoff_sec, jitter_sec = get_retry_settings()
+    backoff = CookieBackoffPolicy(fastapi_request, retry_max, backoff_sec, jitter_sec,
+                                  log_tag="[Cookie 原生桥]")
     for attempt in range(retry_max + 1):
         if await fastapi_request.is_disconnected():
             raise _NativeClientDisconnected()
@@ -906,7 +908,7 @@ async def _events_with_retry(fastapi_request: Request, record: dict, body: dict,
                             getattr(data, "retry_after", None))
                     elif status in ("retryable_error", "fatal_error"):
                         hint = getattr(data, "retry_after", None)
-                        if (not committed and status == "retryable_error" and attempt < retry_max
+                        if (not committed and status == "retryable_error" and attempt < backoff.retry_max
                                 and advisory_fits(hint, fastapi_request, deadline=deadline)):
                             retry_now = data
                             break
@@ -927,10 +929,8 @@ async def _events_with_retry(fastapi_request: Request, record: dict, body: dict,
             # 退避等待期间吐心跳保活（原生 SSE 消费方转成空行）；
             # 同一 Cookie 身份重试，Retry-After 有约束力（口径见
             # cookie_transport._cookie_backoff_delay）。
-            async for _hb in cookie_retry_backoff_heartbeats(
-                fastapi_request,
-                retry_after=getattr(retry_now, "retry_after", None),
-                backoff_sec=backoff_sec, attempt=attempt, jitter_sec=jitter_sec,
+            async for _hb in backoff.heartbeats(
+                attempt, retry_after=getattr(retry_now, "retry_after", None),
                 error=str(retry_now), label="限流/拥堵", log_tag="[Cookie 原生桥]",
             ):
                 yield "heartbeat", None

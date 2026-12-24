@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from anti_truncation_rules import DEFAULT_STOP_COUNT, DEFAULT_STOP_TAG
+from anti_truncation_rules import DEFAULT_STOP_COUNT, DEFAULT_STOP_TAG, STOP_USAGE_WAIT_MODES
 
 STOP_USAGE_WAIT_SECONDS = 0.25
 
@@ -31,29 +31,26 @@ def _is_nonneg_int(value: Any) -> bool:
     return type(value) is int and value >= 0
 
 
+def _usage_val(usage: Any, camel: str, snake: str) -> Any:
+    if isinstance(usage, dict):
+        return usage.get(camel, usage.get(snake))
+    return getattr(usage, snake, None)
+
+
 def has_usage_totals(usage: Any) -> bool:
     """Check whether an SDK UsageMetadata or Cookie usage dict carries confirmed totals."""
     if usage is None:
         return False
-    if isinstance(usage, dict):
-        prompt = usage.get("promptTokenCount", usage.get("prompt_token_count"))
-        candidates = usage.get("candidatesTokenCount", usage.get("candidates_token_count"))
-        total = usage.get("totalTokenCount", usage.get("total_token_count"))
-    else:
-        prompt = getattr(usage, "prompt_token_count", None)
-        candidates = getattr(usage, "candidates_token_count", None)
-        total = getattr(usage, "total_token_count", None)
+    prompt = _usage_val(usage, "promptTokenCount", "prompt_token_count")
+    candidates = _usage_val(usage, "candidatesTokenCount", "candidates_token_count")
+    total = _usage_val(usage, "totalTokenCount", "total_token_count")
     return _is_nonneg_int(prompt) and (_is_nonneg_int(candidates) or _is_nonneg_int(total))
 
 
 def _has_candidates_count(usage: Any) -> bool:
-    if usage is None:
-        return False
-    if isinstance(usage, dict):
-        val = usage.get("candidatesTokenCount", usage.get("candidates_token_count"))
-    else:
-        val = getattr(usage, "candidates_token_count", None)
-    return _is_nonneg_int(val)
+    return usage is not None and _is_nonneg_int(
+        _usage_val(usage, "candidatesTokenCount", "candidates_token_count")
+    )
 
 
 def _merge_usage_dict(base: dict | None, incoming: dict | None) -> dict | None:
@@ -77,7 +74,7 @@ class TagStop:
         self.tag = tag
         self.count = count
         self.exempt_tag = exempt_tag
-        self.usage_wait = usage_wait if usage_wait in ("immediate", "250ms", "natural") else "immediate"
+        self.usage_wait = usage_wait if usage_wait in STOP_USAGE_WAIT_MODES else "immediate"
 
         self._opening = f"<{tag}>"
         self._closing = f"</{tag}>"

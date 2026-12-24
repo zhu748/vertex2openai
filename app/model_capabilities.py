@@ -305,108 +305,114 @@ def _apply_config_capability_override(profile: Dict[str, Any], name: str) -> Dic
     return updated
 
 
+def _image_profile(name: str) -> Dict[str, Any]:
+    """生图模型档案（name 已剥后缀并 lower）。"""
+    is_nano = "nano-banana" in name
+    is_lite = "flash-lite" in name
+    is_flash = "flash" in name
+    # 官方合法 thinking 档位（Agent Platform，核对于 2026-10-13）：
+    #   nano-banana-2.1: MINIMAL / MEDIUM / HIGH
+    #   3.1-flash-image: MINIMAL / HIGH
+    #   3-pro-image:     仅 HIGH
+    # 默认档位统一 HIGH（用户决策 2026-10-13）。
+    if is_nano:
+        ars, sizes = _NANO_BANANA_ARS, {"1K", "2K", "4K"}
+        thinking_levels = {"minimal", "medium", "high"}
+    elif is_lite:
+        ars, sizes = _PRO_IMAGE_ARS, {"1K"}
+        thinking_levels = {"minimal", "high"}
+    elif is_flash:
+        ars, sizes = _FLASH_IMAGE_ARS, {"512", "1K", "2K", "4K"}
+        thinking_levels = {"minimal", "high"}
+    else:  # pro-image 及未知生图
+        ars, sizes = _PRO_IMAGE_ARS, {"1K", "2K", "4K"}
+        thinking_levels = {"high"}
+    return {
+        "family": "image",
+        "is_image": True,
+        "thinking_kind": "level",
+        "thinking_levels": thinking_levels,
+        "default_level": "high",
+        "allowed_sampling": set(),          # 生图剥离所有采样参数
+        "supports_stream_fc_args": False,
+        "max_nonstream_output_tokens": None,
+        "image_aspect_ratios": ars,
+        "image_sizes": sizes,
+        "supports_search": True,
+        "requires_user_last_turn": True,
+    }
+
+
+def _g3_profile(name: str, match, major: int, minor: int) -> Dict[str, Any]:
+    """Gemini 3.x / 4.x 文本档案（match 为版本正则结果，可 None）。"""
+    is_pro = "pro" in name
+    # Gemini 3.x：思考用 thinking_level（取代 thinking_budget），且不支持 candidate_count。
+    # temperature/top_p/top_k：自 3.6 Flash / 3.5 Flash-Lite 起（及所有更新/未来模型）已废弃，
+    # 官方要求从请求移除（现忽略、未来 400）；更早的 3.x 仍可用但建议保持默认。
+    levels = {"low", "medium", "high"}
+    if is_pro and major == 3 and minor == 0:
+        # Gemini 3 Pro（含 -preview）：官方档位仅 LOW/HIGH 两档
+        # （vertex-master thinkingModelLevelsLowHigh）——下发 MEDIUM 会 400，
+        # 在 resolve_thinking 里向上折叠到 HIGH。
+        levels = {"low", "high"}
+    elif _supports_minimal(major, minor, is_pro):
+        levels = levels | {"minimal"}
+    if _supports_xhigh(name):
+        # Gemini 4 Neon / Hydrogen：官方四档（low/medium/high/xhigh）
+        # （aistudio thinking 文档，核对于 2026-11-19）
+        levels = levels | {"xhigh"}
+    if "flash-lite" in name and "minimal" in levels:
+        default_level = "minimal"
+    elif is_pro or _supports_xhigh(name):
+        # Pro 与 4 Neon / Hydrogen 官方默认 high
+        # （Neon/Hydrogen 档位表 "low, medium, high (default), xhigh"）
+        default_level = "high"
+    else:
+        # 非 Pro 的 3.x 与 4 Argon / Carbon 默认 medium。3.7 Flash 官方
+        # 明确默认 medium（取代旧 3.x 的 high），与这里一致。
+        default_level = "medium"
+    allowed = set(SAMPLING_KEYS)
+    allowed.discard("candidate_count")  # 所有 Gemini 3.x 不支持 candidate_count
+    allowed -= PENALTY_KEYS  # 惩罚参数默认剥离：新版 Gemini 收到非零值直接 400
+    temp_dep = _temp_deprecated(name)
+    if temp_dep:
+        allowed -= {"temperature", "top_p", "top_k"}
+    max_nonstream_tokens = None
+    # Helium 名字不带版本号（major 回落到 3），但其 xhigh 档位与 Neon/Hydrogen 同级，
+    # 单次默认输出上限同为 65536（官方开发者指南：超过 65536 需显式开启长解码）。
+    if major >= 4 or _supports_xhigh(name):
+        max_nonstream_tokens = 65536 if _supports_xhigh(name) else 32768
+    return {
+        "family": "g3",
+        "is_image": False,
+        "thinking_kind": "level",
+        "thinking_levels": levels,
+        "default_level": default_level,
+        "allowed_sampling": allowed,
+        "supports_stream_fc_args": (
+            match is not None and major >= 3 and not (major == 3 and minor == 1 and "flash-lite" in name)
+        ),
+        "max_nonstream_output_tokens": max_nonstream_tokens,
+        "sampling_advice": "deprecated" if temp_dep else "recommend_default",
+        "supports_search": True,
+        "requires_user_last_turn": True,
+    }
+
+
 def _compute_profile(name: str) -> Dict[str, Any]:
     """能力档案的实际计算（入参已 lower，由 get_profile 缓存后调用）。"""
     name = strip_known_suffixes(name)
-
     # ---- 生图模型 ----
     # 识别规则："image" in name 覆盖 3.x 生图；"nano-banana" in name 覆盖 Nano Banana 家族
     # （gemini-nano-banana-2.1 名字里不带 image，不加这条会被误判为文本模型）。
     if "image" in name or "nano-banana" in name:
-        is_nano = "nano-banana" in name
-        is_lite = "flash-lite" in name
-        is_flash = "flash" in name
-        # 官方合法 thinking 档位（Agent Platform，核对于 2026-10-13）：
-        #   nano-banana-2.1: MINIMAL / MEDIUM / HIGH
-        #   3.1-flash-image: MINIMAL / HIGH
-        #   3-pro-image:     仅 HIGH
-        # 默认档位统一 HIGH（用户决策 2026-10-13）。
-        if is_nano:
-            ars, sizes = _NANO_BANANA_ARS, {"1K", "2K", "4K"}
-            thinking_levels = {"minimal", "medium", "high"}
-        elif is_lite:
-            ars, sizes = _PRO_IMAGE_ARS, {"1K"}
-            thinking_levels = {"minimal", "high"}
-        elif is_flash:
-            ars, sizes = _FLASH_IMAGE_ARS, {"512", "1K", "2K", "4K"}
-            thinking_levels = {"minimal", "high"}
-        else:  # pro-image 及未知生图
-            ars, sizes = _PRO_IMAGE_ARS, {"1K", "2K", "4K"}
-            thinking_levels = {"high"}
-        return {
-            "family": "image",
-            "is_image": True,
-            "thinking_kind": "level",
-            "thinking_levels": thinking_levels,
-            "default_level": "high",
-            "allowed_sampling": set(),          # 生图剥离所有采样参数
-            "supports_stream_fc_args": False,
-            "max_nonstream_output_tokens": None,
-            "image_aspect_ratios": ars,
-            "image_sizes": sizes,
-            "supports_search": True,
-            "requires_user_last_turn": True,
-        }
-
+        return _image_profile(name)
     # ---- 文本 / 多模态 ----
-    m = re.search(r"gemini-(\d+)(?:\.(\d+))?", name)
-    major = int(m.group(1)) if m else 3          # 未知 → 视作最新代
-    minor = int(m.group(2)) if (m and m.group(2)) else 0
-    is_pro = "pro" in name
-
+    match = re.search(r"gemini-(\d+)(?:\.(\d+))?", name)
+    major = int(match.group(1)) if match else 3          # 未知 → 视作最新代
+    minor = int(match.group(2)) if (match and match.group(2)) else 0
     if major >= 3:
-        # Gemini 3.x：思考用 thinking_level（取代 thinking_budget），且不支持 candidate_count。
-        # temperature/top_p/top_k：自 3.6 Flash / 3.5 Flash-Lite 起（及所有更新/未来模型）已废弃，
-        # 官方要求从请求移除（现忽略、未来 400）；更早的 3.x 仍可用但建议保持默认。
-        levels = {"low", "medium", "high"}
-        if is_pro and major == 3 and minor == 0:
-            # Gemini 3 Pro（含 -preview）：官方档位仅 LOW/HIGH 两档
-            # （vertex-master thinkingModelLevelsLowHigh）——下发 MEDIUM 会 400，
-            # 在 resolve_thinking 里向上折叠到 HIGH。
-            levels = {"low", "high"}
-        elif _supports_minimal(major, minor, is_pro):
-            levels = levels | {"minimal"}
-        if _supports_xhigh(name):
-            # Gemini 4 Neon / Hydrogen：官方四档（low/medium/high/xhigh）
-            # （aistudio thinking 文档，核对于 2026-11-19）
-            levels = levels | {"xhigh"}
-        if "flash-lite" in name and "minimal" in levels:
-            default_level = "minimal"
-        elif is_pro or _supports_xhigh(name):
-            # Pro 与 4 Neon / Hydrogen 官方默认 high
-            # （Neon/Hydrogen 档位表 "low, medium, high (default), xhigh"）
-            default_level = "high"
-        else:
-            # 非 Pro 的 3.x 与 4 Argon / Carbon 默认 medium。3.7 Flash 官方
-            # 明确默认 medium（取代旧 3.x 的 high），与这里一致。
-            default_level = "medium"
-        allowed = set(SAMPLING_KEYS)
-        allowed.discard("candidate_count")  # 所有 Gemini 3.x 不支持 candidate_count
-        allowed -= PENALTY_KEYS  # 惩罚参数默认剥离：新版 Gemini 收到非零值直接 400
-        temp_dep = _temp_deprecated(name)
-        if temp_dep:
-            allowed -= {"temperature", "top_p", "top_k"}
-        max_nonstream_tokens = None
-        # Helium 名字不带版本号（major 回落到 3），但其 xhigh 档位与 Neon/Hydrogen 同级，
-        # 单次默认输出上限同为 65536（官方开发者指南：超过 65536 需显式开启长解码）。
-        if major >= 4 or _supports_xhigh(name):
-            max_nonstream_tokens = 65536 if _supports_xhigh(name) else 32768
-        return {
-            "family": "g3",
-            "is_image": False,
-            "thinking_kind": "level",
-            "thinking_levels": levels,
-            "default_level": default_level,
-            "allowed_sampling": allowed,
-            "supports_stream_fc_args": (
-                m is not None and major >= 3 and not (major == 3 and minor == 1 and "flash-lite" in name)
-            ),
-            "max_nonstream_output_tokens": max_nonstream_tokens,
-            "sampling_advice": "deprecated" if temp_dep else "recommend_default",
-            "supports_search": True,
-            "requires_user_last_turn": True,
-        }
-
+        return _g3_profile(name, match, major, minor)
     # ---- 更早（2.0 / 1.5 等）：无思考、全采样、宽松 ----
     return {
         "family": "legacy",

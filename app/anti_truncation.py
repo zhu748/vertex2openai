@@ -24,7 +24,10 @@ from anti_truncation_rules import (
     DEFAULT_STOP_COUNT,
     DEFAULT_STOP_TAG,
     DEFAULT_TRANSPORT_TOOL_NAME,
+    MAX_SOLIUMBRA_CHARS,
+    MEOW_CONTEXT_TOOL,
     SOLIUMBRA_TOOL,
+    STOP_USAGE_WAIT_MODES,
     is_single_target_tool_config,
     prepare_meow_fields,
     request_tool_config,
@@ -36,7 +39,7 @@ from anti_truncation_rules import (
     validate_stop_exempt_tag,
     validate_stop_tag,
 )
-from anti_truncation_soliumbra import SoliumbraReply
+from anti_truncation_soliumbra import SoliumbraReply, fold_surrogates
 from anti_truncation_tag_stop import STOP_USAGE_WAIT_SECONDS, TagStop, TagStopConfig
 from models import OpenAIMessage
 from response_validation import (
@@ -100,6 +103,12 @@ class TextTransport:
     meow_compat: bool = False
     meow_aliases: dict[str, str] | None = None
     tag_stop_config: TagStopConfig | None = None
+    plain_reply: bool = False
+    think_to_reasoning: bool = False
+
+    def __post_init__(self):
+        if self.think_to_reasoning and not self.plain_reply:
+            raise ValueError("think_to_reasoning requires plain_reply=True")
 
     def decoder(self, *, allow_empty_incomplete=False):
         return TextDecoder(
@@ -112,6 +121,8 @@ class TextTransport:
             meow_compat=self.meow_compat,
             meow_aliases=self.meow_aliases,
             tag_stop=self.tag_stop_config.build() if self.tag_stop_config else None,
+            plain_reply=self.plain_reply,
+            think_to_reasoning=self.think_to_reasoning,
         )
 
 
@@ -171,7 +182,7 @@ def _resolve_tag_stop_config(settings: dict) -> TagStopConfig | None:
     raw_exempt = settings.get("anti_truncation_stop_exempt_tag", "")
     exempt = raw_exempt if isinstance(raw_exempt, str) and validate_stop_exempt_tag(raw_exempt, tag) is None else ""
     wait = settings.get("anti_truncation_stop_usage_wait", "immediate")
-    if wait not in ("immediate", "250ms", "natural"):
+    if wait not in STOP_USAGE_WAIT_MODES:
         wait = "immediate"
     return TagStopConfig(tag=tag, count=count, exempt_tag=exempt, usage_wait=wait)
 
@@ -190,7 +201,8 @@ def _prepare_soliumbra_transport(
     tool_cfg = request_tool_config(request)
     explicitly_named = is_single_target_tool_config(tool_cfg, SOLIUMBRA_TOOL)
     only_reply_and_context = tool_cfg is None and all(
-        isinstance(t, dict) and (t.get("function") or {}).get("name") in (SOLIUMBRA_TOOL, "context")
+        isinstance(t, dict)
+        and (t.get("function") or {}).get("name") in (SOLIUMBRA_TOOL, MEOW_CONTEXT_TOOL)
         for t in client_tools
     )
     choice = request.tool_choice
@@ -198,8 +210,7 @@ def _prepare_soliumbra_transport(
     updates: dict = {}
     strip_cfg = False
     if choice_lower == "required" and (
-        (not meow_compat and (explicitly_named or only_reply_and_context))
-        or explicitly_named
+        explicitly_named or (not meow_compat and only_reply_and_context)
     ):
         strip_cfg = True
         if not meow_compat:
@@ -247,6 +258,102 @@ def _prepare_soliumbra_transport(
     return updated_request, transport
 
 
+def _request_bypass_label(request, base_model: str, search: bool) -> str | None:
+    extra = request.model_extra or {}
+    if not supports_transport(base_model):
+        return "该模型不支持文本函数传输"
+    if search:
+        return "搜索与合成函数传输不能可靠混用"
+    if request.response_format and request.response_format.get("type") not in (None, "text"):
+        return "本轮使用结构化输出"
+    if request.n not in (None, 1) or extra.get("best_of") not in (None, 1):
+        # best_of 用 not in (None, 1)：JSON "best_of": null 会以 None 落进
+        # model_extra，旧写法 extra.get("best_of", 1) != 1 把它误判成多候选。
+        return "本轮请求多个候选"
+    if extra.get("functions") or extra.get("function_call") or any(
+            m.role == "function" or (m.model_extra or {}).get("function_call") for m in request.messages):
+        return "本轮使用旧版 functions 协议"
+    if any(t.get("type", "function") != "function" for t in (request.tools or [])):
+        return "本轮包含内建搜索或非函数工具"
+    return None
+
+
+def _meow_wrap_tool_selection(request, settings: dict) -> tuple[bool, str]:
+    meow_compat = bool(settings.get("anti_truncation_meow_compat", False))
+    transport_tool_name = str(settings.get("anti_truncation_transport_tool_name") or "").strip()
+    if not meow_compat:
+        return False, transport_tool_name
+    if use_builtin_for_meow(request):
+        return False, ""
+    return True, SOLIUMBRA_TOOL
+
+
+def _pick_transport_name(names: set[str]) -> str:
+    name = DEFAULT_TRANSPORT_TOOL_NAME
+    if any(client_name.startswith(name) for client_name in names):
+        for _ in range(8):
+            candidate_name = "router_" + secrets.token_hex(12)
+            if candidate_name not in names:
+                return candidate_name
+        raise AntiTruncationError("抗截断：无法生成不冲突的临时函数名。")
+    return name
+
+
+def _prepare_text_transport(
+    request, base_model: str, mode: str, client_tools: list, names: set[str],
+    transport_tool_name: str, tag_stop_config: TagStopConfig | None, *,
+    native_stream: bool, prefill: bool, preserve_exact_empty_thought: bool,
+):
+    strip_cfg = False
+    if transport_tool_name:
+        name = transport_tool_name
+        text_field = single_text_field(name, client_tools) or "content"
+        strip_cfg = is_single_target_tool_config(request_tool_config(request), name)
+        tools_out = client_tools
+    else:
+        name = _pick_transport_name(names)
+        text_field = "content"
+        tools_out = [*client_tools, _builtin_tool_declaration(name)]
+
+    selector_eff = {"type": "function", "function": {"name": name}} if strip_cfg else request.tool_choice
+    selector_lower = selector_eff.lower() if isinstance(selector_eff, str) else selector_eff
+    other_names = frozenset(n for n in names if n != name)
+    callable_other = (
+        bool(other_names)
+        and selector_lower != "none"
+        and not (isinstance(selector_eff, dict) and selector_eff.get("type") == "function")
+    )
+    choice = "required" if callable_other else {"type": "function", "function": {"name": name}}
+    control = _build_control_instruction(name, text_field, callable_other=callable_other, prefill=prefill)
+    messages = [*request.messages, OpenAIMessage(role="user", content=control)]
+    updates = {"messages": messages, "tools": tools_out, "tool_choice": choice}
+    updated_request = (
+        strip_request_tool_config(request, updates)
+        if strip_cfg
+        else request.model_copy(update=updates)
+    )
+    # Native argument streaming handles both our text transport tool and
+    # client tools/history: real client tool fragments pass through to
+    # ToolStreamAssembler while text fragments stream immediately.
+    incremental = bool(
+        native_stream and request.stream and mode == "stream" and supports_argument_stream(base_model)
+    )
+    transport = TextTransport(
+        name,
+        mode,
+        incremental,
+        other_names if callable_other else frozenset(),
+        preserve_exact_empty_thought=preserve_exact_empty_thought,
+        text_field=text_field,
+        tag_stop_config=tag_stop_config,
+    )
+    log.info(
+        f"[抗截断] {base_model} | {mode} | "
+        f"{'真流式支持原生增量参数' if incremental else '完整函数参数还原'}。"
+    )
+    return updated_request, transport
+
+
 def prepare_transport(request, base_model: str, settings: dict, *,
                       search: bool = False, native_stream: bool = False,
                       prefill: bool = False, preserve_exact_empty_thought: bool = False):
@@ -264,36 +371,12 @@ def prepare_transport(request, base_model: str, settings: dict, *,
     if f"-antitruncation-{mode}" not in listed_suffixes(base_model, settings):
         raise TransportSelectionError("该模型的抗截断后缀未开启，请先在设置中为此模型开启对应后缀。")
 
-    extra = request.model_extra or {}
-    reason = None
-    if not supports_transport(base_model):
-        reason = "该模型不支持文本函数传输"
-    elif search:
-        reason = "搜索与合成函数传输不能可靠混用"
-    elif request.response_format and request.response_format.get("type") not in (None, "text"):
-        reason = "本轮使用结构化输出"
-    elif request.n not in (None, 1) or extra.get("best_of") not in (None, 1):
-        # best_of 用 not in (None, 1)：JSON "best_of": null 会以 None 落进
-        # model_extra，旧写法 extra.get("best_of", 1) != 1 把它误判成多候选。
-        reason = "本轮请求多个候选"
-    elif extra.get("functions") or extra.get("function_call") or any(
-            m.role == "function" or (m.model_extra or {}).get("function_call") for m in request.messages):
-        reason = "本轮使用旧版 functions 协议"
-    elif any(t.get("type", "function") != "function" for t in (request.tools or [])):
-        reason = "本轮包含内建搜索或非函数工具"
+    reason = _request_bypass_label(request, base_model, search)
     if reason:
         log.info(f"ℹ️ [抗截断] 本轮跳过：{reason}。")
         return request, None
 
-    meow_compat = bool(settings.get("anti_truncation_meow_compat", False))
-    transport_tool_name = str(settings.get("anti_truncation_transport_tool_name") or "").strip()
-    if meow_compat:
-        if use_builtin_for_meow(request):
-            meow_compat = False
-            transport_tool_name = ""
-        else:
-            transport_tool_name = SOLIUMBRA_TOOL
-
+    meow_compat, transport_tool_name = _meow_wrap_tool_selection(request, settings)
     bypass = transport_tool_bypass_reason(request, transport_tool_name, meow_compat)
     if bypass:
         log.info(f"ℹ️ [抗截断] 本轮跳过：{_BYPASS_LABELS.get(bypass, bypass)}。")
@@ -317,63 +400,43 @@ def prepare_transport(request, base_model: str, settings: dict, *,
             preserve_exact_empty_thought=preserve_exact_empty_thought,
             meow_compat=meow_compat, tag_stop_config=tag_stop_config,
         )
-
-    strip_cfg = False
-    if transport_tool_name:
-        name = transport_tool_name
-        text_field = single_text_field(name, client_tools) or "content"
-        strip_cfg = is_single_target_tool_config(request_tool_config(request), name)
-        tools_out = client_tools
-    else:
-        name = DEFAULT_TRANSPORT_TOOL_NAME
-        if any(client_name.startswith(name) for client_name in names):
-            for _ in range(8):
-                candidate_name = "router_" + secrets.token_hex(12)
-                if candidate_name not in names:
-                    name = candidate_name
-                    break
-            else:
-                raise AntiTruncationError("抗截断：无法生成不冲突的临时函数名。")
-        text_field = "content"
-        tools_out = [*client_tools, _builtin_tool_declaration(name)]
-
-    selector_eff = {"type": "function", "function": {"name": name}} if strip_cfg else request.tool_choice
-    selector_lower = selector_eff.lower() if isinstance(selector_eff, str) else selector_eff
-    other_names = frozenset(n for n in names if n != name)
-    callable_other = (
-        bool(other_names)
-        and selector_lower != "none"
-        and not (isinstance(selector_eff, dict) and selector_eff.get("type") == "function")
-    )
-    choice = "required" if callable_other else {"type": "function", "function": {"name": name}}
-    control = _build_control_instruction(name, text_field, callable_other=callable_other, prefill=prefill)
-    messages = [*request.messages, OpenAIMessage(role="user", content=control)]
-    updates = {"messages": messages, "tools": tools_out, "tool_choice": choice}
-    updated_request = (
-        strip_request_tool_config(request, updates)
-        if strip_cfg
-        else request.model_copy(update=updates)
-    )
-    # Native argument streaming now handles both our text transport tool and
-    # client tools/history: real client tool fragments pass through to
-    # ToolStreamAssembler while text fragments stream immediately.
-    incremental = bool(
-        native_stream and request.stream and mode == "stream" and supports_argument_stream(base_model)
-    )
-    transport = TextTransport(
-        name,
-        mode,
-        incremental,
-        other_names if callable_other else frozenset(),
+    return _prepare_text_transport(
+        request, base_model, mode, client_tools, names, transport_tool_name, tag_stop_config,
+        native_stream=native_stream, prefill=prefill,
         preserve_exact_empty_thought=preserve_exact_empty_thought,
-        text_field=text_field,
-        tag_stop_config=tag_stop_config,
+    )
+
+
+def prepare_meow_wrap_transport(
+    request,
+    base_model: str,
+    schema: dict | None = None,
+    *,
+    native_stream: bool = False,
+    preserve_exact_empty_thought: bool = False,
+    client_tool_names: frozenset[str] = frozenset(),
+) -> TextTransport:
+    """Build a TextTransport for proxy-level Meowssiah wrapping.
+
+    Decodes single-field ``soliumbra_reply(game_content)`` directly as plain
+    assistant text so native Gemini thinking and real client tool calls pass
+    through untouched.
+    """
+    incremental = bool(native_stream and request.stream and supports_argument_stream(base_model))
+    transport = TextTransport(
+        SOLIUMBRA_TOOL,
+        "stream" if request.stream else "nonstream",
+        incremental,
+        client_tool_names,
+        preserve_exact_empty_thought=preserve_exact_empty_thought,
+        text_field="game_content",
     )
     log.info(
-        f"[抗截断] {base_model} | {mode} | "
-        f"{'真流式支持原生增量参数' if incremental else '完整函数参数还原'}。"
+        f"[小猫套壳] {base_model} | "
+        f"{'真流式增量解包' if incremental else '完整函数参数还原'} | "
+        f"game_content→正文（原生思维链直通 | 客户端工具={len(client_tool_names)}）"
     )
-    return updated_request, transport
+    return transport
 
 
 def _exact_signed_empty_thought(part: types.Part) -> bool:
@@ -432,7 +495,11 @@ class TextDecoder:
         meow_compat: bool = False,
         meow_aliases: dict[str, str] | None = None,
         tag_stop: TagStop | None = None,
+        plain_reply: bool = False,
+        think_to_reasoning: bool = False,
     ):
+        if think_to_reasoning and not plain_reply:
+            raise ValueError("think_to_reasoning requires plain_reply=True")
         self.response_owner = ResponsesTextCallOwner(tool_name) if allow_empty_incomplete else None
         self.preserve_exact_empty_thought = preserve_exact_empty_thought
         self.tool_name = tool_name
@@ -441,10 +508,15 @@ class TextDecoder:
         self.soliumbra_schema = soliumbra_schema
         self.meow_compat = meow_compat
         self.meow_aliases = meow_aliases
+        self.plain_reply = plain_reply
+        self.think_to_reasoning = think_to_reasoning
         self.soliumbra_reply: SoliumbraReply | None = None
         self._soliumbra_full = False
         self.tag_stop = tag_stop
         self.stopped_by_tag = False
+        self._last_segments: list[tuple[str, str]] | None = None
+        self._has_native_thought = False
+        self._cat_thought_started = False
 
         self.seen = False
         self.closed = False
@@ -466,32 +538,41 @@ class TextDecoder:
 
     def _unicode(self, text: str) -> str:
         # A pending high surrogate must still consume the next character.
-        # Otherwise exact ASCII needs no scan; leave other strings to the regex.
+        # Exact str ASCII skips the scan; non-ASCII text is regex-screened so
+        # surrogate-free strings are returned as the same object.
         if not self.pending_high and (
                 (type(text) is str and text.isascii()) or _SURROGATE_RE.search(text) is None):
             return text
-        out = []
-        for char in text:
-            code = ord(char)
-            if self.pending_high:
-                high = self.pending_high
-                self.pending_high = ""
-                if 0xDC00 <= code <= 0xDFFF:
-                    out.append(chr(0x10000 + ((ord(high) - 0xD800) << 10) + code - 0xDC00))
-                    continue
-                raise AntiTruncationError("抗截断：上游返回了无效的 Unicode 代理项。")
-            if 0xD800 <= code <= 0xDBFF:
-                self.pending_high = char
-            elif 0xDC00 <= code <= 0xDFFF:
-                raise AntiTruncationError("抗截断：上游返回了无效的 Unicode 代理项。")
-            else:
-                out.append(char)
-        return "".join(out)
+        # Clear before delegating so an invalid-surrogate error never leaves a
+        # stale pending high surrogate behind.
+        pending_high, self.pending_high = self.pending_high, ""
+        folded, self.pending_high = fold_surrogates(pending_high, text)
+        return folded
 
     def _soliumbra_key(self, wire_key: str) -> str:
         if self.meow_aliases is not None:
             return self.meow_aliases.get(wire_key, wire_key)
         return wire_key
+
+    def _append_soliumbra_partial(self, reply: SoliumbraReply, item) -> None:
+        path = getattr(item, "json_path", None)
+        try:
+            keys = partial_argument_path(path)
+        except ValueError as exc:
+            raise AntiTruncationError("抗截断：上游增量函数参数的路径或类型不正确。") from exc
+        if len(keys) != 1 or not isinstance(keys[0], str) or self._soliumbra_full or _partial_has_non_string_arm(item):
+            raise AntiTruncationError("抗截断：上游增量函数参数的路径或类型不正确。")
+        key = self._soliumbra_key(keys[0])
+        value = getattr(item, "string_value", None)
+        continuing = getattr(item, "will_continue", None) is True
+        if value is None:
+            if key not in reply.fields or continuing:
+                raise AntiTruncationError("抗截断：上游增量函数参数的路径或类型不正确。")
+            reply.append(key, "", closed=True, allow_early_story=not self.meow_compat)
+        elif isinstance(value, str):
+            reply.append(key, value, closed=not continuing, allow_early_story=not self.meow_compat)
+        else:
+            raise AntiTruncationError("抗截断：上游增量函数参数的路径或类型不正确。")
 
     def _is_active_public(self, call_id: str | None) -> bool:
         if call_id and self._active_public_ids:
@@ -512,7 +593,13 @@ class TextDecoder:
 
     def _call_soliumbra(self, args, partial, will_continue) -> str:
         if self.soliumbra_reply is None:
-            self.soliumbra_reply = SoliumbraReply(self.soliumbra_schema, self.tag_stop, self.meow_aliases)
+            self.soliumbra_reply = SoliumbraReply(
+                self.soliumbra_schema,
+                self.tag_stop,
+                self.meow_aliases,
+                plain_mode=self.plain_reply,
+                think_to_reasoning=self.think_to_reasoning,
+            )
         reply = self.soliumbra_reply
         if args is not None and (args or (partial is None and will_continue is not True)):
             if self._soliumbra_full or reply.fields or not isinstance(args, dict):
@@ -523,60 +610,58 @@ class TextDecoder:
         for item in partial or []:
             if self.tag_stop and self.tag_stop.marker():
                 break
-            path = getattr(item, "json_path", None)
-            try:
-                keys = partial_argument_path(path)
-            except ValueError as exc:
-                raise AntiTruncationError("抗截断：上游增量函数参数的路径或类型不正确。") from exc
-            if len(keys) != 1 or not isinstance(keys[0], str) or self._soliumbra_full or _partial_has_non_string_arm(item):
-                raise AntiTruncationError("抗截断：上游增量函数参数的路径或类型不正确。")
-            key = self._soliumbra_key(keys[0])
-            value = getattr(item, "string_value", None)
-            continuing = getattr(item, "will_continue", None) is True
-            if value is None:
-                if key not in reply.fields or continuing:
-                    raise AntiTruncationError("抗截断：上游增量函数参数的路径或类型不正确。")
-                reply.append(key, "", closed=True, allow_early_story=not self.meow_compat)
-            elif isinstance(value, str):
-                reply.append(key, value, closed=not continuing, allow_early_story=not self.meow_compat)
-            else:
-                raise AntiTruncationError("抗截断：上游增量函数参数的路径或类型不正确。")
+            self._append_soliumbra_partial(reply, item)
         if will_continue is not True:
             reply.flush(True)
-            text = reply.take()
             self.closed = True
-        else:
-            text = reply.take()
         if self.tag_stop and self.tag_stop.matched:
             self.stopped_by_tag = True
             self.closed = True
+        if self.think_to_reasoning:
+            segments = reply.take_segments()
+            self._last_segments = segments
+            text = "".join(val for kind, val in segments if kind == "text")
+            self.visible |= bool(text)
+            self.visible_reasoning |= any(kind == "thought" and val for kind, val in segments)
+            return text
+        text = reply.take()
+        self._last_segments = None
         self.visible |= bool(text)
         return text
 
-    def _call_single_field(self, args, partial, will_continue) -> str:
-        out = []
-        if args is not None and (args or (partial is None and will_continue is not True)):
-            if self.string_closed or self.string_started or not isinstance(args, dict) or not isinstance(args.get(self.text_field), str):
-                raise AntiTruncationError(f"抗截断：正文函数的 {self.text_field} 必须是字符串。")
+    def _single_full_text(self, args, partial, will_continue) -> str:
+        if args is None or not (args or (partial is None and will_continue is not True)):
+            return ""
+        if self.string_closed or self.string_started or not isinstance(args, dict) or not isinstance(args.get(self.text_field), str):
+            raise AntiTruncationError(f"抗截断：正文函数的 {self.text_field} 必须是字符串。")
+        self.string_started = True
+        text = self._unicode(args[self.text_field])
+        self.string_closed = True
+        return text
+
+    def _single_partial_text(self, item) -> str:
+        path = getattr(item, "json_path", None)
+        value = getattr(item, "string_value", None)
+        if self.string_closed or not _matches_argument_path(path, self.text_field) or _partial_has_non_string_arm(item):
+            raise AntiTruncationError("抗截断：上游增量函数参数的路径或类型不正确。")
+        closes_string = self.string_started and value is None and getattr(item, "will_continue", None) is not True
+        if not isinstance(value, str) and not closes_string:
+            raise AntiTruncationError("抗截断：上游增量函数参数的路径或类型不正确。")
+        text = ""
+        if isinstance(value, str):
             self.string_started = True
-            out.append(self._unicode(args[self.text_field]))
+            text = self._unicode(value)
+        if getattr(item, "will_continue", None) is not True:
             self.string_closed = True
+        return text
+
+    def _call_single_field(self, args, partial, will_continue) -> str:
+        chunks = [self._single_full_text(args, partial, will_continue)]
         for item in partial or []:
             if self.tag_stop and self.tag_stop.marker():
                 break
-            path = getattr(item, "json_path", None)
-            value = getattr(item, "string_value", None)
-            if self.string_closed or not _matches_argument_path(path, self.text_field) or _partial_has_non_string_arm(item):
-                raise AntiTruncationError("抗截断：上游增量函数参数的路径或类型不正确。")
-            closes_string = self.string_started and value is None and getattr(item, "will_continue", None) is not True
-            if not isinstance(value, str) and not closes_string:
-                raise AntiTruncationError("抗截断：上游增量函数参数的路径或类型不正确。")
-            if isinstance(value, str):
-                self.string_started = True
-                out.append(self._unicode(value))
-            if getattr(item, "will_continue", None) is not True:
-                self.string_closed = True
-        text = "".join(out)
+            chunks.append(self._single_partial_text(item))
+        text = "".join(chunks)
         if self.tag_stop and text:
             text = self.tag_stop.clip(text, "tool")
             if self.tag_stop.matched:
@@ -631,11 +716,11 @@ class TextDecoder:
             return self._call_soliumbra(args, partial, will_continue)
         return self._call_single_field(args, partial, will_continue)
 
-    def finish(self, reason) -> list:
+    def _check_finish_reason(self, reason) -> str | None:
         reason = getattr(reason, "value", reason)
         reason = str(reason or "").upper()
         if not reason or reason.endswith("UNSPECIFIED"):
-            return []
+            return None
         if self.finish_reason:
             raise AntiTruncationError("抗截断：上游重复发送结束标记。")
         self.finish_reason = reason
@@ -645,29 +730,49 @@ class TextDecoder:
             raise AntiTruncationError("抗截断：正文函数未结束，上游提前关闭了回复。")
         if reason not in FINISH_KNOWN:
             raise AntiTruncationError(f"抗截断：上游回复异常结束（{reason}）。")
-        if self.soliumbra_schema is not None:
-            if self.soliumbra_reply is not None and not self.closed and reason in FINISH_TRUNCATING:
+        return reason
+
+    def _finish_soliumbra(self, reason: str) -> list:
+        if self.soliumbra_reply is not None and not self.closed and reason in FINISH_TRUNCATING:
+            if self.think_to_reasoning:
+                segments = self.soliumbra_reply.finish_segments(cut_short=True)
+                self.closed = True
+                parts_out = self._events_to_sdk_parts(self._segment_events(segments))
+                if parts_out:
+                    return parts_out
+            else:
                 tail = self.soliumbra_reply.finish(cut_short=True)
                 self.closed = True
                 if tail:
                     self.visible = True
                     return [types.Part(text=tail)]
-            if (
-                reason == "STOP"
-                and not self.stopped_by_tag
-                and not self.seen
-                and not (self.meow_compat and self.real_tool)
-            ):
-                raise AntiTruncationError("抗截断：上游未调用结构化正文传输函数。")
-            if (
-                self.soliumbra_reply is not None
-                and self.seen
-                and not self.stopped_by_tag
-                and reason not in FINISH_TRUNCATING
-            ):
-                self.soliumbra_reply.validate_required()
-            self.pending_text = []
+        if (
+            reason == "STOP"
+            and not self.stopped_by_tag
+            and not self.seen
+            and not (self.meow_compat and self.real_tool)
+        ):
+            if self.plain_reply and self.pending_text:
+                pending = self.pending_text
+                self.pending_text = []
+                return pending
+            raise AntiTruncationError("抗截断：上游未调用结构化正文传输函数。")
+        if (
+            self.soliumbra_reply is not None
+            and self.seen
+            and not self.stopped_by_tag
+            and reason not in FINISH_TRUNCATING
+        ):
+            self.soliumbra_reply.validate_required()
+        self.pending_text = []
+        return []
+
+    def finish(self, reason) -> list:
+        reason = self._check_finish_reason(reason)
+        if reason is None:
             return []
+        if self.soliumbra_schema is not None:
+            return self._finish_soliumbra(reason)
         pending = self.pending_text if not self.seen else []
         self.pending_text = []
         return pending
@@ -721,6 +826,96 @@ class TextDecoder:
                 clipped.append(part)
         return clipped
 
+    def _segment_events(self, segments: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        events: list[tuple[str, str]] = []
+        for kind, val in segments:
+            if not val:
+                continue
+            if kind == "thought":
+                if self._has_native_thought and not self._cat_thought_started:
+                    val = "\n\n" + val
+                self._cat_thought_started = True
+                self._has_native_thought = True
+                self.visible_reasoning = True
+                events.append(("thought", val))
+            else:
+                self.visible = True
+                events.append(("text", val))
+        return events
+
+    def _drain_last_events(self) -> list[tuple[str, str]]:
+        events = self._segment_events(self._last_segments or [])
+        self._last_segments = None
+        return events
+
+    @staticmethod
+    def _events_to_sdk_parts(events: list[tuple[str, str]]) -> list[types.Part]:
+        return [
+            types.Part(text=val, thought=True) if kind == "thought" else types.Part(text=val)
+            for kind, val in events
+        ]
+
+    def _buffer_plain_text(self, text: str) -> None:
+        self.pending_size += len(text)
+        if self.pending_size > MAX_SOLIUMBRA_CHARS:
+            raise AntiTruncationError("抗截断：未按正文函数输出的文本超出缓冲上限。")
+
+    def _sdk_function_call_out(self, part, call, candidate, allow_public_partial: bool) -> list:
+        partial = getattr(call, "partial_args", None)
+        continuing = getattr(call, "will_continue", None)
+        if (self.response_owner is None and not self.closed and isinstance(call, types.FunctionCall)
+                and (self.seen or partial or continuing or call.name == self.tool_name)):
+            self._check_sdk_fragment(call, getattr(candidate.content, "role", None))
+        text = self.call(
+            call.name, call.args, partial, continuing,
+            call_id=getattr(call, "id", None),
+            allow_public_partial=allow_public_partial,
+        )
+        if text is None:
+            return [part]
+        if self.think_to_reasoning and self._last_segments is not None:
+            return self._events_to_sdk_parts(self._drain_last_events())
+        return [types.Part(text=text)] if text else []
+
+    def _sdk_text_part_out(self, part, *, ordered_fallback: bool) -> list:
+        if self.soliumbra_schema is not None:
+            if self.plain_reply and not self.seen:
+                self._buffer_plain_text(part.text)
+                self.pending_text.append(part)
+            return []
+        if self.seen:
+            return []
+        self._buffer_plain_text(part.text)
+        if ordered_fallback:
+            if self.tag_stop:
+                piece = self.tag_stop.clip(part.text, "plain")
+                out = []
+                if piece:
+                    out.append(part if piece == part.text else part.model_copy(update={"text": piece}))
+                    self.visible = True
+                if self.tag_stop.matched:
+                    self.stopped_by_tag = True
+                return out
+            self.visible = True
+            return [part]
+        if not self.response_owner:
+            self.pending_text.append(part)
+        return []
+
+    def _sdk_tail_part_out(self, part) -> list:
+        if (not part.text and part.thought_signature and self.last_call_owned
+                and not (self.response_owner and part.thought is True and part.text == "")
+                and not (self.preserve_exact_empty_thought and self.closed and _exact_signed_empty_thought(part))):
+            # A bare late signature can belong to the private call. An
+            # explicit empty thought can keep its own Part; Chat needs an
+            # exact shape and a completed private call to tell them apart.
+            return []
+        if part.thought is True and part.text and not part.text.isspace():
+            self._has_native_thought = True
+            if self.response_owner:
+                self.visible_reasoning = True
+        return [part]
+
     def _restore_sdk_candidate(self, candidate, *, allow_public_partial: bool):
         out = []
         parts = getattr(candidate.content, "parts", None) or []
@@ -754,54 +949,13 @@ class TextDecoder:
                 out.append(part.model_copy(update={"text": None, "function_call": None, "inline_data": None,
                                                    "file_data": None, "thought_signature": None}))
             if call is not None:
-                partial = getattr(call, "partial_args", None)
-                continuing = getattr(call, "will_continue", None)
-                if (self.response_owner is None and not self.closed and isinstance(call, types.FunctionCall)
-                        and (self.seen or partial or continuing or call.name == self.tool_name)):
-                    self._check_sdk_fragment(call, getattr(candidate.content, "role", None))
-                text = self.call(
-                    call.name, call.args, partial, continuing,
-                    call_id=getattr(call, "id", None),
-                    allow_public_partial=allow_public_partial,
-                )
-                if text is None:
-                    out.append(part)
-                elif text:
-                    out.append(types.Part(text=text))
-                if self.stopped_by_tag:
-                    break
+                out.extend(self._sdk_function_call_out(part, call, candidate, allow_public_partial))
             elif part.text and not part.thought:
-                if self.soliumbra_schema is not None:
-                    continue
-                if not self.seen:
-                    self.pending_size += len(part.text)
-                    if self.pending_size > 8 * 1024 * 1024:
-                        raise AntiTruncationError("抗截断：未按正文函数输出的文本超出缓冲上限。")
-                    if ordered_fallback:
-                        if self.tag_stop:
-                            piece = self.tag_stop.clip(part.text, "plain")
-                            if piece:
-                                out.append(part if piece == part.text else part.model_copy(update={"text": piece}))
-                                self.visible = True
-                            if self.tag_stop.matched:
-                                self.stopped_by_tag = True
-                                break
-                        else:
-                            out.append(part)
-                            self.visible = True
-                    elif not self.response_owner:
-                        self.pending_text.append(part)
-            elif (not part.text and part.thought_signature and self.last_call_owned
-                  and not (self.response_owner and part.thought is True and part.text == "")
-                  and not (self.preserve_exact_empty_thought and self.closed and _exact_signed_empty_thought(part))):
-                # A bare late signature can belong to the private call. An
-                # explicit empty thought can keep its own Part; Chat needs
-                # an exact shape and a completed private call to tell them apart.
-                continue
+                out.extend(self._sdk_text_part_out(part, ordered_fallback=ordered_fallback))
             else:
-                if self.response_owner and part.thought is True and part.text and not part.text.isspace():
-                    self.visible_reasoning = True
-                out.append(part)
+                out.extend(self._sdk_tail_part_out(part))
+            if self.stopped_by_tag:
+                break
 
         if self.stopped_by_tag:
             self.finish_reason = "STOP"
@@ -813,7 +967,9 @@ class TextDecoder:
         if reason_str:
             pending = self._clip_sdk_pending(self.finish(raw_reason))
             out.extend(pending)
-            self.visible |= any(getattr(p, "text", None) for p in pending)
+            self.visible |= any(
+                getattr(p, "text", None) and not getattr(p, "thought", False) for p in pending
+            )
             if self.stopped_by_tag:
                 self.finish_reason = "STOP"
                 content = types.Content(role="model", parts=out)
@@ -848,6 +1004,8 @@ class TextDecoder:
         if text is None:
             return None
         events = [("responses_discard_direct", None)] if had_direct else []
+        if self.think_to_reasoning and self._last_segments is not None:
+            return events + self._drain_last_events()
         if text:
             events.append(("text", text))
         return events
@@ -894,11 +1052,9 @@ class TextDecoder:
         return events
 
     def _cookie_text_event(self, status, data):
-        if self.soliumbra_schema is not None or self.seen:
+        if self.seen or (self.soliumbra_schema is not None and not self.plain_reply):
             return []
-        self.pending_size += len(data)
-        if self.pending_size > 8 * 1024 * 1024:
-            raise AntiTruncationError("抗截断：未按正文函数输出的文本超出缓冲上限。")
+        self._buffer_plain_text(data)
         if self.response_owner:
             if self.tag_stop:
                 piece = self.tag_stop.clip(data, "plain")
@@ -916,7 +1072,11 @@ class TextDecoder:
     def _cookie_finish_event(self, status, data):
         pending = self.finish(data)
         if pending and not isinstance(pending[0], tuple):
-            pending = [("text", p.text) for p in pending if getattr(p, "text", None)]
+            converted = []
+            for p in pending:
+                if getattr(p, "text", None):
+                    converted.append(("thought" if getattr(p, "thought", False) else "text", p.text))
+            pending = converted
         pending = self._clip_cookie_pending(pending)
         if self.response_owner and not self.seen and self.pending_size:
             self.visible = True
@@ -932,8 +1092,10 @@ class TextDecoder:
             return [(status, data)] if buffered and status == "usage" else []
         if self.finish_reason and status in ("function_call", "text", "thought", "image", "thought_image", "hidden_thought"):
             raise AntiTruncationError("抗截断：结束标记之后仍有输出。")
-        if self.response_owner and status == "thought" and data and not data.isspace():
-            self.visible_reasoning = True
+        if status == "thought" and data and not data.isspace():
+            self._has_native_thought = True
+            if self.response_owner:
+                self.visible_reasoning = True
         if status in ("thought_image", "hidden_thought"):
             # A subsequent opaque signature belongs to this real source part,
             # not a private transport call from earlier in the response.

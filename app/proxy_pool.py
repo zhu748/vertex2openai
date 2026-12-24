@@ -31,6 +31,8 @@ def account_ref(record):
             return ref
         # Old rows have no reference. Derive the same one on every read until
         # the next credential save persists it, including on a key rotation.
+        # 24 位十六进制；与 credential_config.credential_target 的 16 位 key: 哈希
+        # 是两种独立标识（长度不同），不要合并。
         return "key:" + hashlib.sha256(record["key"].encode()).hexdigest()[:24]
     return "cookie:" + str(record.get("id") or "")
 
@@ -417,6 +419,22 @@ def _draft_assign(op, nodes, bindings, order, records, body):
     return None
 
 
+def _migrate_bindings(bindings, node_id, choices):
+    """Detach bindings from a disabled node; return (ref, old, new, node) transitions."""
+    transitions = []
+    for acct_ref, binding in list(bindings.items()):
+        if binding.get("node") != node_id:
+            continue
+        if binding["mode"] == "fixed":
+            chosen = secrets.choice(choices) if choices else ""
+            bindings[acct_ref] = {"mode": "random", "node": chosen}
+            transitions.append((acct_ref, "fixed", "random", chosen))
+        elif binding["mode"] == "random":
+            bindings.pop(acct_ref, None)
+            transitions.append((acct_ref, "random", "pool", ""))
+    return transitions
+
+
 class ProxyPool:
     def __init__(self, host):
         self.host = host
@@ -524,17 +542,7 @@ class ProxyPool:
                 disabled_at=int(time.time()),
             )
             choices = _candidates(nodes, node_id)
-            transitions = []
-            for acct_ref, binding in list(bindings.items()):
-                if binding.get("node") != node_id:
-                    continue
-                if binding["mode"] == "fixed":
-                    chosen = secrets.choice(choices) if choices else ""
-                    bindings[acct_ref] = {"mode": "random", "node": chosen}
-                    transitions.append((acct_ref, "fixed", "random", chosen))
-                elif binding["mode"] == "random":
-                    bindings.pop(acct_ref, None)
-                    transitions.append((acct_ref, "random", "pool", ""))
+            transitions = _migrate_bindings(bindings, node_id, choices)
             masked = mask_proxy_uri(node["uri"])
             current.update(draft)
             commit()

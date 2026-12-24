@@ -4,6 +4,7 @@ The transport deliberately accepts complete responses from the shared Chat
 pipeline. It does not implement server-side conversation state or storage.
 """
 
+import copy
 from dataclasses import dataclass
 from itertools import chain
 import json
@@ -16,11 +17,12 @@ from model_capabilities import get_profile
 from models import OpenAIMessage, OpenAIRequest
 from ordinary_history import exact_ordinary_slots
 from request_tracking import SURROGATE_RE
-from response_validation import IncompleteResponseError, MAX_TOOL_CALLS
+from response_validation import IncompleteResponseError, MAX_TOOL_CALLS, completed_choice_parts
 from schema_validation import SchemaValidationError, validate_tool_strict
 from signature_origin import responses_item_token, responses_item_witness
-from thought_signatures import google_metadata, ordinary_signature, signature_from_extra
-from tool_arguments import parse_tool_arguments, plain_argument_is_blank
+from thought_signatures import (checked_part_order, google_metadata, strict_signature_bytes,
+                                thought_signature_extra)
+from tool_arguments import argument_text_is_blank, parse_tool_arguments
 from tool_policy import has_search_suffix
 
 
@@ -108,9 +110,7 @@ def _call_extra(item, param):
         return None
     _text(signature, f"{param}.extra_content.google.thought_signature", maximum=_MAX_SIGNATURE)
     # Never manufacture an original out of arbitrary strings or a legacy sentinel.
-    raw, _ = signature_from_extra(item, strict_encoding=True)
-    encoded = ordinary_signature(raw, wire=True)
-    return {"google": {"thought_signature": encoded}} if encoded else None
+    return thought_signature_extra(strict_signature_bytes(signature))
 
 
 def _assistant_extra(item, param):
@@ -142,10 +142,9 @@ def _valid_assistant_extra(message, extra):
             clean = {"kind": part["kind"], "text": part["text"]}
             signature = part.get("thought_signature")
             if isinstance(signature, str) and len(signature) <= _MAX_SIGNATURE:
-                raw_signature, _ = signature_from_extra(
-                    {"extra_content": {"google": {"thought_signature": signature}}}, strict_encoding=True)
-                if encoded := ordinary_signature(raw_signature, wire=True):
-                    clean["thought_signature"] = encoded
+                carrier = thought_signature_extra(strict_signature_bytes(signature))
+                if carrier:
+                    clean["thought_signature"] = carrier["google"]["thought_signature"]
             if part["kind"] == "signature_only" and "thought_signature" not in clean:
                 return None  # Dropping/reindexing a signed position would invent topology.
             parts.append(clean)
@@ -153,30 +152,17 @@ def _valid_assistant_extra(message, extra):
     order = google.get("part_order")
     calls = message.get("tool_calls") or ()
     if order is not None:
-        count = len(raw or ()) + len(calls)
-        seen = set()
-        if not isinstance(order, list) or len(order) != count:
+        if checked_part_order(order, len(raw or ()), len(calls)) is None:
             return None
-        for slot in order:
-            if not isinstance(slot, dict) or slot.keys() != {"type", "index"}:
-                return None
-            kind, index = slot["type"], slot["index"]
-            if (kind not in ("ordinary", "tool_call") or type(index) is not int
-                    or not 0 <= index < len((raw or ()) if kind == "ordinary" else calls)
-                    or (kind, index) in seen):
-                return None
-            seen.add((kind, index))
         result["part_order"] = order
     sig, kind = google.get("thought_signature"), google.get("thought_signature_part")
     # When a standalone carrier has no exact Part sequence, honor only a
     # signature position that the actual public history will be able to replay.
     if isinstance(sig, str) and len(sig) <= _MAX_SIGNATURE and (
             kind in (None, "text", "signature_only") or (kind == "thought" and message.get("reasoning_content"))):
-        raw_signature, _ = signature_from_extra({"extra_content": extra}, strict_encoding=True)
-        if encoded := ordinary_signature(raw_signature, wire=True):
-            result["thought_signature"] = encoded
-            if kind is not None:
-                result["thought_signature_part"] = kind
+        carrier = thought_signature_extra(strict_signature_bytes(sig), kind)
+        if carrier:
+            result.update(carrier["google"])
     return {"google": result} if result else None
 
 
@@ -279,7 +265,7 @@ class _History:
             _field_error(f"{param}.call_id", "duplicate ID or too many calls in this batch")
         name = _name(item.get("name"), f"{param}.name")
         arguments = _text(item.get("arguments"), f"{param}.arguments", nonempty=True)
-        if (plain_argument_is_blank(arguments) if type(arguments) is str else not arguments.strip()):
+        if argument_text_is_blank(arguments):
             _field_error(f"{param}.arguments", "must contain a JSON object")
         parse_tool_arguments(arguments, label=f"{param}.arguments")
         call = {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
@@ -428,16 +414,38 @@ def _parse_responses_tool_choice(choice, allowed):
     return choice, chat_choice
 
 
-def parse_responses_request(body):
-    body = _fields(body, _KNOWN_FIELDS, "body")
+def _parse_responses_model(body):
     model = _text(body.get("model"), "model", nonempty=True, maximum=1024)
     if not model.strip() or model != model.strip():
         _field_error("model", "must be a nonempty model name without surrounding whitespace")
     if get_profile(model)["is_image"] or has_search_suffix(model):
         _field_error("model", "this endpoint supports text/function models, not image or search aliases")
+    return model
 
-    store = _optional_bool(body.get("store"), "store", False)
-    if store:
+
+def _parse_responses_text_format(body):
+    if (text := body.get("text")) is None:
+        return
+    _fields(text, {"format"}, "text")
+    fmt = text.get("format")
+    if fmt is not None and _fields(fmt, {"type"}, "text.format").get("type") != "text":
+        _field_error("text.format", "only type text is supported")
+
+
+def _parse_responses_reasoning(body):
+    if (reasoning := body.get("reasoning")) is None:
+        return None
+    _fields(reasoning, {"effort", "summary"}, "reasoning")
+    effort = reasoning.get("effort")
+    if effort not in (None, "none", "minimal", "low", "medium", "high", "xhigh"):
+        _field_error("reasoning.effort", "unsupported reasoning effort")
+    if reasoning.get("summary") is not None:
+        _field_error("reasoning.summary", "OpenAI reasoning summaries are not supported")
+    return effort
+
+
+def _parse_responses_options(body):
+    if _optional_bool(body.get("store"), "store", False):
         _field_error("store", "must be false; this gateway does not store Responses")
     if _optional_bool(body.get("background"), "background", False):
         _field_error("background", "background mode is not supported")
@@ -445,24 +453,12 @@ def parse_responses_request(body):
         _field_error("include", "extra output inclusions (including encrypted_content) are not supported")
     if body.get("truncation") not in (None, "disabled"):
         _field_error("truncation", "automatic truncation is not supported")
-    if (text := body.get("text")) is not None:
-        _fields(text, {"format"}, "text")
-        fmt = text.get("format")
-        if fmt is not None and _fields(fmt, {"type"}, "text.format").get("type") != "text":
-            _field_error("text.format", "only type text is supported")
-    effort = None
-    if (reasoning := body.get("reasoning")) is not None:
-        _fields(reasoning, {"effort", "summary"}, "reasoning")
-        effort = reasoning.get("effort")
-        if effort not in (None, "none", "minimal", "low", "medium", "high", "xhigh"):
-            _field_error("reasoning.effort", "unsupported reasoning effort")
-        if reasoning.get("summary") is not None:
-            _field_error("reasoning.summary", "OpenAI reasoning summaries are not supported")
-    instructions = body.get("instructions")
-    if instructions is not None:
-        instructions = _text(instructions, "instructions")
+    _parse_responses_text_format(body)
+    return _parse_responses_reasoning(body)
+
+
+def _parse_responses_input(instructions, items):
     history = _History(instructions)
-    items = body.get("input")
     if isinstance(items, str):
         history.add({"role": "user", "content": items}, "input")
     elif isinstance(items, list) and 0 < len(items) <= _MAX_HISTORY_ITEMS:
@@ -470,17 +466,29 @@ def parse_responses_request(body):
             history.add(item, f"input[{i}]")
     else:
         _field_error("input", "must be a string or a nonempty array with full explicit history")
-    messages = history.finish()
+    return history.finish()
 
+
+def _parse_responses_limits(body):
+    maximum = body.get("max_output_tokens")
+    if maximum is not None and (type(maximum) is not int or not 16 <= maximum <= 2**31 - 1):
+        _field_error("max_output_tokens", "must be an integer between 16 and 2147483647")
+    return maximum, _number(body.get("temperature"), "temperature", 2), _number(body.get("top_p"), "top_p", 1)
+
+
+def parse_responses_request(body):
+    body = _fields(body, _KNOWN_FIELDS, "body")
+    model = _parse_responses_model(body)
+    effort = _parse_responses_options(body)
+    instructions = body.get("instructions")
+    if instructions is not None:
+        instructions = _text(instructions, "instructions")
+    messages = _parse_responses_input(instructions, body.get("input"))
     allowed, public_tools, chat_tools = _parse_responses_tools(body.get("tools"))
     choice, chat_choice = _parse_responses_tool_choice(body.get("tool_choice"), allowed)
     parallel = _optional_bool(body.get("parallel_tool_calls"), "parallel_tool_calls", True)
     stream = _optional_bool(body.get("stream"), "stream", False)
-    maximum = body.get("max_output_tokens")
-    if maximum is not None and (type(maximum) is not int or not 16 <= maximum <= 2**31 - 1):
-        _field_error("max_output_tokens", "must be an integer between 16 and 2147483647")
-    temperature = _number(body.get("temperature"), "temperature", 2)
-    top_p = _number(body.get("top_p"), "top_p", 1)
+    maximum, temperature, top_p = _parse_responses_limits(body)
 
     chat = OpenAIRequest(
         model=model, messages=messages, tools=chat_tools, tool_choice=chat_choice,
@@ -538,21 +546,8 @@ def _completion_message(message):
     return message
 
 
-def completion_to_response(completion, base):
-    """Return the public Response plus an exact tool-origin choice, if any."""
-    choices = completion.get("choices") if isinstance(completion, dict) else None
-    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
-        raise IncompleteResponseError("Upstream completion must contain one candidate.")
-    choice = choices[0]
-    finish = choice.get("finish_reason")
-    if finish not in ("stop", "tool_calls", "length", "content_filter"):
-        raise IncompleteResponseError("Upstream completion lacks a supported finish reason.")
-    message = _completion_message(choice.get("message"))
-    incomplete = _TOKEN_STATUS.get(finish)
-    status = "incomplete" if incomplete else "completed"
-    output, public_turn = [], dict(message)
-    public_turn.pop("extra_content", None)
-    visible_owner = None
+def _completion_output(message, status):
+    output, visible_owner = [], None
     reasoning = message.get("reasoning_content")
     if reasoning:
         visible_owner = {"id": "rs_" + uuid4().hex, "type": "reasoning", "status": status,
@@ -568,43 +563,80 @@ def completion_to_response(completion, base):
         visible_owner = {"id": "msg_" + uuid4().hex, "type": "message", "role": "assistant",
                          "status": status, "content": content}
         output.append(visible_owner)
-    calls = message.get("tool_calls") or []
-    tool_items, proof_calls = [], []
+    return output, visible_owner
+
+
+def _completion_call_item(call, names, ids):
+    try:
+        if call["type"] != "function":
+            raise ValueError()
+        call_id = _text(call["id"], "call_id", nonempty=True, maximum=_MAX_ID)
+        name = _name(call["function"]["name"], "name")
+        arguments = _text(call["function"]["arguments"], "arguments", nonempty=True)
+        if call_id in ids or name not in names or argument_text_is_blank(arguments):
+            raise ValueError()
+        parse_tool_arguments(arguments)
+        extra = _call_extra(call, "function_call")
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise IncompleteResponseError("Upstream completion contains an invalid or undeclared function call.") from None
+    ids.add(call_id)
+    item = {"id": "fc_" + uuid4().hex, "type": "function_call", "status": "completed",
+            "call_id": call_id, "name": name, "arguments": arguments}
+    proof_call = {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+    if extra:
+        # Public item and private proof projection must not alias.
+        item["extra_content"] = copy.deepcopy(extra)
+        proof_call["extra_content"] = copy.deepcopy(extra)
+    withheld = bool(not extra and google_metadata(call).get("thought_signature"))
+    return item, proof_call, withheld
+
+
+def _completion_tool_items(message, finish, calls, base):
+    if len(calls) > MAX_TOOL_CALLS or bool(calls) != (finish == "tool_calls"):
+        raise IncompleteResponseError("Upstream completion does not contain a consistent tool batch.")
+    choice_mode = base["tool_choice"]
+    if (choice_mode == "none" and calls or not calls and (choice_mode == "required" or isinstance(choice_mode, dict))):
+        raise IncompleteResponseError("Upstream completion did not honor tool_choice.")
+    names = {tool["name"] for tool in base["tools"]}
+    if isinstance(choice_mode, dict):
+        names = {choice_mode["name"]}
+    ids, tool_items, proof_calls = set(), [], []
     withheld = False
+    for call in calls:
+        item, proof_call, dropped = _completion_call_item(call, names, ids)
+        tool_items.append(item)
+        proof_calls.append(proof_call)
+        withheld |= dropped
+    return tool_items, proof_calls, withheld
+
+
+def _completion_proof(message, finish, proof_calls, tool_items, withheld, extra, refusal):
+    # A delivered tool batch with an unreplayable source can look exactly
+    # like an older valid reply to a client that drops extensions. Its public
+    # identity can veto guessing, but it must not authorize any carrier.
+    # Refusal blocks are not representable by the shared plain-history proof.
+    if not proof_calls or refusal:
+        return None
+    public_turn = dict(message)
+    public_turn.pop("extra_content", None)
+    if extra:
+        public_turn["extra_content"] = copy.deepcopy(extra)
+    public_turn["tool_calls"] = proof_calls
+    return {"finish_reason": finish, "message": public_turn, "withheld": withheld,
+            "item_witness": responses_item_witness([responses_item_token(item["id"]) for item in tool_items])}
+
+
+def completion_to_response(completion, base):
+    """Return the public Response plus an exact tool-origin choice, if any."""
+    choices = completion.get("choices") if isinstance(completion, dict) else None
+    message, finish, calls = completed_choice_parts(choices)
+    message = _completion_message(message)
+    incomplete = _TOKEN_STATUS.get(finish)
+    status = "incomplete" if incomplete else "completed"
+    output, visible_owner = _completion_output(message, status)
+    tool_items, proof_calls, withheld = [], [], False
     if not incomplete:
-        if not isinstance(calls, list) or len(calls) > MAX_TOOL_CALLS or bool(calls) != (finish == "tool_calls"):
-            raise IncompleteResponseError("Upstream completion does not contain a consistent tool batch.")
-        choice_mode = base["tool_choice"]
-        if (choice_mode == "none" and calls or not calls and (choice_mode == "required" or isinstance(choice_mode, dict))):
-            raise IncompleteResponseError("Upstream completion did not honor tool_choice.")
-        names = {tool["name"] for tool in base["tools"]}
-        if isinstance(choice_mode, dict):
-            names = {choice_mode["name"]}
-        ids = set()
-        for call in calls:
-            try:
-                if call["type"] != "function":
-                    raise ValueError()
-                call_id = _text(call["id"], "call_id", nonempty=True, maximum=_MAX_ID)
-                name = _name(call["function"]["name"], "name")
-                arguments = _text(call["function"]["arguments"], "arguments", nonempty=True)
-                if (call_id in ids or name not in names or (
-                        plain_argument_is_blank(arguments) if type(arguments) is str else not arguments.strip())):
-                    raise ValueError()
-                parse_tool_arguments(arguments)
-                extra = _call_extra(call, "function_call")
-            except (KeyError, TypeError, ValueError, RecursionError):
-                raise IncompleteResponseError("Upstream completion contains an invalid or undeclared function call.") from None
-            ids.add(call_id)
-            item = {"id": "fc_" + uuid4().hex, "type": "function_call", "status": "completed",
-                    "call_id": call_id, "name": name, "arguments": arguments}
-            proof_call = {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
-            if extra:
-                item["extra_content"] = proof_call["extra_content"] = extra
-            elif google_metadata(call).get("thought_signature"):
-                withheld = True  # A discarded carrier is not evidence of an unsigned slot.
-            tool_items.append(item)
-            proof_calls.append(proof_call)
+        tool_items, proof_calls, withheld = _completion_tool_items(message, finish, calls, base)
         if not output and not tool_items:
             raise IncompleteResponseError("Upstream completion does not contain a deliverable output item.")
 
@@ -612,32 +644,25 @@ def completion_to_response(completion, base):
     extra = _valid_assistant_extra(message, source_extra) if not incomplete else None
     withheld |= bool(source_extra and source_extra != extra)
     if extra:
-        public_turn["extra_content"] = extra
         if visible_owner:
-            visible_owner["extra_content"] = extra
+            visible_owner["extra_content"] = copy.deepcopy(extra)
         elif tool_items:
             # When the generation contains only calls, there is no ordinary
             # public item to hold e.g. a native signature-only Part.
-            tool_items[0].setdefault("extra_content", {})["vertex2openai"] = {_ASSISTANT_EXTRA: extra}
+            tool_items[0].setdefault("extra_content", {})["vertex2openai"] = {
+                _ASSISTANT_EXTRA: copy.deepcopy(extra)}
             # Item extension and private per-call projection cannot alias.
             if "extra_content" in proof_calls[0]:
-                proof_calls[0]["extra_content"] = {"google": proof_calls[0]["extra_content"]["google"]}
+                proof_calls[0]["extra_content"] = {
+                    "google": copy.deepcopy(proof_calls[0]["extra_content"]["google"])}
     output.extend(tool_items)
     output_envelope = {
         **base, "status": status, "completed_at": int(time.time()) if status == "completed" else None,
         "output": output, "usage": _usage(completion.get("usage")),
         "incomplete_details": {"reason": incomplete} if incomplete else None,
     }
-    # A delivered tool batch with an unreplayable source can look exactly
-    # like an older valid reply to a client that drops extensions. Its public
-    # identity can veto guessing, but it must not authorize any carrier.
-    # Refusal blocks are not representable by the shared plain-history proof.
-    proof = None
-    if proof_calls and not refusal:
-        public_turn["tool_calls"] = proof_calls
-        proof = {"finish_reason": finish, "message": public_turn, "withheld": withheld,
-                 "item_witness": responses_item_witness([responses_item_token(item["id"]) for item in tool_items])}
-    return output_envelope, proof
+    return output_envelope, _completion_proof(
+        message, finish, proof_calls, tool_items, withheld, extra, message.get("refusal"))
 
 
 _SSE_SLICE = 16 * 1024

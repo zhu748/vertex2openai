@@ -36,7 +36,7 @@ import math
 import re
 import secrets
 from collections.abc import Callable, Mapping
-from datetime import date
+from datetime import UTC, date, datetime
 from functools import cache
 from typing import Any, Optional
 
@@ -44,13 +44,20 @@ from catalog_pagination import anthropic_model_page
 from model_capabilities import split_model_alias
 from model_resource import model_id_for_policy
 from models import OpenAIMessage, OpenAIRequest
-from protocol_errors import anthropic_error_type as anthropic_error_type, new_request_id as new_request_id
-from tool_arguments import parse_tool_arguments, plain_argument_is_blank
-from tool_policy import validate_model_tool_choice
-from response_validation import IncompleteResponseError
-from thought_signatures import google_metadata, has_partial_projection, ordinary_part_metadata
+from protocol_errors import anthropic_error_type as anthropic_error_type
+from response_validation import IncompleteResponseError, completed_choice_parts
+from schema_validation import (SchemaValidationError, sanitize_for_gemini, validate_json_schema,
+                               validate_tool_name_identity, validate_tool_strict)
 from signature_origin import VisibleText, is_unrestorable_tool_terminal
-from schema_validation import SchemaValidationError, validate_json_schema, sanitize_for_gemini, validate_tool_name_identity, validate_tool_strict
+from thought_signatures import (checked_part_order, google_metadata, has_partial_projection,
+                                ordinary_part_metadata)
+from tool_arguments import argument_text_is_blank, parse_tool_arguments
+from tool_policy import validate_model_tool_choice
+from tool_stream import MAX_TOOL_CALLS, MAX_TOOL_STREAM_BYTES
+from usage import estimate_token_count as _estimate_token_count, newline_fragments
+
+# 工具参数流的上限与 tool_stream（Express 通道重组器）共用同一份定义。
+MAX_STREAM_TOOL_CALLS = MAX_TOOL_CALLS
 
 # ============================================================
 # 错误与 ID 生成
@@ -261,6 +268,25 @@ def _block_dict(block: Any, label: str) -> dict:
     raise ClaudeRequestError(f"{label} must be an object")
 
 
+def _block_text(block: dict, label: str, *, allow_missing: bool = False) -> Optional[str]:
+    """Validate one text block; ``allow_missing`` skips a cache-control-only placeholder."""
+    if block.get("type") != "text":
+        raise ClaudeRequestError(f"{label} has unsupported type {block.get('type')!r}")
+    text = block.get("text")
+    if text is None and allow_missing:
+        return None
+    if not isinstance(text, str):
+        raise ClaudeRequestError(f"{label}.text must be a string")
+    return text
+
+
+def _json_dumps_strict(value: Any, label: str) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        raise ClaudeRequestError(f"{label} must contain valid JSON values") from None
+
+
 def _instruction_text(content: Any, label: str) -> str:
     """system 参数 / system、developer 消息的文本提取（string 或 text 块数组）。"""
     if content is None:
@@ -271,13 +297,9 @@ def _instruction_text(content: Any, label: str) -> str:
         texts = []
         for i, block in enumerate(content):
             block = _block_dict(block, f"{label}[{i}]")
-            if block.get("type") != "text":
-                raise ClaudeRequestError(f"{label}[{i}] has unsupported type {block.get('type')!r}")
-            text = block.get("text")
+            text = _block_text(block, f"{label}[{i}]", allow_missing=True)
             if text is None:  # 仅 cache_control 的占位块
                 continue
-            if not isinstance(text, str):
-                raise ClaudeRequestError(f"{label}[{i}].text must be a string")
             texts.append(text)
         return "\n".join(texts)
     raise ClaudeRequestError(f"{label} must be a string or an array of content blocks")
@@ -346,10 +368,7 @@ def _append_user_blocks(label: str, content: list, openai_messages: list) -> Non
         block = _block_dict(block, block_label)
         btype = block.get("type")
         if btype == "text":
-            text = block.get("text")
-            if not isinstance(text, str):
-                raise ClaudeRequestError(f"{block_label}.text must be a string")
-            regular.append({"type": "text", "text": text})
+            regular.append({"type": "text", "text": _block_text(block, block_label)})
         elif btype == "image":
             source = block.get("source")
             if not isinstance(source, dict):
@@ -379,10 +398,7 @@ def _append_user_blocks(label: str, content: list, openai_messages: list) -> Non
                 # Gemini FunctionResponse uses its error key to distinguish
                 # execution failures from successful outputs. Preserve this
                 # across both transports and the text compatibility fallback.
-                try:
-                    result = json.dumps({"error": result}, ensure_ascii=False, allow_nan=False)
-                except (TypeError, ValueError, RecursionError):
-                    raise ClaudeRequestError(f"{block_label}.content must contain valid JSON values") from None
+                result = _json_dumps_strict({"error": result}, f"{block_label}.content")
             flush()  # 普通 blocks 与 tool_result 分属不同轮次
             openai_messages.append(OpenAIMessage(
                 role="tool",
@@ -406,9 +422,7 @@ def _append_assistant_blocks(label: str, content: list, openai_messages: list) -
         block = _block_dict(block, block_label)
         btype = block.get("type")
         if btype == "text":
-            text = block.get("text")
-            if not isinstance(text, str):
-                raise ClaudeRequestError(f"{block_label}.text must be a string")
+            text = _block_text(block, block_label)
             texts.append(text)
             order.append({"type": "ordinary", "index": len(ordinary)})
             ordinary.append(ordinary_part_metadata("text", text, None))
@@ -424,10 +438,7 @@ def _append_assistant_blocks(label: str, content: list, openai_messages: list) -
                 args = {}
             if not isinstance(args, dict):
                 raise ClaudeRequestError(f"{block_label}.input must be an object")
-            try:
-                args_str = json.dumps(args, ensure_ascii=False, allow_nan=False)
-            except (TypeError, ValueError, RecursionError):
-                raise ClaudeRequestError(f"{block_label}.input must contain valid JSON values") from None
+            args_str = _json_dumps_strict(args, f"{block_label}.input")
             order.append({"type": "tool_call", "index": len(tool_calls)})
             tool_calls.append({"id": call_id, "type": "function",
                                "function": {"name": name, "arguments": args_str}})
@@ -698,6 +709,40 @@ def _parse_claude_tool_choice(raw_choice: Any, tools: list[dict], internal_model
     return tool_choice, parallel_tool_calls
 
 
+def _request_reasoning_effort(body: dict) -> tuple[Optional[dict], Optional[str]]:
+    """thinking + output_config → (response_format, effective reasoning effort)."""
+    thinking_effort, thinking_pinned = _parse_thinking_block(body)
+    response_format, effort_intent = _parse_output_config(body)
+    effort = thinking_effort
+    if effort_intent is not _EFFORT_UNSET and not thinking_pinned:
+        effort = effort_intent
+    return response_format, effort
+
+
+def _parse_stop_sequences(body: dict) -> Optional[list[str]]:
+    stop_sequences = body.get("stop_sequences")
+    if stop_sequences is None:
+        return None
+    if not isinstance(stop_sequences, list):
+        raise ClaudeRequestError("stop_sequences must be an array of strings")
+    for si, value in enumerate(stop_sequences):
+        if not isinstance(value, str):
+            raise ClaudeRequestError(f"stop_sequences[{si}] must be a string")
+    return stop_sequences
+
+
+def _parse_top_k(body: dict) -> Optional[int]:
+    top_k = body.get("top_k")
+    if top_k is not None and (isinstance(top_k, bool) or not isinstance(top_k, int)):
+        raise ClaudeRequestError("top_k must be an integer")
+    return top_k
+
+
+def _parse_stream_flag(body: dict) -> bool:
+    stream_flag = body.get("stream")
+    return stream_flag is True or (isinstance(stream_flag, str) and stream_flag.strip().lower() == "true")
+
+
 def anthropic_to_openai_request(body: dict, internal_model: str,
                                 require_max_tokens: bool = True) -> OpenAIRequest:
     """Anthropic Messages 请求体 → 内部 OpenAIRequest。
@@ -708,19 +753,9 @@ def anthropic_to_openai_request(body: dict, internal_model: str,
     if not isinstance(body, dict):
         raise ClaudeRequestError("request body must be a JSON object")
 
-    # ---- max_tokens：类型校验（必填性在路由层）----
     max_tokens = _parse_max_tokens(body, require_max_tokens)
-
-    # ---- thinking：budget_tokens → reasoning_effort ----
-    extras: dict[str, Any] = {}
-    thinking_effort, thinking_pinned = _parse_thinking_block(body)
-    if thinking_effort is not None:
-        extras["reasoning_effort"] = thinking_effort
-
-    # ---- output_config.effort → reasoning_effort（仅在 thinking 未钉住时生效，对齐 vertex-master）----
-    response_format, effort_intent = _parse_output_config(body)
-    if effort_intent is not _EFFORT_UNSET and not thinking_pinned:
-        extras["reasoning_effort"] = effort_intent
+    # thinking.budget_tokens / output_config.effort → reasoning_effort
+    response_format, reasoning_effort = _request_reasoning_effort(body)
 
     # ---- 顶层 system ----
     openai_messages: list[OpenAIMessage] = []
@@ -735,22 +770,9 @@ def anthropic_to_openai_request(body: dict, internal_model: str,
     tools = _convert_tools(body.get("tools"))
     tool_choice, parallel_tool_calls = _parse_claude_tool_choice(body.get("tool_choice"), tools, internal_model)
 
-    # ---- stop_sequences ----
-    stop_sequences = body.get("stop_sequences")
-    if stop_sequences is not None:
-        if not isinstance(stop_sequences, list):
-            raise ClaudeRequestError("stop_sequences must be an array of strings")
-        for si, s in enumerate(stop_sequences):
-            if not isinstance(s, str):
-                raise ClaudeRequestError(f"stop_sequences[{si}] must be a string")
-
-    top_k = body.get("top_k")
-    if top_k is not None:
-        if isinstance(top_k, bool) or not isinstance(top_k, int):
-            raise ClaudeRequestError("top_k must be an integer")
-
-    stream_flag = body.get("stream")
-    stream = stream_flag is True or (isinstance(stream_flag, str) and stream_flag.strip().lower() == "true")
+    stop_sequences = _parse_stop_sequences(body)
+    top_k = _parse_top_k(body)
+    stream = _parse_stream_flag(body)
 
     request = OpenAIRequest(
         model=internal_model,
@@ -768,11 +790,11 @@ def anthropic_to_openai_request(body: dict, internal_model: str,
         # Claude 协议的用量在 message_delta 里给出：内部流式开启 include_usage
         # 让上游在流末尾附带一个 usage-only 块（Express 真流式与假流式均支持）。
         stream_options={"include_usage": True} if stream else None,
-        reasoning_effort=extras.get("reasoning_effort"),
+        reasoning_effort=reasoning_effort,
     )
     # Only an explicit Claude thinking.type=disabled maps to this pinned effort.
     # Keep the visibility request independent of the console's level override.
-    request._claude_disable_thinking = thinking_effort == "off"
+    request._claude_disable_thinking = reasoning_effort == "off"
     request._signature_origin_cutoff = origin_cutoff
     return request
 
@@ -856,20 +878,11 @@ def _ordered_completion_blocks(message, tools, omit_thinking):
     if ("".join(texts) != (message.get("content") or "")
             or "".join(thoughts) != (message.get("reasoning_content") or "")):
         return None
+    slots = checked_part_order(order, len(blocks), len(tools))
+    if slots is None:
+        return None
     sources = {"ordinary": blocks, "tool_call": tools}
-    seen, result = set(), []
-    for item in order:
-        if not isinstance(item, dict):
-            return None
-        kind, index = item.get("type"), item.get("index")
-        if (not isinstance(kind, str) or kind not in sources or type(index) is not int
-                or not 0 <= index < len(sources[kind]) or (kind, index) in seen):
-            return None
-        seen.add((kind, index))
-        block = sources[kind][index]
-        if block is not None:
-            result.append(block)
-    return result if len(seen) == len(blocks) + len(tools) else None
+    return [block for kind, index in slots if (block := sources[kind][index]) is not None]
 
 
 def _count_value(value: Any) -> Optional[int]:
@@ -924,22 +937,9 @@ def _anthropic_usage(usage: Any) -> dict:
 
 def _completed_choice(choices: Any) -> tuple[dict, str, list]:
     """A Claude request has exactly one choice. Never infer a finish from HTTP 200."""
-    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
-        raise IncompleteResponseError("上游 OpenAI 响应需要且只能包含一个有效候选。")
-    choice = choices[0]
-    message = choice.get("message")
-    if not isinstance(message, dict) or message.get("role", "assistant") != "assistant":
+    message, finish, calls = completed_choice_parts(choices)
+    if message.get("role", "assistant") != "assistant":
         raise IncompleteResponseError("上游 OpenAI 候选缺少有效的 assistant 消息。")
-    finish = choice.get("finish_reason")
-    if finish not in ("stop", "length", "content_filter", "tool_calls"):
-        raise IncompleteResponseError("上游 OpenAI 候选缺少有效结束原因，回复可能不完整。")
-    for field in ("content", "reasoning_content"):
-        if message.get(field) is not None and not isinstance(message[field], str):
-            raise IncompleteResponseError(f"上游 OpenAI 消息的 {field} 必须是字符串。")
-    raw_calls = message.get("tool_calls")
-    calls = [] if raw_calls is None else raw_calls
-    if not isinstance(calls, list):
-        raise IncompleteResponseError("上游 tool_calls 必须是数组。")
     if finish == "tool_calls" and not calls:
         raise IncompleteResponseError("上游标记工具调用结束，但未返回任何工具调用。")
     if finish == "stop" and not (message.get("content") or message.get("reasoning_content") or calls):
@@ -1003,37 +1003,23 @@ def error_event(err_type: str, message: str) -> str:
     return _sse_event("error", {"type": "error", "error": {"type": err_type, "message": message}})
 
 
-# 工具参数流的上限与 tool_stream（Express 通道重组器）共用同一份定义
-#（2026-11 审查收敛：此前双常量同值异名，改一处漏一处）。
-from tool_stream import MAX_TOOL_CALLS, MAX_TOOL_STREAM_BYTES  # noqa: E402
-MAX_STREAM_TOOL_CALLS = MAX_TOOL_CALLS
-
-
 # A second, whole JSON frame is only appropriate for small, ordinary tool turns.
 # Budget both visible text and its topology copy, plus actual encoded call data.
 _FAKE_ORDER_MAX_CHARS = 64 * 1024
 _FAKE_ORDER_MAX_SLOTS = 64
 
 
-def _bounded_fake_tool_turn(message):
-    calls = message.get("tool_calls")
-    extra = message.get("extra_content")
+def _fake_tool_extra_valid(extra) -> bool:
     if not isinstance(extra, dict):
         return False
     # Dropping a hosted Part does not change the order of remaining public
     # blocks. This formatting-only exception is NOT an accepted origin shape.
-    if extra.keys() != {"google"} and not (extra.keys() == {"google", "vertex2openai"}
-            and has_partial_projection(extra) and len(extra["vertex2openai"]) == 1):
-        return False
-    google = google_metadata(message)
-    parts, order = google.get("ordinary_parts"), google.get("part_order")
-    if (message.get("role") != "assistant"
-            or not message.keys() <= {"role", "content", "reasoning_content", "tool_calls", "extra_content"}
-            or not isinstance(calls, list) or not calls or not isinstance(parts, list) or not parts
-            or len(parts) + len(calls) > _FAKE_ORDER_MAX_SLOTS
-            or not isinstance(order, list) or len(order) != len(parts) + len(calls)
-            or set(google) != {"ordinary_parts", "part_order"}):
-        return False
+    return extra.keys() == {"google"} or (
+        extra.keys() == {"google", "vertex2openai"} and has_partial_projection(extra)
+        and len(extra["vertex2openai"]) == 1)
+
+
+def _fake_tool_reordered(order, parts, calls) -> bool:
     # Narrow to the case which actually loses ordering: visible ordinary after
     # a tool. Unknown metadata, signed ordinary parts, image or empty carriers
     # retain the prior general/media route. Never encode them as Claude fields.
@@ -1047,36 +1033,56 @@ def _bounded_fake_tool_turn(message):
         if slot["type"] == "ordinary" and next_slot["tool_call"]:
             reordered = True
         next_slot[slot["type"]] += 1
-    if not reordered or next_slot != {"ordinary": len(parts), "tool_call": len(calls)}:
-        return False
+    return reordered and next_slot == {"ordinary": len(parts), "tool_call": len(calls)}
+
+
+def _fake_tool_total_chars(message, parts, calls) -> Optional[int]:
     total = 0
     for field in ("content", "reasoning_content"):
         value = message.get(field)
         if value is not None:
             if not isinstance(value, str):
-                return False
+                return None
             total += len(value)
     for part in parts:
         if (not isinstance(part, dict) or set(part) != {"kind", "text"}
                 or part["kind"] not in ("text", "thought") or not isinstance(part["text"], str)):
-            return False
+            return None
         total += len(part["text"])
     for call in calls:
         if (not isinstance(call, dict) or call.get("type") != "function"
                 or not call.keys() <= {"id", "type", "function", "index", "extra_content"}
                 or not isinstance(call.get("function"), dict) or set(call["function"]) != {"name", "arguments"}):
-            return False
+            return None
         fn = call["function"]
         extra = call.get("extra_content")
         if extra is not None and (not isinstance(extra, dict) or set(extra) != {"google"}
                                   or set(google_metadata(call)) != {"thought_signature"}):
-            return False
+            return None
         sig = google_metadata(call).get("thought_signature", "")
         for value in (call.get("id"), fn.get("name"), fn.get("arguments"), sig):
             if not isinstance(value, str):
-                return False
+                return None
             total += len(value)
-    return total <= _FAKE_ORDER_MAX_CHARS
+    return total
+
+
+def _bounded_fake_tool_turn(message):
+    calls = message.get("tool_calls")
+    if not _fake_tool_extra_valid(message.get("extra_content")):
+        return False
+    google = google_metadata(message)
+    parts, order = google.get("ordinary_parts"), google.get("part_order")
+    if (message.get("role") != "assistant"
+            or not message.keys() <= {"role", "content", "reasoning_content", "tool_calls", "extra_content"}
+            or not isinstance(calls, list) or not calls or not isinstance(parts, list) or not parts
+            or len(parts) + len(calls) > _FAKE_ORDER_MAX_SLOTS
+            or not isinstance(order, list) or len(order) != len(parts) + len(calls)
+            or set(google) != {"ordinary_parts", "part_order"}
+            or not _fake_tool_reordered(order, parts, calls)):
+        return False
+    total = _fake_tool_total_chars(message, parts, calls)
+    return total is not None and total <= _FAKE_ORDER_MAX_CHARS
 
 
 class ClaudeStreamState:
@@ -1154,7 +1160,7 @@ class ClaudeStreamState:
             for index, call in enumerate(delta["tool_calls"]):
                 ident, raw = call["id"], call["function"]["arguments"]
                 if (type(call.get("index")) is not int or call["index"] != index or not ident.strip()
-                        or ident in seen or (plain_argument_is_blank(raw) if type(raw) is str else not raw.strip())):
+                        or ident in seen or argument_text_is_blank(raw)):
                     raise IncompleteResponseError("上游已完成的工具调用缺少唯一 ID 或完整参数。")
                 seen.add(ident)
                 tool = _tool_use_block(call)  # Validate the whole batch before any tool_use.
@@ -1491,10 +1497,6 @@ class ClaudeStreamState:
 # （2026-11 审查收敛：此前两处平行正则区间不同，同一文本 token 估算分叉）。
 # QUA-P2-4：估算公式同样收敛到 usage 单实现（estimate_text_tokens 兼容包装
 # 已于 2026-12 删除，模块外无调用方）。
-from usage import estimate_token_count as _estimate_token_count, newline_fragments  # noqa: E402
-from datetime import UTC
-
-
 def _count_tool_json(value):
     try:
         return json.dumps(value or {}, ensure_ascii=False)
@@ -1576,8 +1578,6 @@ def anthropic_models_payload(available_models: list, catalog_variants: Optional[
     生产调用传入可选路变体和已解析的 Claude 别名；空映射表示没有
     已知可用的别名。单参数调用保留根据原始模型名展开的旧格式。
     """
-    from datetime import datetime
-
     now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     labels: dict[str, str] = {}  # insertion order: aliases first, then first occurrence of every variant
 

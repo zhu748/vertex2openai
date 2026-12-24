@@ -28,6 +28,7 @@ from response_validation import (
     native_part_has_reply,
 )
 from retry_policy import (
+    advisory_fits,
     is_retryable_exception,
     is_retryable_message,
     is_retryable_status,
@@ -348,6 +349,48 @@ async def cookie_retry_backoff_heartbeats(request: Request, *, retry_after: Opti
                                   error=error, label=label, log_tag=log_tag)
     async for frame in retry_heartbeats(delay, request=request):
         yield frame
+
+
+class CookieBackoffPolicy:
+    """Cookie 通道单次交付/桥接的重试预算与退避等待策略（OpenAI 与原生桥共用）。"""
+
+    def __init__(self, fastapi_request: Request, retry_max: int, backoff_sec: float, jitter_sec: float,
+                 *, log_tag: str = "[Studio]") -> None:
+        self.fastapi_request = fastapi_request
+        self.retry_max = retry_max
+        self.backoff_sec = backoff_sec
+        self.jitter_sec = jitter_sec
+        self.log_tag = log_tag
+
+    @classmethod
+    def from_gen(cls, gen: Any) -> "CookieBackoffPolicy":
+        return cls(gen.fastapi_request, gen.retry_max, gen.backoff_sec, gen.jitter_sec)
+
+    def allows_status(self, code: int, attempt: int, retry_after: Optional[str], *,
+                      deadline: Optional[float] = None) -> bool:
+        return (attempt < self.retry_max and is_retryable_status(code)
+                and advisory_fits(retry_after, self.fastapi_request, deadline=deadline))
+
+    async def wait(self, attempt: int, *, error: str, label: str, retry_after: Optional[str] = None) -> bool:
+        """退避等待：True=继续下一次尝试，False=客户端已断开（调用方按各自交付形态收尾）。"""
+        return await cookie_retry_backoff(
+            self.fastapi_request,
+            retry_after=retry_after,
+            backoff_sec=self.backoff_sec,
+            attempt=attempt,
+            jitter_sec=self.jitter_sec,
+            error=error,
+            label=label,
+            log_tag=self.log_tag,
+        )
+
+    def heartbeats(self, attempt: int, *, error: str, label: str, retry_after: Optional[str],
+                   log_tag: Optional[str] = None) -> AsyncIterator[str]:
+        return cookie_retry_backoff_heartbeats(
+            self.fastapi_request, retry_after=retry_after, backoff_sec=self.backoff_sec,
+            attempt=attempt, jitter_sec=self.jitter_sec, error=error, label=label,
+            log_tag=log_tag if log_tag is not None else self.log_tag,
+        )
 
 
 class StreamRequestError(str):

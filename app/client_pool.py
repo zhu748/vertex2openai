@@ -105,6 +105,16 @@ class PoolCapacityError(RuntimeError):
     code = 503
 
 
+async def _close_quietly(close) -> None:
+    """Run one client close callable, swallowing teardown errors (debug only)."""
+    try:
+        result = close()
+        if inspect.isawaitable(result):
+            await result
+    except Exception as exc:
+        log.debug(f"[客户端池] 关闭客户端失败（已忽略）：{type(exc).__name__}: {exc}")
+
+
 class _GracefulCloser:
     """Retain retired clients for reuse; never force-close an active client."""
 
@@ -148,14 +158,6 @@ class _GracefulCloser:
             self._retired.pop(entry[1], None)
         return entry
 
-    async def _close(self, close):
-        try:
-            result = close()
-            if inspect.isawaitable(result):
-                await result
-        except Exception:
-            pass
-
     def ensure_capacity(self, count=1):
         # Discard the oldest idle retired clients before refusing active churn.
         if len(self._pending) + count <= self._max_pending:
@@ -167,7 +169,7 @@ class _GracefulCloser:
                 continue
             self._detach(task)
             task.cancel()
-            closing = asyncio.get_running_loop().create_task(self._close(close))
+            closing = asyncio.get_running_loop().create_task(_close_quietly(close))
             self._tasks.add(closing)
             closing.add_done_callback(self._tasks.discard)
         if len(self._pending) + count > self._max_pending:
@@ -191,7 +193,7 @@ class _GracefulCloser:
                     continue
                 entry = self._detach(asyncio.current_task())
                 if entry is not None:
-                    await self._close(close)
+                    await _close_quietly(close)
                 return
 
         loop = asyncio.get_running_loop()
@@ -212,12 +214,7 @@ class _GracefulCloser:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         for _, (close, _key, _resource) in pending:
-            try:
-                result = close()
-                if inspect.isawaitable(result):
-                    await result
-            except Exception:
-                pass
+            await _close_quietly(close)
 
 
 closer = _GracefulCloser()
@@ -314,19 +311,9 @@ class SdkClientPool:
 def _make_sdk_closer(client: Any) -> Callable[[], Any]:
     """genai.Client 的完整关闭：同步 + 异步底层 httpx 客户端都关。"""
 
-    def _close():
-        try:
-            client.close()                    # 同步 httpx 客户端（本服务只用 aio，池为空，关起来很快）
-        except Exception:
-            pass
-
-        async def _aclose():
-            try:
-                await client.aio.aclose()     # 异步 httpx 客户端（真正承载流量的那个）
-            except Exception:
-                pass
-
-        return _aclose()
+    async def _close():
+        await _close_quietly(client.close)      # 同步 httpx 客户端（本服务只用 aio，池为空，关起来很快）
+        await _close_quietly(client.aio.aclose)  # 异步 httpx 客户端（真正承载流量的那个）
 
     return _close
 
@@ -384,10 +371,7 @@ class LeasedAsyncClientPool:
 
 def _make_async_closer(client: Any) -> Callable[[], Any]:
     async def _aclose():
-        try:
-            await client.aclose()
-        except Exception:
-            pass
+        await _close_quietly(client.aclose)
 
     return _aclose
 

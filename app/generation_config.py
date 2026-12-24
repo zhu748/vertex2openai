@@ -27,6 +27,18 @@ _IMAGE_SAFETY_CATEGORIES = (
     "IMAGE_HARASSMENT",
     "IMAGE_SEXUALLY_EXPLICIT",
 )
+_REQUEST_PARAMETERS = (
+    ("temperature", "temperature"),
+    ("top_p", "top_p"),
+    ("top_k", "top_k"),
+    ("seed", "seed"),
+    ("n", "candidate_count"),
+)
+_SAMPLING_DEFAULTS = (
+    ("temperature", "default_temperature"),
+    ("top_p", "default_top_p"),
+    ("max_output_tokens", "default_max_tokens"),
+)
 
 
 def _system_instruction(request: OpenAIRequest) -> str | None:
@@ -48,16 +60,9 @@ def _system_instruction(request: OpenAIRequest) -> str | None:
 
 
 def _request_parameters(request: OpenAIRequest) -> dict[str, Any]:
-    names = {
-        "temperature": "temperature",
-        "top_p": "top_p",
-        "top_k": "top_k",
-        "seed": "seed",
-        "n": "candidate_count",
-    }
     result = {
         target: getattr(request, source)
-        for source, target in names.items()
+        for source, target in _REQUEST_PARAMETERS
         if getattr(request, source) is not None
     }
     max_tokens = request.max_tokens if request.max_tokens is not None else request.max_completion_tokens
@@ -132,6 +137,10 @@ def _tool_choice(choice: str | dict | None) -> dict:
     return {}
 
 
+def _tool_choice_disabled(request: OpenAIRequest) -> bool:
+    return isinstance(request.tool_choice, str) and request.tool_choice.lower() == "none"
+
+
 def _configure_images(config: dict, request: OpenAIRequest, settings: dict, profile: dict) -> list[dict]:
     config["response_modalities"] = ["TEXT", "IMAGE"]
     if "nano-banana" in model_id_for_policy(request.model).lower():
@@ -155,10 +164,43 @@ def _configure_images(config: dict, request: OpenAIRequest, settings: dict, prof
 
     # 生图仅保留明确声明且未被禁用的搜索，不下发自定义函数。
     declared_search = any(is_builtin_search_tool(tool) for tool in request.tools or [])
-    disabled = isinstance(request.tool_choice, str) and request.tool_choice.lower() == "none"
+    disabled = _tool_choice_disabled(request)
     return (
         [{"google_search": {}}] if declared_search and not disabled and profile.get("supports_search") else []
     )
+
+
+def _configure_text_tools(request: OpenAIRequest, config: dict, profile: dict, sampling: dict) -> list[dict]:
+    disabled = _tool_choice_disabled(request)
+    # Validation already checks client schemas. Do not convert them again
+    # when the request explicitly disables every tool.
+    tools = [] if disabled else _function_tools(request)
+    declared_names = {declaration["name"] for tool in tools
+                      for declaration in tool.get("function_declarations", [])}
+    forced_search = is_forced_builtin_search(request)
+    declared_search = any(is_builtin_search_tool(tool) for tool in request.tools or [])
+    if not disabled:
+        if forced_search:
+            tools = [{"google_search": {}}] if profile["supports_search"] else []
+        elif declared_search and profile["supports_search"]:
+            tools.append({"google_search": {}})
+    for key, default_key in _SAMPLING_DEFAULTS:
+        if config.get(key) is None and sampling.get(default_key) is not None:
+            config[key] = sampling[default_key]
+    tool_config = _tool_choice(request.tool_choice)
+    allowed_override = getattr(request, "_allowed_function_names", None)
+    if tool_config and allowed_override:
+        allowed = [name for name in allowed_override if name in declared_names]
+        if allowed:
+            tool_config = {
+                "function_calling_config": {
+                    **tool_config["function_calling_config"],
+                    "allowed_function_names": allowed,
+                }
+            }
+    if tool_config and not disabled and not forced_search and declared_names:
+        config["tool_config"] = tool_config
+    return tools
 
 
 def create_generation_config(request: OpenAIRequest, *, settings: dict | None = None,
@@ -197,30 +239,7 @@ def create_generation_config(request: OpenAIRequest, *, settings: dict | None = 
     if profile["is_image"]:
         tools = _configure_images(config, request, settings, profile)
     else:
-        disabled = isinstance(request.tool_choice, str) and request.tool_choice.lower() == "none"
-        # Validation already checks client schemas. Do not convert them again
-        # when the request explicitly disables every tool.
-        tools = [] if disabled else _function_tools(request)
-        declared_names = {declaration["name"] for tool in tools
-                          for declaration in tool.get("function_declarations", [])}
-        forced_search = is_forced_builtin_search(request)
-        declared_search = any(is_builtin_search_tool(tool) for tool in request.tools or [])
-        if disabled:
-            tools = []
-        elif forced_search:
-            tools = [{"google_search": {}}] if profile["supports_search"] else []
-        elif declared_search and profile["supports_search"]:
-            tools.append({"google_search": {}})
-        for key, default_key in (
-            ("temperature", "default_temperature"),
-            ("top_p", "default_top_p"),
-            ("max_output_tokens", "default_max_tokens"),
-        ):
-            if config.get(key) is None and sampling.get(default_key) is not None:
-                config[key] = sampling[default_key]
-        tool_config = _tool_choice(request.tool_choice)
-        if tool_config and not disabled and not forced_search and declared_names:
-            config["tool_config"] = tool_config
+        tools = _configure_text_tools(request, config, profile, sampling)
 
     mc.sanitize_sampling(config, profile)
     if config.get("max_output_tokens") is not None and not profile["is_image"]:

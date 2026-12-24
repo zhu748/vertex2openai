@@ -17,6 +17,7 @@ from console_auth import require_auth
 from console_history import history
 from credential_config import credential_target
 from generation_policy import generation_settings_scope
+from meow_wrapper import should_apply_meow_wrap
 from models import OpenAIMessage, OpenAIRequest
 from request_connection import ClientConnection
 from request_tracking import configure as track_configure
@@ -90,16 +91,21 @@ def _prepare(body):
     request = OpenAIRequest(model=body.model, stream=body.stream, messages=messages,
                             stream_options={"include_usage": True} if body.stream else None)
     label = target[1] if target else "跟随当前全局路由"
-    prefill_active = bool((body.prefill.strip() or settings.get("inject_prefill"))
-                         and settings.get("prefill_mode") != "off"
-                         and profile["requires_user_last_turn"])
-    transport = suffix_mode if f"-antitruncation-{suffix_mode}" in listed_suffixes(model, settings) and not search else None
+    meow_active = should_apply_meow_wrap(request, settings, is_image=image, is_search=search)
+    prefill_active = not meow_active and bool(
+        (body.prefill.strip() or settings.get("inject_prefill"))
+        and settings.get("prefill_mode") != "off"
+        and profile["requires_user_last_turn"]
+    )
+    transport = (suffix_mode if f"-antitruncation-{suffix_mode}" in listed_suffixes(model, settings)
+                 and not search and not meow_active else None)
     payload = {
         "model": body.model, "channel": channel, "project_id": project, "stream": body.stream,
         "message_roles": [message.role for message in messages],
         "thinking": resolve_thinking(model, request, settings, prefill_active),
         "search": search and profile["supports_search"],
         "anti_truncation": {"configured": settings.get("anti_truncation_mode"), "selected": transport},
+        "meow_wrap": meow_active,
         "prefill_mode": settings.get("prefill_mode"), "prefill_active": prefill_active,
         "max_output_tokens": settings.get("default_max_tokens"),
         "first_reply_timeout_seconds": settings.get("first_reply_timeout_seconds"),
@@ -174,18 +180,19 @@ def _usage(usage):
 
 @router.post("/api/lab/run")
 async def lab_run(body: LabBody, request: Request, _auth: bool = Depends(require_auth)):
-    completion, credential, inspection, meta = _prepare(body)
-    track_configure(model=completion.model, protocol="openai", stream=body.stream, channel=meta["channel"])
+    req_obj, credential, inspection, meta = _prepare(body)
+    track_configure(model=req_obj.model, protocol="openai", stream=body.stream, channel=meta["channel"])
 
     async def events():
         started = monotonic()
         first = first_text = last_text = None
         response = None
+        payloads = None
         usage, finish = {}, None
         yield _event("inspect", inspect=inspection)
         try:
             with generation_settings_scope(single_attempt=credential is not None) as policy:
-                response = await call_upstream(completion, request, credential=credential)
+                response = await call_upstream(req_obj, request, credential=credential)
             payloads = _payloads(response, forward_heartbeats=body.stream)
             while True:
                 with generation_settings_scope(snapshot=policy):
@@ -241,8 +248,12 @@ async def lab_run(body: LabBody, request: Request, _auth: bool = Depends(require
                 trace.note_error(message, code)
             yield _error_event(code, message, meta)
         finally:
-            if isinstance(response, StreamingResponse):
-                await await_owned_close(close_stream_response(response))
+            try:
+                if payloads is not None:
+                    await payloads.aclose()
+            finally:
+                if isinstance(response, StreamingResponse):
+                    await await_owned_close(close_stream_response(response))
 
     response = ManagedStreamingResponse(events(), media_type="text/event-stream",
                                         headers={**SSE_NO_BUFFER_HEADERS, **NO_STORE})

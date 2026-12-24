@@ -280,10 +280,21 @@ class LoginHardeningTests(unittest.TestCase):
         self.assertIn("secure", response.headers["set-cookie"].lower())
 
     def test_forwarded_proto_https_makes_cookie_secure(self):
+        console_auth._TRUST_PROXY_HEADERS = True
+        try:
+            response = self.client.post(
+                "/api/login", json={"password": "round17-console-pw"},
+                headers={"x-forwarded-proto": "https"})
+        finally:
+            console_auth._TRUST_PROXY_HEADERS = False
+        self.assertIn("secure", response.headers["set-cookie"].lower())
+
+    def test_forwarded_proto_https_ignored_when_proxy_untrusted(self):
+        console_auth._TRUST_PROXY_HEADERS = False
         response = self.client.post(
             "/api/login", json={"password": "round17-console-pw"},
             headers={"x-forwarded-proto": "https"})
-        self.assertIn("secure", response.headers["set-cookie"].lower())
+        self.assertNotIn("secure", response.headers["set-cookie"].lower())
 
     def test_plain_http_cookie_not_secure(self):
         response = self.client.post("/api/login", json={"password": "round17-console-pw"})

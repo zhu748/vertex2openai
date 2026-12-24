@@ -398,6 +398,7 @@
   }
 
   function fetchStats() {
+    if (currentTab !== 'overview') return Promise.resolve();
     const url = '/api/console/overview?range=' + encodeURIComponent(currentRange);
     return statsPoll.load(url, (d) => {
       window.requestMonitor?.summary(d.requests);
@@ -1517,6 +1518,7 @@
       renderOverview(lastStatsPayload);
       overviewDirty = false;
     }
+    if (tab === 'overview' && previous !== tab) fetchStats();
   }
 
   function switchTab(tab, updateHash = true) {

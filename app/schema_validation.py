@@ -60,12 +60,43 @@ def validate_schema_size(schema: dict, *, label: str = "schema") -> None:
             f"{label} exceeds the {MAX_SCHEMA_SERIALIZED_BYTES}-byte serialized-size limit")
 
 
+def _schema_children(node: dict, path: str):
+    """Yield (child, child_path) for every nested schema position."""
+    for key in _SCHEMA_MAP_KEYS:
+        value = node.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, dict):
+            raise SchemaValidationError(f"{path}.{key} must be an object")
+        for name, child in value.items():
+            if not isinstance(name, str):
+                raise SchemaValidationError(f"{path}.{key} keys must be strings")
+            yield child, f"{path}.{key}.{name}"
+    for key in _SCHEMA_SINGLE_KEYS:
+        value = node.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        if key == "items" and isinstance(value, list):
+            for index, child in enumerate(value):
+                yield child, f"{path}.{key}[{index}]"
+        else:
+            yield value, f"{path}.{key}"
+    for key in _SCHEMA_LIST_KEYS:
+        value = node.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, list):
+            raise SchemaValidationError(f"{path}.{key} must be an array")
+        for index, child in enumerate(value):
+            yield child, f"{path}.{key}[{index}]"
+
+
 def validate_json_schema(schema: Any, *, label: str = "schema") -> None:
     if not isinstance(schema, dict):
         raise SchemaValidationError(f"{label} must be a JSON object")
+    # Serialized-size validation also rejects circular references via json.dumps.
     validate_schema_size(schema, label=label)
     nodes = 0
-    active: set[int] = set()
 
     def visit(node: Any, depth: int, path: str) -> None:
         nonlocal nodes
@@ -76,55 +107,20 @@ def validate_json_schema(schema: Any, *, label: str = "schema") -> None:
             raise SchemaValidationError(f"{label} exceeds maximum node count {MAX_SCHEMA_NODES}")
         if not isinstance(node, dict):
             raise SchemaValidationError(f"{path} must be a JSON object")
-        ident = id(node)
-        if ident in active:
-            raise SchemaValidationError(f"{label} contains a circular reference at {path}")
-        active.add(ident)
-        try:
-            for key in ("description", "title", "format"):
-                if key in node and not isinstance(node[key], str):
-                    raise SchemaValidationError(f"{path}.{key} must be a string")
-            raw_type = node.get("type")
-            types = raw_type if isinstance(raw_type, list) else [raw_type]
-            if raw_type is not None:
-                if not types or any(not isinstance(t, str) or t not in _JSON_SCHEMA_TYPES for t in types):
-                    raise SchemaValidationError(f"{path}.type contains an unsupported JSON Schema type")
-            required = node.get("required")
-            if required is not None and (not isinstance(required, list)
-                                         or any(not isinstance(name, str) for name in required)):
-                raise SchemaValidationError(f"{path}.required must be an array of strings")
-
-            for key in _SCHEMA_MAP_KEYS:
-                value = node.get(key)
-                if value is None:
-                    continue
-                if not isinstance(value, dict):
-                    raise SchemaValidationError(f"{path}.{key} must be an object")
-                for name, child in value.items():
-                    if not isinstance(name, str):
-                        raise SchemaValidationError(f"{path}.{key} keys must be strings")
-                    visit(child, depth + 1, f"{path}.{key}.{name}")
-
-            for key in _SCHEMA_SINGLE_KEYS:
-                value = node.get(key)
-                if value is None or isinstance(value, bool):
-                    continue
-                if key == "items" and isinstance(value, list):
-                    for index, child in enumerate(value):
-                        visit(child, depth + 1, f"{path}.{key}[{index}]")
-                else:
-                    visit(value, depth + 1, f"{path}.{key}")
-
-            for key in _SCHEMA_LIST_KEYS:
-                value = node.get(key)
-                if value is None:
-                    continue
-                if not isinstance(value, list):
-                    raise SchemaValidationError(f"{path}.{key} must be an array")
-                for index, child in enumerate(value):
-                    visit(child, depth + 1, f"{path}.{key}[{index}]")
-        finally:
-            active.remove(ident)
+        for key in ("description", "title", "format"):
+            if key in node and not isinstance(node[key], str):
+                raise SchemaValidationError(f"{path}.{key} must be a string")
+        raw_type = node.get("type")
+        types = raw_type if isinstance(raw_type, list) else [raw_type]
+        if raw_type is not None:
+            if not types or any(not isinstance(t, str) or t not in _JSON_SCHEMA_TYPES for t in types):
+                raise SchemaValidationError(f"{path}.type contains an unsupported JSON Schema type")
+        required = node.get("required")
+        if required is not None and (not isinstance(required, list)
+                                     or any(not isinstance(name, str) for name in required)):
+            raise SchemaValidationError(f"{path}.required must be an array of strings")
+        for child, child_path in _schema_children(node, path):
+            visit(child, depth + 1, child_path)
 
     visit(schema, 0, label)
 
@@ -342,6 +338,33 @@ def _sdk_examples(node: dict, path: str) -> dict:
     return node
 
 
+def _normalize_type_list(raw_type: Any, enum: Any, path: str) -> tuple[Any, bool]:
+    """Lower a JSON Schema type list; return (type or expansion list, nullable)."""
+    if not isinstance(raw_type, list):
+        return raw_type, False
+    if not raw_type or any(not isinstance(t, str) or t.lower() not in _JSON_SCHEMA_TYPES for t in raw_type):
+        raise SchemaValidationError("Schema.type 包含不支持的类型。")
+    types = [t.lower() for t in raw_type]
+    # A string enum intersects the type list; null cannot satisfy it.
+    if enum:
+        if "string" not in types:
+            raise SchemaValidationError(f"{path}.enum: string values cannot satisfy the declared type list.")
+        return "string", False
+    non_null = [t for t in types if t != "null"]
+    if len(set(non_null)) > 1:
+        return types, False
+    # 仅 ["null"] 时语义是"只能为 null"，不是"任意值"。
+    return (non_null[0] if non_null else "null"), bool(non_null) and len(non_null) != len(types)
+
+
+def _put_schema_child(out: dict[str, Any], key: str, name: str | None, value: Any) -> None:
+    """Store one validated schema child in a map key or a direct position."""
+    if name is None:
+        out[key] = value
+    else:
+        out[key][name] = value
+
+
 def _sanitize_node(node: Any, depth: int, budget: _ExpansionBudget, path: str,
                    sdk_carrier: SDKCarrier | None) -> Any:
     """Produce a new Gemini Schema tree; never mistake an assertion for metadata."""
@@ -356,27 +379,12 @@ def _sanitize_node(node: Any, depth: int, budget: _ExpansionBudget, path: str,
     node = _normalize_assertions(node, path)
     if sdk_carrier and "examples" in node:
         node = _sdk_examples(node, path)
-    raw_type = node.get("type")
-    nullable = False
+    raw_type, nullable = _normalize_type_list(node.get("type"), node.get("enum"), path)
     if isinstance(raw_type, list):
-        if not raw_type or any(not isinstance(t, str) or t.lower() not in _JSON_SCHEMA_TYPES for t in raw_type):
-            raise SchemaValidationError("Schema.type 包含不支持的类型。")
-        raw_type = [t.lower() for t in raw_type]
-        # A string enum intersects the type list; null cannot satisfy it.
-        if node.get("enum"):
-            if "string" not in raw_type:
-                raise SchemaValidationError(f"{path}.enum: string values cannot satisfy the declared type list.")
-            raw_type = "string"
-    if isinstance(raw_type, list) and len(set(raw_type) - {"null"}) > 1:
         return {"anyOf": [_sanitize_node({**node, "type": name}, depth + 1, budget, path, sdk_carrier)
                           for name in dict.fromkeys(raw_type)]}
-    if isinstance(raw_type, list):
-        non_null = [t for t in raw_type if isinstance(t, str) and t.lower() != "null"]
-        nullable = bool(non_null) and len(non_null) != len(raw_type)
-        # 仅 ["null"] 时语义是"只能为 null"，不是"任意值"。
-        raw_type = non_null[0].lower() if non_null else ("null" if raw_type else None)
 
-    if raw_type is None and "anyOf" not in node and "oneOf" not in node:
+    if raw_type is None and "anyOf" not in node:
         if isinstance(node.get("properties"), dict):
             raw_type = "object"
         elif "items" in node:
@@ -422,21 +430,22 @@ def _sanitize_schema_fields(node: dict[str, Any], out: dict[str, Any], depth: in
             out["properties"] = {}
             for name, child in value.items():
                 budget.charge(name)
-                out["properties"][name] = _sanitize_node(child, depth + 1, budget, f"{path}.properties.{name}", sdk_carrier)
+                _put_schema_child(out, "properties", name,
+                                  _sanitize_node(child, depth + 1, budget, f"{path}.properties.{name}", sdk_carrier))
         elif key == "items":
             if value is True:
                 out["items"] = _any_value_schema()
             elif isinstance(value, dict):
                 out["items"] = _sanitize_node(value, depth + 1, budget, f"{path}.items", sdk_carrier)
-            elif value is None:
-                raise SchemaValidationError(f"{path}.items must be a schema or boolean")
             else:
-                out["items"] = value
+                raise SchemaValidationError(f"{path}.items must be a schema or boolean")
         elif key == "additionalProperties" and isinstance(value, dict):
-            out[key] = _sanitize_node(value, depth + 1, budget, f"{path}.{key}", sdk_carrier)
+            _put_schema_child(out, key, None,
+                              _sanitize_node(value, depth + 1, budget, f"{path}.{key}", sdk_carrier))
         elif key == "anyOf" and isinstance(value, list):
-            out[key] = [_sanitize_node(member, depth + 1, budget, f"{path}.{key}[{i}]", sdk_carrier)
-                        for i, member in enumerate(value)]
+            _put_schema_child(out, key, None, [
+                _sanitize_node(member, depth + 1, budget, f"{path}.{key}[{i}]", sdk_carrier)
+                for i, member in enumerate(value)])
         else:
             budget.charge(value)
             out[key] = value
@@ -534,11 +543,11 @@ def _resolve_schema_references(schema: dict) -> dict:
                 out[key] = {}
                 for name, child in value.items():
                     budget.charge(name)
-                    out[key][name] = expand(child, depth + 1, refs)
+                    _put_schema_child(out, key, name, expand(child, depth + 1, refs))
             elif key in _SCHEMA_SINGLE_KEYS and isinstance(value, dict):
-                out[key] = expand(value, depth + 1, refs)
+                _put_schema_child(out, key, None, expand(value, depth + 1, refs))
             elif (key in _SCHEMA_LIST_KEYS or key == "items") and isinstance(value, list):
-                out[key] = [expand(child, depth + 1, refs) for child in value]
+                _put_schema_child(out, key, None, [expand(child, depth + 1, refs) for child in value])
             else:
                 budget.charge(value)
                 out[key] = value

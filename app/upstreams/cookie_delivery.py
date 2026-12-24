@@ -1,4 +1,4 @@
-"""Cookie 通道的四条交付路径（2026-11 P2-2 自 cookie_proxy.py 拆出）。
+"""Cookie 通道的四条交付路径。
 
 真流式（deliver_stream_frames / deliver_stream_events）、非流式整取
 （deliver_collect_response）、生图假流式（deliver_image_frames）与缓冲
@@ -27,7 +27,6 @@ from typing import Any, AsyncIterator, Dict, Optional, TYPE_CHECKING
 if TYPE_CHECKING:
     # 仅供类型注解：cookie_proxy 导入本模块，运行期反向导入会成环
     from upstreams.cookie_proxy import CookieGeneration
-    from fastapi import Request
     from fastapi.responses import Response
     from models import OpenAIRequest
 
@@ -57,11 +56,11 @@ from response_validation import (
     require_finish_reason,
     require_unique_tool_call_ids,
 )
-from retry_policy import (advisory_fits, is_retryable_exception, is_retryable_status,
+from retry_policy import (advisory_fits, is_retryable_exception,
                           response_requests_delay, response_retry_after, retry_after_seconds)
 from runtime_state import app_state
 from schema_validation import SchemaValidationError
-from streaming import HEARTBEAT, HEARTBEAT_FRAME, with_heartbeats
+from streaming import HEARTBEAT, HEARTBEAT_FRAME, MAX_ERROR_MESSAGE_CHARS, with_heartbeats
 from tool_policy import requires_tool_call
 from thought_signatures import (
     ordinary_part_metadata,
@@ -84,11 +83,10 @@ from upstreams.cookie_response import (
     openai_tool_call,
 )
 from upstreams.cookie_transport import (
+    CookieBackoffPolicy,
     QUERY_SIGNATURE_ERROR,
     api_error_details,
     cookie_body_with_supported_thinking,
-    cookie_retry_backoff,
-    cookie_retry_backoff_heartbeats,
     copy_cookie_thinking_config,
     is_native_tool_error_response,
     is_native_tool_rejection,
@@ -206,9 +204,10 @@ class RequestBodyCache:
 
 
 def _body_cache_for(gen: "CookieGeneration") -> RequestBodyCache:
-    """四条交付路径共用的请求体缓存构造（QUA-P1-2：流式/非流式两处
-    五参构造逐字重复收敛；生图整取（collect_image_response）走单形态
-    构建不带降级）。"""
+    """四条交付路径共用的请求体缓存构造。
+
+    生图整取（collect_image_response）走单形态构建不带降级，不经本缓存。
+    """
     return RequestBodyCache(
         gen.project_id,
         gen.base_model_name,
@@ -220,11 +219,11 @@ def _body_cache_for(gen: "CookieGeneration") -> RequestBodyCache:
 
 
 async def _attempt_context(gen: "CookieGeneration", body_cache: RequestBodyCache) -> tuple:
-    """单次尝试的 (body, fallback_body, req_headers) 装配（QUA-P1-2 收敛）。
+    """单次尝试的 (body, fallback_body, req_headers) 装配。
 
     body 按「原生未锁定」取形态；降级 body 惰性构建（原生 Schema 首次
     被拒才建），degraded() 会把降级模式锁定到后续重试；请求头构建与
-    调试日志同构。流式/非流式两条交付路径逐字共享此前是三段复制。
+    调试日志同构，流式与非流式共用同一口径。
     """
     use_native_tools = not body_cache.native_latched
     body = await body_cache.get(use_native_tools)
@@ -247,41 +246,8 @@ async def _attempt_context(gen: "CookieGeneration", body_cache: RequestBodyCache
     return body, fallback_body, req_headers
 
 
-class _BackoffPolicy:
-    """One Cookie generation's retry budget and wait behavior."""
-
-    def __init__(self, fastapi_request: "Request", retry_max: int, backoff_sec: float, jitter_sec: float):
-        self.fastapi_request = fastapi_request
-        self.retry_max = retry_max
-        self.backoff_sec = backoff_sec
-        self.jitter_sec = jitter_sec
-
-    @classmethod
-    def from_gen(cls, gen: "CookieGeneration") -> "_BackoffPolicy":
-        return cls(gen.fastapi_request, gen.retry_max, gen.backoff_sec, gen.jitter_sec)
-
-    def allows_status(self, code: int, attempt: int, retry_after: str | None) -> bool:
-        return (attempt < self.retry_max and is_retryable_status(code)
-                and advisory_fits(retry_after, self.fastapi_request))
-
-    async def wait(self, attempt: int, *, error: str, label: str, retry_after: Optional[str]=None) -> bool:
-        """退避等待：True=继续下一次尝试，False=客户端已断开（调用方
-        按各自交付形态收尾——错误 dict / 499 响应）。"""
-        return await cookie_retry_backoff(
-            self.fastapi_request,
-            retry_after=retry_after,
-            backoff_sec=self.backoff_sec,
-            attempt=attempt,
-            jitter_sec=self.jitter_sec,
-            error=error,
-            label=label,
-        )
-
-    def heartbeats(self, attempt: int, *, error: str, label: str, retry_after: str | None) -> AsyncIterator[str]:
-        return cookie_retry_backoff_heartbeats(
-            self.fastapi_request, retry_after=retry_after, backoff_sec=self.backoff_sec,
-            attempt=attempt, jitter_sec=self.jitter_sec, error=error, label=label,
-        )
+# 重试预算与退避策略统一由 cookie_transport.CookieBackoffPolicy 提供；保留旧私有别名兼容既有引用。
+_BackoffPolicy = CookieBackoffPolicy
 
 
 async def _post_whole_response(model: str, client_kwargs: dict, headers: dict, body: dict) -> Any:
@@ -307,7 +273,7 @@ def _client_gone(message: str = "客户端已断开连接。") -> JSONResponse:
     )
 
 
-# REQ-P3-8：生图收集内部的断连错误字典统一带 code 499——消费方
+# 生图收集内部的断连错误字典统一带 code 499——消费方
 # （image_frames）按 res.get("code", 502) 取状态码，缺 code 字段时
 # 客户端断开被呈现为 502 上游错误，污染错误归因与大盘计数。
 _CLIENT_GONE_RESULT = {"kind": "error", "code": 499, "message": "客户端已断开连接。"}
@@ -470,12 +436,11 @@ async def deliver_image_frames(gen: "CookieGeneration") -> AsyncIterator[str]:
         if res.get("kind") != "ok":
             stats.add_error()
             log.error(f"[Studio] 生图失败 | {res.get('message', '')[:300]}")
-            error = _cookie_error_payload(
+            for frame in _error_done_frames(
                 res.get("code", 502), res.get("message", "生图失败"),
-                res.get("error_type", "upstream_error"), retry_after=res.get("retry_after"),
-            )
-            yield "data: " + json.dumps(error, ensure_ascii=False) + "\n\n"
-            yield "data: [DONE]\n\n"
+                res.get("error_type") or "upstream_error", retry_after=res.get("retry_after"),
+            ):
+                yield frame
             return
         full_text = res.get("full_text") or ""
         if gen.prefill_text:
@@ -531,7 +496,7 @@ def _record_output_slot(metadata: list, order: list, kind: str, text: str) -> in
 
 
 class _StreamAttemptState:
-    """单次流式尝试的事件计量（QUA-P1-1：自 deliver_stream_events 拆出）。
+    """单次流式尝试的事件计量。
 
     每次尝试全新构造，与旧实现的循环内局部变量一一对应；重试决策
     （retry_error）与终态标记（terminated）由事件循环子生成器写入，
@@ -540,7 +505,7 @@ class _StreamAttemptState:
 
     def __init__(self, gen: "CookieGeneration"):
         self.has_yielded = False  # 是否已向客户端输出过帧
-        self.prefill_sent = False  # 预填充先行帧独立闸（REQ-P3-9）
+        self.prefill_sent = False  # 预填充先行帧独立闸
         self.got_text = False  # 是否收到过“正文”（text/image）
         self.got_thought = False  # 是否收到过思考
         self.got_tool_call = False
@@ -627,7 +592,7 @@ def _ensure_role_frames(gen: "CookieGeneration", st: "_StreamAttemptState", *, a
 
     function_call / thought_signature / 正文三类事件与正常收尾共用形态；
     announce 保留旧口径——签名先到与纯收尾补帧不打「连接建立」日志。
-    预填充先行帧不在此处（REQ-P3-9 拆出，见 _ensure_prefill_frames）。
+    预填充先行帧不在此处（见 _ensure_prefill_frames）。
     """
     if st.has_yielded:
         return []
@@ -640,12 +605,12 @@ def _ensure_role_frames(gen: "CookieGeneration", st: "_StreamAttemptState", *, a
 
 
 def _ensure_prefill_frames(gen: "CookieGeneration", st: "_StreamAttemptState") -> list:
-    """预填充先行帧的一次性闸门（REQ-P3-9，2026-11 收敛）。
+    """预填充先行帧的一次性闸门。
 
     旧实现把「是否已发 prefill」隐式折叠进 has_yielded：签名 / 工具
     事件先到时置真但从未发过 prefill，后续正文分支被 has_yielded 挡
     住，预填充文本整段丢失——与 Express 通道（签名暂存 pending_gate，
-    首个可见内容前冲刷后发 prefill）行为分叉。提取独立闸门：
+    首个可见内容前冲刷后发 prefill）行为分叉。独立闸门规则：
     - 签名先到：先出签名帧（不动 prefill 闸）；
     - 首个可见内容（正文 / 思考 / 图片 / 工具调用 / 纯收尾补帧）前：
       先发 prefill 再发内容，恰好一次，跨分支防回归。
@@ -667,11 +632,22 @@ def _cookie_error_payload(code: int, message: str, error_type: str = "upstream_e
     return error
 
 
-def _error_done_frames(code: int, message: str) -> list:
-    """错误帧 + [DONE] 两连帧（transport / api_error_text / cookie_error /
-    retryable-fatal 四个终点路径共用；统一走 create_openai_error_response
-    拿到凭据脱敏与标准形状，消息按 1024 截断防巨型帧）。"""
-    error = _cookie_error_payload(code, str(message)[:1024], retry_after=getattr(message, "retry_after", None))
+def _error_done_frames(
+    code: int,
+    message: Any,
+    error_type: str = "upstream_error",
+    *,
+    retry_after: Optional[str] = None,
+) -> list[str]:
+    """错误帧 + [DONE] 两连帧（各错误终点路径共用）。
+
+    统一走 create_openai_error_response 拿到凭据脱敏与标准形状，消息按
+    MAX_ERROR_MESSAGE_CHARS 截断防巨型帧；支持指定 error_type 与显式 retry_after。
+    """
+    hint = retry_after if retry_after is not None else getattr(message, "retry_after", None)
+    error = _cookie_error_payload(
+        code, str(message)[:MAX_ERROR_MESSAGE_CHARS], error_type, retry_after=hint,
+    )
     return [
         "data: " + json.dumps(error, ensure_ascii=False) + "\n\n",
         "data: [DONE]\n\n",
@@ -749,7 +725,45 @@ def _thought_signature_frames(gen: "CookieGeneration", st: _StreamAttemptState,
     return [*_ensure_role_frames(gen, st, announce=False), _choice_frame(gen, extra_content=extra)]
 
 
-async def _stream_attempt_frames(gen: "CookieGeneration", events: AsyncIterator, st: _StreamAttemptState, attempt: int):
+def _content_source_kind(status: str) -> str | None:
+    if status in ("thought", "thought_image"):
+        return "image" if status == "thought_image" else "thought"
+    if status == "image":
+        return "image"
+    return "text" if status == "text" else None
+
+
+def _stream_content_event(gen: "CookieGeneration", st: _StreamAttemptState, status: str, data: Any) -> Iterator[str]:
+    """发射单个工具调用或正文/思考/图像事件帧（保持逐片惰性产出）。"""
+    if status == "function_call":
+        tool_payload = openai_tool_call(gen.response_id, st.tool_call_index, data)
+        st.signature_origin.add(tool_payload)
+        tool_payload["index"] = st.tool_call_index
+        st.part_order.append({"type": "tool_call", "index": st.tool_call_index})
+        yield _choice_frame(gen, tool_calls=[tool_payload])
+        st.tool_call_index += 1
+        st.got_tool_call = True
+    elif status in ("thought", "thought_image"):
+        st.record_ordinary(status, data)
+        for piece in iter_giant_content(data):
+            yield _choice_frame(gen, reasoning_content=piece)
+    elif status == "image":
+        st.got_text = True
+        st.record_ordinary("image", "")
+        # 超大生图 base64 分帧发射（同整取路径）；小图保持单帧。
+        yield from iter_openai_content_chunks(
+            gen.response_id, gen.model_display, content=data, created=gen.response_created,
+        )
+    else:  # text（经过预填充去重器）
+        st.got_text = True
+        out = st.feed_text(data)
+        if out:
+            yield _choice_frame(gen, content=out)
+
+
+async def _stream_attempt_frames(
+    gen: "CookieGeneration", events: AsyncIterator, st: _StreamAttemptState, attempt: int,
+) -> AsyncIterator[str]:
     """消费单次尝试。首帧前可交回重试，发出错误终帧后跳过正常收尾。"""
     source_kind: str | None = None
     async for status, data in events:
@@ -774,144 +788,125 @@ async def _stream_attempt_frames(gen: "CookieGeneration", events: AsyncIterator,
                 yield frame
             for frame in _ensure_prefill_frames(gen, st):
                 yield frame
-
-        if status == "function_call":
-            tool_payload = openai_tool_call(
-                gen.response_id, st.tool_call_index, data
-            )
-            st.signature_origin.add(tool_payload)
-            tool_payload["index"] = st.tool_call_index
-            st.part_order.append(
-                {"type": "tool_call", "index": st.tool_call_index}
-            )
-            yield _choice_frame(gen, tool_calls=[tool_payload])
-            st.tool_call_index += 1
-            st.got_tool_call = True
-
+            source_kind = _content_source_kind(status)
+            for frame in _stream_content_event(gen, st, status, data):
+                yield frame
         elif status == "unprojected_native_part":
             st.partial_projection = True
             st.partial_file_link |= data == FILE_LINK_PROJECTION
             st.signature_origin.reject_topology()
-
         elif status == "thought_signature":
             for frame in _thought_signature_frames(gen, st, data, preceding_kind):
                 yield frame
-
-        elif status in ("text", "thought", "image", "thought_image"):
-            if status in ("thought", "thought_image"):
-                st.record_ordinary(status, data)
-                source_kind = "image" if status == "thought_image" else "thought"
-                for piece in iter_giant_content(data):
-                    yield _choice_frame(gen, reasoning_content=piece)
-            elif status == "image":
-                st.got_text = True
-                st.record_ordinary("image", "")
-                source_kind = "image"
-                # 超大生图 base64 分帧发射（同整取路径，见
-                # iter_openai_content_chunks 注释）；小图保持单帧。
-                for _frame in iter_openai_content_chunks(
-                    gen.response_id, gen.model_display, content=data, created=gen.response_created
-                ):
-                    yield _frame
-            else:  # text（经过预填充去重器）
-                st.got_text = True
-                out = st.feed_text(data)
-                source_kind = "text"
-                if out:
-                    yield _choice_frame(gen, content=out)
-
         elif status == "blocked":
             st.note_block(data)
             if gen.text_transport and type(data) is StreamPromptBlock and data.before_generation:
                 # The existing upstream stream ends at this prompt refusal. No
                 # candidate was received, so there is no private call to finish.
                 return
-
         else:
             _apply_stream_meta_event(gen, st, status, data)
 
 
-async def _finalize_cookie_stream(gen: "CookieGeneration", st: _StreamAttemptState):
-    """流式正常收尾（QUA-P1-1 拆分）：role 补帧 / 去重尾段 / 安全分 /
-    拓扑快照终帧 / 结束帧 / usage / [DONE] / 完成日志。
+@dataclass
+class _CookieStreamTail:
+    """流式收尾分支产物：结束段帧、usage 估算前缀与终态元数据。"""
+
+    frames: list[str]
+    usage_prefix: str
+    usage_meta: Optional[dict]
+    finish_reason: str
+
+
+def _stream_topology_extra(st: _StreamAttemptState) -> Optional[dict]:
+    """收尾时的一次性完整拓扑快照（ordinary_parts + part_order + 末位签名）。"""
+    extra = None
+    if st.ordinary_metadata and (st.got_tool_call or st.got_wire_signature or st.partial_file_link):
+        google = {
+            "ordinary_parts": list(st.ordinary_metadata),
+            "part_order": list(st.part_order),
+        }
+        last_signed = next(
+            (item for item in reversed(st.ordinary_metadata) if item.get("thought_signature")),
+            None,
+        )
+        if last_signed:
+            google["thought_signature"] = last_signed["thought_signature"]
+            google["thought_signature_part"] = last_signed["kind"]
+        extra = {"google": google}
+    if st.partial_projection:
+        extra = mark_partial_projection(extra)
+    return extra
+
+
+def _cookie_stream_success_tail(gen: "CookieGeneration", st: _StreamAttemptState) -> _CookieStreamTail:
+    """有正文或工具调用的正常收尾分支（成功记账 + 拓扑终帧 + 结束原因）。"""
+    stats.add_success()
+    credential_manager.record_cookie_success(gen.account_id, credential=gen.record)
+    frames: list[str] = []
+    extra = _stream_topology_extra(st)
+    if extra:
+        frames.append(_choice_frame(gen, extra_content=extra))
+    finish_reason = map_finish_reason_to_openai(st.finish_raw, has_tool_calls=st.got_tool_call)
+    frames.append(_choice_frame(gen, finish_reason=finish_reason))
+    usage_prefix = gen.prefill_text if st.got_text else ""
+    return _CookieStreamTail(frames, usage_prefix, st.usage_meta, finish_reason)
+
+
+def _cookie_stream_no_body_tail(gen: "CookieGeneration", st: _StreamAttemptState) -> _CookieStreamTail:
+    """无正文分支：明确告知客户端诊断提示，并按 Cookie 健康不变量记账。"""
+    desc, detail, notice, finish_reason = _no_body_outcome(
+        st.finish_raw, st.blocked_msg, st.got_thought, gen.strip_thoughts,
+    )
+    stats.add_error()
+    # 收到过思考即证明 Cookie 有效：无正文分支不记成功，但必须清零该账号的失败计数——
+    # 否则上游正常返回、仅正文被剥离/安全拦截的账号会因历史失败累计被误冷却，
+    # 多 Cookie 池下可用账号被静默摘除。
+    if st.got_thought:
+        credential_manager.record_cookie_success(gen.account_id, credential=gen.record)
+    log.error(f"❌ [Studio] {gen.base_model_name} | 上游{desc}（{detail}）")
+    log.info(f"[Studio 诊断]\n{st.sampler.dump()}")
+    frames = [
+        _choice_frame(gen, content=f"\n{notice}"),
+        _choice_frame(gen, finish_reason=finish_reason),
+    ]
+    return _CookieStreamTail(frames, notice, st.refusal_usage(), finish_reason)
+
+
+async def _finalize_cookie_stream(
+    gen: "CookieGeneration", st: _StreamAttemptState,
+) -> AsyncIterator[str]:
+    """流式正常收尾：role 补帧 / 去重尾段 / 安全分 / 拓扑终帧 / 结束帧 / usage / [DONE]。
 
     无正文分支给出可见诊断而非静默关流；成功分支在存在工具调用或
-    签名元数据时一次性携带完整 ordinary_parts + part_order 终帧拓扑
-    （2026-11 P2-2：签名事件瘦身，拓扑流量回到线性）。
+    签名元数据时一次性携带完整 ordinary_parts + part_order 终帧拓扑，
+    使拓扑流量保持线性。
     """
     for frame in _ensure_role_frames(gen, st, announce=False):
         yield frame
-    # 纯收尾补帧（无任何可见内容）：预填充仍需发出（REQ-P3-9 独立闸，
-    # 与旧 with_prefill=True 行为一致；签名先到场景此前会整段丢失）。
+    # 纯收尾补帧（无任何可见内容）：预填充仍需发出（独立闸与签名先到场景一致）。
     for frame in _ensure_prefill_frames(gen, st):
         yield frame
 
     # 预填充去重器里可能还攒着开头的一小段（短回复场景）
-    tail = st.deduper.flush()
-    st.resolve_prefill_slots(tail)
+    tail_text = st.deduper.flush()
+    st.resolve_prefill_slots(tail_text)
     st.compact_ordinary()
-    if tail:
-        yield _choice_frame(gen, content=tail)
+    if tail_text:
+        yield _choice_frame(gen, content=tail_text)
 
     # 安全分在正文（含去重尾段）之后、结束帧之前输出，
     # 与非流式路径 content_value = full_text + safety_html 的顺序一致。
     if st.pending_safety_html:
         yield _choice_frame(gen, content=st.pending_safety_html)
 
-    usage_prefix = gen.prefill_text if st.got_text else ""
-    usage_meta = st.usage_meta
     if st.got_text or st.got_tool_call:
-        stats.add_success()
-        credential_manager.record_cookie_success(
-            gen.account_id, credential=gen.record
-        )
-        extra = None
-        if st.ordinary_metadata and (st.got_tool_call or st.got_wire_signature or st.partial_file_link):
-            google = {
-                "ordinary_parts": list(st.ordinary_metadata),
-                "part_order": list(st.part_order),
-            }
-            last_signed = next(
-                (
-                    item
-                    for item in reversed(st.ordinary_metadata)
-                    if item.get("thought_signature")
-                ),
-                None,
-            )
-            if last_signed:
-                google["thought_signature"] = last_signed["thought_signature"]
-                google["thought_signature_part"] = last_signed["kind"]
-            extra = {"google": google}
-        if st.partial_projection:
-            extra = mark_partial_projection(extra)
-        if extra:
-            yield _choice_frame(gen, extra_content=extra)
-        finish_reason = map_finish_reason_to_openai(st.finish_raw, has_tool_calls=st.got_tool_call)
-        yield _choice_frame(gen, finish_reason=finish_reason)
+        tail = _cookie_stream_success_tail(gen, st)
     else:
-        # 无正文：明确告知客户端 + 落诊断日志（旧版此处一个字节都不发就关流）
-        desc, detail, notice, no_body_finish = _no_body_outcome(
-            st.finish_raw, st.blocked_msg, st.got_thought, gen.strip_thoughts
-        )
-        stats.add_error()
-        # 收到过思考即证明 Cookie 有效（2026-11 C-2 修复）：无正文
-        # 分支不记成功，但必须清零该账号的失败计数——否则上游正常
-        # 返回、仅正文被剥离/安全拦截的账号会因历史失败累计被
-        # 误冷却 600 秒，多 Cookie 池下可用账号被静默摘除。
-        if st.got_thought:
-            credential_manager.record_cookie_success(
-                gen.account_id, credential=gen.record
-            )
-        log.error(
-            f"❌ [Studio] {gen.base_model_name} | 上游{desc}（{detail}）"
-        )
-        log.info(f"[Studio 诊断]\n{st.sampler.dump()}")
-        usage_prefix = notice  # Same logical content as the whole-response diagnostic.
-        usage_meta = st.refusal_usage()
-        yield _choice_frame(gen, content=f"\n{notice}")
-        yield _choice_frame(gen, finish_reason=no_body_finish)
-        finish_reason = no_body_finish
+        tail = _cookie_stream_no_body_tail(gen, st)
+    for frame in tail.frames:
+        yield frame
+    usage_prefix, usage_meta, finish_reason = tail.usage_prefix, tail.usage_meta, tail.finish_reason
 
     if gen.want_usage and not (st.tag_stopped and not st.usage_meta):
         usage = _final_usage(usage_meta, gen.request_obj,
@@ -941,7 +936,7 @@ async def _finalize_cookie_stream(gen: "CookieGeneration", st: _StreamAttemptSta
 
 
 async def deliver_stream_events(gen: "CookieGeneration") -> AsyncIterator[str]:
-    """Cookie 真流式交付的编排壳（QUA-P1-1 拆分后仅负责重试循环）。
+    """Cookie 真流式交付的编排壳（仅负责重试循环）。
 
     事件→帧在 _stream_attempt_frames，正常收尾在 _finalize_cookie_stream；
     单次尝试的状态经 _StreamAttemptState 传递。
@@ -1024,9 +1019,8 @@ async def deliver_stream_frames(gen: "CookieGeneration") -> AsyncIterator[str]:
             f"❌ [Studio] {gen.base_model_name} | 流式响应意外中断 | HTTP {code} | {str(e)[:150]}"
         )
         err_type = "invalid_request_error" if isinstance(e, SchemaValidationError) else "upstream_error"
-        error = create_openai_error_response(code, message[:1024], err_type)
-        yield "data: " + json.dumps(error, ensure_ascii=False) + "\n\n"
-        yield "data: [DONE]\n\n"
+        for frame in _error_done_frames(code, message, err_type):
+            yield frame
 
 
 
@@ -1038,7 +1032,7 @@ class _WholeBodyState:
     内部即用即释，这里只持 join 后的成品与元数据槽位。
     """
 
-    # 片段表 + 一次 join（2026-11 第五轮）：生图响应「导语 + 巨型图片 +
+    # 片段表 + 一次 join：生图响应「导语 + 巨型图片 +
     # 尾文本」逐事件 += 是 O(n²) 全量拷贝；join 恰好一次。
     text_pieces: list = field(default_factory=list)
     thought_pieces: list = field(default_factory=list)
@@ -1160,7 +1154,7 @@ async def _collect_whole_body(request_obj: "OpenAIRequest", strip_thoughts: bool
         if obj is None:
             break
         st.sampler.add(obj)
-        # PRF-P1-1：含内联图片的对象整段解析搬媒体线程（解码 +
+        # 含内联图片的对象整段解析搬媒体线程（解码 +
         # 落盘不在事件循环上）；纯文本对象保持原地零开销。
         if has_pending_inline_image(obj):
             events = await run_media_task(_whole_object_events, obj, strip_thoughts, text_decoder,
@@ -1233,6 +1227,63 @@ def _build_whole_message_obj(gen: "CookieGeneration", st: _WholeBodyState) -> di
     return message_obj
 
 
+def _whole_response_class(typed_output: bool, is_image: bool) -> "type[Response]":
+    if typed_output:
+        return StructuredCompletion
+    if is_image:
+        return LargeJSONResponse
+    return JSONResponse
+
+
+def _prepare_whole_success(
+    gen: "CookieGeneration", st: _WholeBodyState,
+    typed_output: bool, typed_finish: Optional[str], elapsed: float,
+) -> str:
+    """非空/typed 整取分支：结束原因校验、工具调用定稿、预填充拼回与成功记账。"""
+    got_text = _has_reply_text(st.full_text)
+    got_output = got_text or bool(st.tool_calls)
+    if typed_output:
+        finish_reason = typed_finish
+    else:
+        require_finish_reason(st.finish_raw)
+        finish_reason = map_finish_reason_to_openai(st.finish_raw, has_tool_calls=bool(st.tool_calls))
+    if typed_output and not got_output:
+        has_reasoning = not gen.strip_thoughts and _has_reply_text(st.reasoning_text)
+        if finish_reason == "tool_calls" or finish_reason == "stop" and not has_reasoning:
+            raise IncompleteResponseError("上游未返回可交付的正文、思考或工具调用。")
+    if st.tool_calls:
+        if finish_reason in ("stop", "tool_calls"):
+            require_unique_tool_call_ids(call.get("id") for call in st.tool_calls)
+        for i, call in enumerate(st.tool_calls):
+            # The internal Responses proposal carries original bytes but
+            # only its public endpoint can commit a scoped receipt.
+            st.tool_calls[i] = openai_tool_call(gen.response_id, i, call,
+                                               register_signature=not typed_output)
+    if got_output:
+        credential_manager.record_cookie_success(gen.account_id, credential=gen.record)
+        # 预填充智能兼容：去重后把预填充文本拼回输出开头
+        if gen.prefill_text and got_text and typed_finish not in ("length", "content_filter"):
+            st.full_text = gen.prefill_text + strip_prefill_overlap(gen.prefill_text, st.full_text)
+        stats.add_success()
+        log.info(f"✅ [Studio] {gen.base_model_name} | {len(st.full_text)} 字符 | {elapsed:.1f}s")
+    return finish_reason
+
+
+def _apply_whole_no_body(gen: "CookieGeneration", st: _WholeBodyState, elapsed: float) -> str:
+    """无正文（只有思考 / 完全空）：写入明确诊断而非一个空格，并记录失败与 Cookie 健康。"""
+    desc, detail, notice, finish_reason = _no_body_outcome(
+        st.finish_raw, st.blocked_msg, st.got_thought, gen.strip_thoughts,
+    )
+    stats.add_error()
+    # 与流式路径同口径：收到过思考即证明 Cookie 有效，清零账号失败计数，避免历史累计触发误冷却。
+    if st.got_thought:
+        credential_manager.record_cookie_success(gen.account_id, credential=gen.record)
+    log.error(f"❌ [Studio] {gen.base_model_name} | 上游{desc}（{detail}）| {elapsed:.1f}s")
+    log.info(f"[Studio 诊断]\n{st.sampler.dump()}")
+    st.full_text = notice
+    return finish_reason
+
+
 def _assemble_whole_response(gen: "CookieGeneration", st: _WholeBodyState) -> "Response":
     """整取结果的最终装配（deliver_collect_response 拆分）。
 
@@ -1253,55 +1304,9 @@ def _assemble_whole_response(gen: "CookieGeneration", st: _WholeBodyState) -> "R
         credential_manager.record_cookie_success(gen.account_id, credential=gen.record)
 
     if got_output or typed_output:
-        if typed_output:
-            finish_reason = typed_finish
-        else:
-            require_finish_reason(st.finish_raw)
-            finish_reason = map_finish_reason_to_openai(st.finish_raw, has_tool_calls=bool(st.tool_calls))
-        if typed_output and not got_output:
-            has_reasoning = not gen.strip_thoughts and _has_reply_text(st.reasoning_text)
-            if finish_reason == "tool_calls" or finish_reason == "stop" and not has_reasoning:
-                raise IncompleteResponseError("上游未返回可交付的正文、思考或工具调用。")
-        if st.tool_calls:
-            if finish_reason in ("stop", "tool_calls"):
-                require_unique_tool_call_ids(call.get("id") for call in st.tool_calls)
-            for i, call in enumerate(st.tool_calls):
-                # The internal Responses proposal carries original bytes but
-                # only its public endpoint can commit a scoped receipt.
-                st.tool_calls[i] = openai_tool_call(gen.response_id, i, call,
-                                                   register_signature=not typed_output)
-        if got_output:
-            credential_manager.record_cookie_success(gen.account_id, credential=gen.record)
-            # 预填充智能兼容：去重后把预填充文本拼回输出开头
-            if gen.prefill_text and got_text and typed_finish not in ("length", "content_filter"):
-                st.full_text = gen.prefill_text + strip_prefill_overlap(
-                    gen.prefill_text, st.full_text
-                )
-            stats.add_success()
-            log.info(
-                f"✅ [Studio] {gen.base_model_name} | {len(st.full_text)} 字符 | {elapsed:.1f}s"
-            )
+        finish_reason = _prepare_whole_success(gen, st, typed_output, typed_finish, elapsed)
     else:
-        # 无正文（只有思考 / 完全空）：返回明确诊断而不是一个空格
-        desc, detail, notice, finish_reason = _no_body_outcome(
-            st.finish_raw,
-            st.blocked_msg,
-            st.got_thought,
-            gen.strip_thoughts,
-        )
-        stats.add_error()
-        # 与流式路径同口径（2026-11 C-2）：收到过思考即证明 Cookie
-        # 有效，清零账号失败计数，避免历史累计触发误冷却。
-        if st.got_thought:
-            credential_manager.record_cookie_success(
-                gen.account_id, credential=gen.record
-            )
-        log.error(
-            f"❌ [Studio] {gen.base_model_name} | 上游{desc}（{detail}）| {elapsed:.1f}s"
-        )
-        log.info(f"[Studio 诊断]\n{st.sampler.dump()}")
-        st.full_text = notice
-
+        finish_reason = _apply_whole_no_body(gen, st, elapsed)
     usage = _final_usage(st.usage_meta, gen.request_obj, st.full_text, st.reasoning_text)
     payload = {
         "id": gen.response_id,
@@ -1317,7 +1322,7 @@ def _assemble_whole_response(gen: "CookieGeneration", st: _WholeBodyState) -> "R
         ],
         "usage": usage,
     }
-    response_class = StructuredCompletion if typed_output else LargeJSONResponse if gen.is_image else JSONResponse
+    response_class = _whole_response_class(typed_output, gen.is_image)
     response = response_class(content=payload)
     if not gen.request_obj.stream:
         note_accepted_destination(gen.request_obj, gen.signature_destination, response=response)
@@ -1385,7 +1390,7 @@ async def deliver_collect_response(gen: "CookieGeneration") -> "Response":
 
     事件收集在 _collect_whole_body（单事件分发 _apply_whole_body_event），
     结果装配在 _assemble_whole_response；请求体双形态缓存与退避经
-    _body_cache_for / _attempt_context / _BackoffPolicy（QUA-P1-2）。
+    _body_cache_for / _attempt_context / CookieBackoffPolicy。
     """
 
     # 请求体两形态各自只构建一次（同流式路径：防重试反复下载图片）
@@ -1476,7 +1481,7 @@ async def deliver_collect_response(gen: "CookieGeneration") -> "Response":
                 f"❌ [Studio] {gen.base_model_name} | 异常 | {elapsed:.1f}s: {err_msg[:300]}"
             )
             if not isinstance(e, (AntiTruncationError, IncompleteResponseError)):
-                traceback.print_exc()
+                log.error(traceback.format_exc())
             code, _ = extract_upstream_error(e)
             return JSONResponse(
                 status_code=code,
@@ -1513,11 +1518,17 @@ async def deliver_buffered_frames(gen: "CookieGeneration") -> AsyncIterator[str]
             payload = json.loads(result.body)
             if result.status_code >= 400:
                 stats.add_error()
-                error = payload.get("error")
+                error = payload.get("error") if isinstance(payload, dict) else None
                 if isinstance(error, dict):
-                    error.setdefault("code", result.status_code)
-                yield "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
-                yield "data: [DONE]\n\n"
+                    for frame in _error_done_frames(
+                        result.status_code, error.get("message", ""),
+                        error.get("type") or "upstream_error",
+                        retry_after=error.get("retry_after"),
+                    ):
+                        yield frame
+                else:
+                    yield "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+                    yield "data: [DONE]\n\n"
                 return
             select_order = gen.request_obj._select_buffered_order
             if select_order is not None:
@@ -1538,10 +1549,7 @@ async def deliver_buffered_frames(gen: "CookieGeneration") -> AsyncIterator[str]
     except Exception as exc:
         stats.add_error()
         code, message = extract_upstream_error(exc)
-        error = create_openai_error_response(code, message[:1024], "upstream_error")
-        yield "data: " + json.dumps(error, ensure_ascii=False) + "\n\n"
-        yield "data: [DONE]\n\n"
+        for frame in _error_done_frames(code, message):
+            yield frame
     finally:
         await events.aclose()
-
-

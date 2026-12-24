@@ -3,7 +3,7 @@
 单次上游请求（_passthrough_once）→ 重试编排（_passthrough_request*：
 Key 轮询 / 钉定路径回退 / 429-5xx 退避）→ 流式与非流式转发（_relay_stream
 / _native_json_chunks / _native_sse_frames）→ 用量日志与断连续传
-（_resumable_native）。Google 风格错误形状（NativeAPIError / _native_error）
+（_resumable_native）。Google 风格错误形状（_native_error）
 也在此层：引擎是主要消费者，路由层的鉴权依赖经 re-export 复用。
 """
 
@@ -35,7 +35,7 @@ from credential_config import credential_target
 from retry_policy import retry_after_seconds
 from retry_policy import advisory_fits, get_retry_settings, is_retryable_exception, is_retryable_status, note_retry_deadline
 from retry_policy import response_requests_delay, response_retry_after, retry_delay as _retry_delay, wait_for_retry as _wait_for_retry
-from protocol_errors import NativeAPIError as NativeAPIError, google_status_detail, native_error as _native_error
+from protocol_errors import google_status_detail, native_error as _native_error
 from upstream_errors import extract_upstream_error
 from usage import NATIVE_USAGE_COUNTERS, merge_usage_metadata
 from protojson import int32_value
@@ -487,6 +487,139 @@ async def _open_native_route(record: dict, plan: _NativePlan, budget: _RetryBudg
     return _NativeRoute(record, proxies, guard), None
 
 
+class _PassthroughSession:
+    """一次原生透传请求的跨尝试状态与单次尝试编排（passthrough_request_impl 拆分）。"""
+
+    def __init__(
+        self, request: Request, model: str, action: str, manager: Any,
+        plan: _NativePlan, started_at: float, deadline: float,
+    ) -> None:
+        self.request = request
+        self.model = model
+        self.action = action
+        self.manager = manager
+        self.plan = plan
+        self.started_at = started_at
+        self.deadline = deadline
+        # Only the creating retained native producer carries its cutoff and
+        # retirement authority, not a direct request or a later replay reader.
+        detached_fields = vars(request) if type(request) is DetachedRequest else {}
+        self.retained_setup_owner = detached_fields.get("_native_retained_setup_owner")
+        self.budget = _RetryBudget()
+        self.locations = _NativeLocations(model)
+        self.route: _NativeRoute | None = None
+        self.previous_key: str | None = None
+        self.compatibility_payload: bytes | None = None
+        self.last_error = _NativeResult(502, b"", {})
+
+    def last_error_response(self) -> Response:
+        last_error = self.last_error
+        return Response(
+            content=last_error.body or _native_error(last_error.status, "Upstream unreachable").body,
+            status_code=last_error.status, media_type="application/json",
+            headers=_asgi_retry_after(last_error.headers),
+        )
+
+    async def _on_open_error(self, error: Exception, attempt: _NativeAttempt) -> tuple[Response | None, bool]:
+        """处理上游打开/预取异常：返回 (直接返回的响应, 是否继续循环)。"""
+        _retained_setup_checkpoint(self.retained_setup_owner)
+        if self.compatibility_payload is not None:
+            self.last_error = _classify_attempt_error(error, attempt.upstream)
+            return None, False
+        # A failed prefetch can change this request's exit, but an in-band
+        # status alone cannot disable an otherwise healthy proxy.
+        hint = response_retry_after(attempt.upstream) if isinstance(error, NativeStreamError) else None
+        if self.route is not None and await self.route.proxies.advance_async(
+                error, retry_after=hint, disable_on_status=False):
+            return None, True
+        self.last_error = _classify_attempt_error(error, attempt.upstream)
+        hint = self.last_error.headers.get("retry-after")
+        if _budget_spent(self.deadline):
+            raise StreamDeadlineExceeded() from error
+        if (self.budget.exhausted or not is_retryable_exception(error)
+                or not advisory_fits(hint, self.request, deadline=self.deadline)):
+            return None, False
+        if not await self.budget.wait(self.request, hint, status=self.last_error.status, error=error):
+            return Response(status_code=499), False
+        self.route = None
+        return None, True
+
+    async def _on_upstream(self, upstream: httpx.Response, attempt: _NativeAttempt, path: str) -> tuple[Response | None, bool]:
+        """处理已打开的上游响应：流式交付、HTTP 重试、签名兼容重放或区域回退。"""
+        plan = self.plan
+        if _unexpected_stream_type(upstream, plan):
+            log.warn("[Gemini 透传] alt=sse 请求未收到 text/event-stream。")
+            await _close_upstream(upstream)
+            return _native_error(502, "上游未返回 SSE 流，无法完成 alt=sse 请求。", "UNAVAILABLE"), False
+        if plan.is_stream and upstream.status_code < 400:
+            return await attempt.relay(self.request, plan, self.deadline, self.started_at), False
+
+        result = await _buffered_upstream_result(upstream)
+        _retained_setup_checkpoint(self.retained_setup_owner)
+        if self.compatibility_payload is None:
+            # Read failures on a successful HTTP response are local. Only the
+            # original status can authorize an HTTP retry.
+            if is_retryable_status(upstream.status_code) and not self.budget.exhausted:
+                hint = result.headers.get("retry-after")
+                if _budget_spent(self.deadline):
+                    raise StreamDeadlineExceeded()
+                if not advisory_fits(hint, self.request, deadline=self.deadline):
+                    return result.response(), False
+                if not await self.budget.wait(self.request, hint, status=upstream.status_code):
+                    return Response(status_code=499), False
+                self.last_error = result
+                self.route = None
+                return None, True
+
+            route = self.route
+            guard = route.guard if route is not None else None
+            guard_deadline = (min(self.deadline, guard.deadline) if guard and guard.seconds else self.deadline)
+            self.compatibility_payload = _try_native_signature_retry(
+                plan.fallback_allowed, upstream, result.status, result.media_type, result.body, plan.payload,
+                guard_deadline,
+            )
+            if self.compatibility_payload:
+                return None, True
+            if route is not None and self.locations.reject(route.record["key"], path, result.status, result.body, upstream):
+                log.info(f"[Gemini 透传] 钉定路径调用失败（HTTP {result.status}），将以备用区域或默认路由重试。")
+                return None, True
+
+        if result.status < 400:
+            _record_buffered_outcome(self.model, self.action, self.started_at, result.status, result.media_type, result.body)
+        return result.response(), False
+
+    async def step(self) -> tuple[Response | None, bool]:
+        """执行一次循环迭代；返回 (需直接返回给客户端的响应, 是否继续循环)。"""
+        if await self.request.is_disconnected():
+            return Response(status_code=499), False
+        _retained_setup_checkpoint(self.retained_setup_owner)
+
+        new_key = self.route is None
+        if new_key:
+            record = self.manager.get_express_record(exclude_key=self.previous_key)
+            if record is None:
+                return None, False
+            self.previous_key = record["key"]
+            self.locations.use_default = False
+            self.route, error_response = await _open_native_route(
+                record, self.plan, self.budget, self.request, self.retained_setup_owner,
+            )
+            if error_response is not None:
+                return error_response, False
+            if self.route is None:
+                return None, True
+
+        path = self.locations.path(self.route.record)
+        # For retained requests, count a key retry only once dispatch is imminent.
+        _retained_setup_checkpoint(self.retained_setup_owner, key_attempts=self.budget.attempts if new_key else 0)
+        attempt = _NativeAttempt()
+        try:
+            upstream = await attempt.open(self.request, self.plan, self.route, path, self.compatibility_payload)
+        except Exception as error:
+            return await self._on_open_error(error, attempt)
+        return await self._on_upstream(upstream, attempt, path)
+
+
 async def passthrough_request_impl(fastapi_request: Request, model: str, action: str,
                                    query: str, payload: bytes) -> Response | JSONResponse:
     """Run native attempts until delivery or a terminal error.
@@ -497,10 +630,6 @@ async def passthrough_request_impl(fastapi_request: Request, model: str, action:
     """
     started_at = time.monotonic()
     deadline = note_retry_deadline(fastapi_request, started_at + request_timeout_seconds())
-    # Only the creating retained native producer carries its cutoff and
-    # retirement authority, not a direct request or a later replay reader.
-    detached_fields = vars(fastapi_request) if type(fastapi_request) is DetachedRequest else {}
-    retained_setup_owner = detached_fields.get("_native_retained_setup_owner")
     manager = fastapi_request.app.state.express_key_manager
     if manager.get_total_keys() == 0:
         return _native_error(
@@ -511,104 +640,13 @@ async def passthrough_request_impl(fastapi_request: Request, model: str, action:
         )
 
     plan = _plan_native_request(model, action, query, payload, fastapi_request)
-    budget = _RetryBudget()
-    locations = _NativeLocations(model)
-    route: _NativeRoute | None = None
-    previous_key = None
-    compatibility_payload: bytes | None = None
-    last_error = _NativeResult(502, b"", {})
-
+    session = _PassthroughSession(fastapi_request, model, action, manager, plan, started_at, deadline)
     while True:
-        if await fastapi_request.is_disconnected():
-            return Response(status_code=499)
-        _retained_setup_checkpoint(retained_setup_owner)
-
-        new_key = route is None
-        if new_key:
-            record = manager.get_express_record(exclude_key=previous_key)
-            if record is None:
-                break
-            previous_key = record["key"]
-            locations.use_default = False
-            route, error_response = await _open_native_route(
-                record, plan, budget, fastapi_request, retained_setup_owner,
-            )
-            if error_response is not None:
-                return error_response
-            if route is None:
-                continue
-
-        path = locations.path(route.record)
-        # For retained requests, count a key retry only once dispatch is imminent.
-        _retained_setup_checkpoint(retained_setup_owner, key_attempts=budget.attempts if new_key else 0)
-        attempt = _NativeAttempt()
-        try:
-            upstream = await attempt.open(fastapi_request, plan, route, path, compatibility_payload)
-        except Exception as error:
-            _retained_setup_checkpoint(retained_setup_owner)
-            if compatibility_payload is not None:
-                last_error = _classify_attempt_error(error, attempt.upstream)
-                break
-            # A failed prefetch can change this request's exit, but an in-band
-            # status alone cannot disable an otherwise healthy proxy.
-            hint = response_retry_after(attempt.upstream) if isinstance(error, NativeStreamError) else None
-            if await route.proxies.advance_async(error, retry_after=hint, disable_on_status=False):
-                continue
-            last_error = _classify_attempt_error(error, attempt.upstream)
-            hint = last_error.headers.get("retry-after")
-            if _budget_spent(deadline):
-                raise StreamDeadlineExceeded() from error
-            if (budget.exhausted or not is_retryable_exception(error)
-                    or not advisory_fits(hint, fastapi_request, deadline=deadline)):
-                break
-            if not await budget.wait(fastapi_request, hint, status=last_error.status, error=error):
-                return Response(status_code=499)
-            route = None
-            continue
-
-        if _unexpected_stream_type(upstream, plan):
-            log.warn("[Gemini 透传] alt=sse 请求未收到 text/event-stream。")
-            await _close_upstream(upstream)
-            return _native_error(502, "上游未返回 SSE 流，无法完成 alt=sse 请求。", "UNAVAILABLE")
-        if plan.is_stream and upstream.status_code < 400:
-            return await attempt.relay(fastapi_request, plan, deadline, started_at)
-
-        result = await _buffered_upstream_result(upstream)
-        _retained_setup_checkpoint(retained_setup_owner)
-        if compatibility_payload is None:
-            # Read failures on a successful HTTP response are local. Only the
-            # original status can authorize an HTTP retry.
-            if is_retryable_status(upstream.status_code) and not budget.exhausted:
-                hint = result.headers.get("retry-after")
-                if _budget_spent(deadline):
-                    raise StreamDeadlineExceeded()
-                if not advisory_fits(hint, fastapi_request, deadline=deadline):
-                    return result.response()
-                if not await budget.wait(fastapi_request, hint, status=upstream.status_code):
-                    return Response(status_code=499)
-                last_error = result
-                route = None
-                continue
-
-            guard = route.guard
-            compatibility_payload = _try_native_signature_retry(
-                plan.fallback_allowed, upstream, result.status, result.media_type, result.body, payload,
-                min(deadline, guard.deadline) if guard.seconds else deadline,
-            )
-            if compatibility_payload:
-                continue
-            if locations.reject(route.record["key"], path, result.status, result.body, upstream):
-                log.info(f"[Gemini 透传] 钉定路径调用失败（HTTP {result.status}），将以备用区域或默认路由重试。")
-                continue
-
-        if result.status < 400:
-            _record_buffered_outcome(model, action, started_at, result.status, result.media_type, result.body)
-        return result.response()
-
-    return Response(
-        content=last_error.body or _native_error(last_error.status, "Upstream unreachable").body,
-        status_code=last_error.status, media_type="application/json", headers=_asgi_retry_after(last_error.headers),
-    )
+        response, keep_going = await session.step()
+        if response is not None:
+            return response
+        if not keep_going:
+            return session.last_error_response()
 
 
 class NativeStreamError(RuntimeError):
@@ -1059,6 +1097,115 @@ def _log_relay_completion(*, completed: bool, model: str, total: int, started_at
               "（客户端断开或上游/网络异常）。")
 
 
+@dataclass
+class _RelayStreamConfig:
+    """一次 relay_stream 转发生成器与 cleanup 回调共享的配置与启动标记。"""
+
+    keepalive: bool
+    deadline: float | None
+    source: Optional[AsyncIterator]
+    model: str
+    started_at: Optional[float]
+    state: Optional[NativeStreamState]
+    data_only: bool
+    connection: ClientConnection | None
+    retained_terminal: Optional[_RetainedRelayTerminal]
+    receipt: Optional[NativeSSEDeadlineReceipt]
+    started: bool = False
+
+
+def _relay_event_source(upstream: httpx.Response, cfg: _RelayStreamConfig) -> tuple[Any, float]:
+    end = cfg.deadline if cfg.deadline is not None else time.monotonic() + request_timeout_seconds()
+    if cfg.source is not None:
+        events: Any = cfg.source
+    elif cfg.keepalive or is_event_stream(upstream.headers.get("content-type", "")):
+        events = native_sse_frames(upstream)
+    else:
+        events = native_json_chunks(upstream)
+    if cfg.keepalive:
+        events = with_heartbeats(events)
+    return events, end
+
+
+def _relay_array_failure(exc: Exception, connection: ClientConnection | None) -> tuple[bool, tuple[int, int] | None]:
+    # The array has no in-band error frame. Only a producer failure qualifies.
+    array_failure = connection is not None and not isinstance(exc, ClientDisconnect)
+    if array_failure and isinstance(exc, NativeStreamError) and exc.provider_code is not None:
+        return array_failure, (id(exc), exc.provider_code)
+    return array_failure, None
+
+
+async def _cleanup_relay_attempt(
+    upstream: httpx.Response, cfg: _RelayStreamConfig, events: Any,
+    *, completed: bool, total: int, array_failure: bool, array_provider: tuple[int, int] | None,
+) -> None:
+    if events:
+        with anyio.CancelScope(shield=True):
+            await events.aclose()
+    # 先打日志再关连接：客户端断开（任务被取消）时 finally 里的
+    # await 也可能被再取消，保证中止日志一定落盘。
+    _log_relay_completion(
+        completed=completed, model=cfg.model, total=total, started_at=cfg.started_at,
+        state=cfg.state, array_failure=array_failure, connection=cfg.connection)
+    await _close_upstream(upstream)
+    if array_provider is not None and cfg.connection is not None:
+        # A failed close must not pass a superseded provider status.
+        cfg.connection.native_array_provider = array_provider
+
+
+async def _relay_frames(upstream: httpx.Response, cfg: _RelayStreamConfig) -> AsyncIterator[bytes]:
+    cfg.started = True
+    total = 0
+    completed = False
+    array_failure = False
+    array_provider: tuple[int, int] | None = None
+    events = None
+    error_frame = None
+    code = None
+    provider_code = None
+    deadline_message = None
+    try:
+        events, end = _relay_event_source(upstream, cfg)
+        if cfg.keepalive:
+            yield GEMINI_HEARTBEAT_FRAME.encode()
+        async for item in reads_before_deadline(events, end):
+            if item is HEARTBEAT:
+                yield GEMINI_HEARTBEAT_FRAME.encode()
+            elif item:
+                if cfg.data_only:
+                    # Here the original event has already passed validation.
+                    # Preserve a transport write even for control-only events.
+                    item = escape_sdk_json(data_only_frame(item)) or GEMINI_HEARTBEAT_FRAME.encode()
+                total += len(item)
+                try:
+                    yield item
+                finally:
+                    del item
+        completed = True
+    except Exception as exc:
+        if not cfg.keepalive:
+            array_failure, array_provider = _relay_array_failure(exc, cfg.connection)
+            raise
+        error_frame, code, provider_code, deadline_message = _relay_error_frame(exc, data_only=cfg.data_only)
+    finally:
+        await _cleanup_relay_attempt(
+            upstream, cfg, events, completed=completed, total=total,
+            array_failure=array_failure, array_provider=array_provider,
+        )
+    if error_frame is not None:
+        if (provider_code is not None and cfg.connection is not None and not cfg.connection.closed
+                and cfg.connection.delivery_possible):
+            # Offer the known terminal only after cleanup. No extra payload
+            # inspection or claim of a successful write to the peer.
+            _note_native_sse_provider_error(current_trace.get(), provider_code)
+        if cfg.receipt is not None and deadline_message is not None:
+            cfg.receipt.stage(error_frame, deadline_message)
+        if cfg.retained_terminal is not None:
+            # Mark this yield, not an earlier read or a still-closing response.
+            cfg.retained_terminal.pending = (code, provider_code)
+        yield error_frame
+
+
 async def relay_stream(upstream: httpx.Response, *, keepalive: bool=False, deadline: float=None, source: Optional[AsyncIterator]=None,
                         model: str = "", started_at: Optional[float] = None,
                         state: Optional[NativeStreamState] = None, data_only: bool = False,
@@ -1076,89 +1223,20 @@ async def relay_stream(upstream: httpx.Response, *, keepalive: bool=False, deadl
     注：httpx 客户端是共享池化的（client_pool.passthrough_client_pool，
     由池统一管理生命周期，这里不关闭它。
     """
-
-    started = False
     receipt = NativeSSEDeadlineReceipt(connection) if keepalive and connection is not None else None
+    cfg = _RelayStreamConfig(
+        keepalive=keepalive, deadline=deadline, source=source, model=model, started_at=started_at,
+        state=state, data_only=data_only, connection=connection, retained_terminal=retained_terminal,
+        receipt=receipt,
+    )
 
-    async def _relay():
-        nonlocal started
-        started = True
-        total = 0
-        completed = False
-        array_failure = False
-        array_provider = None
-        events = None
-        error_frame = None
-        code = None
-        provider_code = None
-        deadline_message = None
-        try:
-            end = deadline if deadline is not None else time.monotonic() + request_timeout_seconds()
-            if source is not None:
-                events = source
-            elif keepalive or is_event_stream(upstream.headers.get("content-type", "")):
-                events = native_sse_frames(upstream)
-            else:
-                events = native_json_chunks(upstream)
-            if keepalive:
-                events = with_heartbeats(events)
-                yield GEMINI_HEARTBEAT_FRAME.encode()
-            async for item in reads_before_deadline(events, end):
-                if item is HEARTBEAT:
-                    yield GEMINI_HEARTBEAT_FRAME.encode()
-                elif item:
-                    if data_only:
-                        # Here the original event has already passed validation.
-                        # Preserve a transport write even for control-only events.
-                        item = escape_sdk_json(data_only_frame(item)) or GEMINI_HEARTBEAT_FRAME.encode()
-                    total += len(item)
-                    try:
-                        yield item
-                    finally:
-                        del item
-            completed = True
-        except Exception as exc:
-            if not keepalive:
-                # The array has no in-band error frame. Keep the original
-                # exception and its cleanup; only a producer failure qualifies.
-                array_failure = connection is not None and not isinstance(exc, ClientDisconnect)
-                if array_failure and isinstance(exc, NativeStreamError) and exc.provider_code is not None:
-                    array_provider = (id(exc), exc.provider_code)
-                raise
-            error_frame, code, provider_code, deadline_message = _relay_error_frame(exc, data_only=data_only)
-        finally:
-            if events:
-                with anyio.CancelScope(shield=True):
-                    await events.aclose()
-            # 先打日志再关连接：客户端断开（任务被取消）时 finally 里的
-            # await 也可能被再取消，保证中止日志一定落盘。
-            _log_relay_completion(
-                completed=completed, model=model, total=total, started_at=started_at,
-                state=state, array_failure=array_failure, connection=connection)
-            await _close_upstream(upstream)
-            if array_provider is not None:
-                # A failed close must not pass a superseded provider status.
-                connection.native_array_provider = array_provider
-        if error_frame is not None:
-            if (provider_code is not None and connection is not None and not connection.closed
-                    and connection.delivery_possible):
-                # Offer the known terminal only after cleanup. No extra payload
-                # inspection or claim of a successful write to the peer.
-                _note_native_sse_provider_error(current_trace.get(), provider_code)
-            if receipt is not None and deadline_message is not None:
-                receipt.stage(error_frame, deadline_message)
-            if retained_terminal is not None:
-                # Mark this yield, not an earlier read or a still-closing response.
-                retained_terminal.pending = (code, provider_code)
-            yield error_frame
-
-    async def cleanup():
+    async def cleanup() -> None:
         try:
             # A prefetched source already owns a read even before relay starts.
-            if not started:
+            if not cfg.started:
                 stats.add_error()
-                if source is not None:
-                    await source.aclose()
+                if cfg.source is not None:
+                    await cfg.source.aclose()
         finally:
             await _close_upstream(upstream)
 
@@ -1167,7 +1245,7 @@ async def relay_stream(upstream: httpx.Response, *, keepalive: bool=False, deadl
     passthrough = _asgi_retry_after(upstream.headers)
     if keepalive:
         passthrough.update(SSE_NO_BUFFER_HEADERS)
-    body = _relay()
+    body = _relay_frames(upstream, cfg)
     options = dict(status_code=upstream.status_code, cleanup=cleanup, media_type=media_type,
                    headers=passthrough or None)
     if receipt is not None:
@@ -1450,5 +1528,3 @@ async def resumable_native(request: Request, api_key: str, model: str, action: s
                 return _acknowledge_native_http(response, request, buf)
             return response
     return _native_replay_response(request, buf, start, new)
-
-

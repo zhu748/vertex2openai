@@ -28,7 +28,7 @@ from channel_dispatch import call_upstream  # 路由层唯一的上游入口；�
 from logger import log, stats
 from streaming import SSE_NO_BUFFER_HEADERS
 from stream_cleanup import stream_response_closer
-from admission import ManagedStreamingResponse, image_limiter as image_limiter, SETUP_FAST_WINDOW_SECONDS
+from admission import ManagedStreamingResponse, image_limiter as image_limiter, SETUP_FAST_WINDOW_SECONDS  # noqa: F401  # 测试 seam：image_limiter
 from response_validation import IncompleteResponseError
 from request_tracking import configure as track_configure
 from json_encoding import iter_json_bytes, json_response_offloop
@@ -111,13 +111,22 @@ def _setup_receipt_headers(buf, *, replay):
     return headers
 
 
+def append_background_tasks(background, *new_tasks: BackgroundTask) -> BackgroundTasks:
+    """把新增的 BackgroundTask 排在既有 response.background 之前合并执行。"""
+    tasks = BackgroundTasks()
+    tasks.tasks.extend(new_tasks)
+    if background is not None:
+        tasks.tasks.append(background)
+    return tasks
+
+
 def _setup_http_receipt(request, buf, *, replay, original=None):
     # First HTTP or non-cursor replay. Only a successful, connected send can
     # consume the receipt. Preserve a provider response's ASGI cleanup, if any.
-    tasks = BackgroundTasks()
-    tasks.add_task(buf.acknowledge_http_send, ClientConnection.for_request(request))
-    if after := getattr(original, "background", None):
-        tasks.tasks.append(after)
+    tasks = append_background_tasks(
+        getattr(original, "background", None),
+        BackgroundTask(buf.acknowledge_http_send, ClientConnection.for_request(request)),
+    )
     return JSONResponse(buf.payload, status_code=buf.status_code,
                         headers=_setup_receipt_headers(buf, replay=replay), background=tasks)
 
@@ -387,11 +396,9 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
             streaming = isinstance(response, StreamingResponse)
             if (connection is not None and 200 <= response.status_code < 300
                     and bool(request.stream) == streaming and (streaming or proof.matches_json(response))):
-                tasks = BackgroundTasks()
-                tasks.add_task(proof.publish, connection, stream=streaming)
-                if (after := response.background) is not None:
-                    tasks.tasks.append(after)
-                response.background = tasks
+                response.background = append_background_tasks(
+                    response.background, BackgroundTask(proof.publish, connection, stream=streaming)
+                )
             else:
                 proof.discard()
         return response
@@ -407,7 +414,7 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
         # 上游错误；留下 traceback 才能定位真正的缺陷。
         code, msg = extract_upstream_error(e)
         log.error(f"[路由兜底] 模型 {request.model} 调用失败 | HTTP {code} | {msg[:200]}")
-        traceback.print_exc()
+        log.error(traceback.format_exc())
         return JSONResponse(status_code=code, content=create_openai_error_response(code, msg, "upstream_error"),
                             headers=advisory_headers(e))
 

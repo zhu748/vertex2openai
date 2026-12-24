@@ -33,6 +33,18 @@ class GenerationConfigTests(unittest.TestCase):
         self.assertNotIn("tools", disabled)
         self.assertNotIn("tool_config", disabled)
 
+    def test_disabled_tool_choice_keeps_forced_and_native_search_out(self):
+        for tools in ([{"type": "google_search"}], [{"type": "web_search_preview"}],
+                      [{"type": "function", "function": {"name": "google_search"}}]):
+            with self.subTest(tools=tools):
+                result = generation_config.create_generation_config(request(tools=tools, tool_choice="NONE"))
+                self.assertNotIn("tools", result)
+                self.assertNotIn("tool_config", result)
+
+    def test_public_aliases_reference_the_same_functions(self):
+        self.assertIs(generation_config.function_tools, generation_config._function_tools)
+        self.assertIs(generation_config.system_instruction, generation_config._system_instruction)
+
     def test_native_search_tool_is_not_silently_dropped_or_configured_as_function(self):
         for kind in ("web_search", "web_search_preview", "google_search"):
             with self.subTest(kind=kind):

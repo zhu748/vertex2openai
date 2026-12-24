@@ -1,7 +1,6 @@
 """思考签名元数据、工具调用标识与签名拓扑恢复。"""
 
 import base64
-import binascii
 import hashlib
 import uuid
 from typing import Any, List, Optional, Tuple
@@ -11,11 +10,13 @@ import model_capabilities as mc
 from google.genai import types
 from logger import log
 from ordinary_history import exact_ordinary_slots
+from protojson import standard_base64
 from schema_validation import SchemaValidationError
 from signature_destination import UNTRUSTED
 from signature_store import (
     SKIP_VALIDATOR_SENTINEL,
     SKIP_VALIDATOR_SENTINELS,
+    SignatureRecord,
     SignatureState,
     signature_store,
 )
@@ -25,7 +26,6 @@ _LITERAL_ID_KEY = "literal_call_id_sha256_v1"
 _PARTIAL_PROJECTION = "partial_part_projection"
 
 
-_URL_TO_STANDARD = str.maketrans("-_", "+/")
 _SIGNATURE_LITERALS = frozenset(s.decode("ascii") for s in SKIP_VALIDATOR_SENTINELS)
 # A REST/proto client can hand us bytes already decoded from the literal.
 # Neither that representation nor Base64 of the literal is a model-issued signature.
@@ -33,6 +33,7 @@ _PLACEHOLDER_BYTES = {raw: s for s in SKIP_VALIDATOR_SENTINELS for raw in (
     s, base64.urlsafe_b64decode(s + b"=" * (-len(s) % 4)),
 )}
 _PLACEHOLDER_MAX = max(map(len, _PLACEHOLDER_BYTES))
+MEOW_SYNTHETIC_SENTINEL_KEY = "meow_skip_signature"
 
 
 def _original_signature(raw):
@@ -43,20 +44,51 @@ def _protojson_signature(value: str) -> Optional[bytes]:
     """Strict ProtoJSON bytes, in either alphabet, with optional complete padding."""
     if not value or value in _SIGNATURE_LITERALS:
         return None
-    normalized = value
-    if "-" in value or "_" in value:
-        if "+" in value or "/" in value:
-            return None
-        normalized = value.translate(_URL_TO_STANDARD)
-    if "=" not in normalized:
-        normalized += "=" * (-len(normalized) % 4)
-    try:
-        raw = base64.b64decode(normalized, validate=True)
-    except (ValueError, binascii.Error):
+    canonical = standard_base64(value)
+    if canonical is None:
         return None
-    # Reject excess/misplaced pad and nonzero unused bits instead of interpreting
-    # an arbitrary literal as a different opaque byte sequence.
-    return raw if base64.b64encode(raw).decode("ascii") == normalized else None
+    return base64.b64decode(canonical)
+
+
+def strict_signature_bytes(value: Any) -> Optional[bytes]:
+    """Genuine signature bytes from a strict ProtoJSON spelling; placeholders never qualify."""
+    checked_public_signature(value)
+    if isinstance(value, bytes):
+        return _original_signature(value)
+    if not isinstance(value, str) or not value or value in _SIGNATURE_LITERALS:
+        return None
+    raw = _protojson_signature(value)
+    return _original_signature(raw) if raw is not None else None
+
+
+def strict_wire_signature(value: Any) -> Optional[str]:
+    """Canonical standard-Base64 wire value for a strict genuine signature."""
+    return encode_thought_signature(strict_signature_bytes(value))
+
+
+def _is_sentinel_wire(value: Any) -> bool:
+    """Only the documented sentinel literal or its Base64 wire form qualifies."""
+    if isinstance(value, bytes):
+        return value in _PLACEHOLDER_BYTES
+    if isinstance(value, str) and value:
+        return value in _SIGNATURE_LITERALS or _protojson_signature(value) in _PLACEHOLDER_BYTES
+    return False
+
+
+def meow_skip_signature(call: Any) -> Optional[bytes]:
+    """Return the documented sentinel for a bridge-marked synthetic tool call.
+
+    Only the explicit ``vertex2openai.meow_skip_signature`` marker together with
+    a sentinel wire value qualifies. Ordinary client history keeps the normal
+    origin lookup, strict errors, and compatibility warning.
+    """
+    extra = call.get("extra_content") if isinstance(call, dict) else None
+    bridge = extra.get("vertex2openai") if isinstance(extra, dict) else None
+    if not (isinstance(bridge, dict) and bridge.get(MEOW_SYNTHETIC_SENTINEL_KEY) is True):
+        return None
+    if not _is_sentinel_wire(google_metadata(call).get("thought_signature")):
+        return None
+    return SKIP_VALIDATOR_SENTINEL
 
 
 def decode_thought_signature(value: Any) -> Optional[bytes]:
@@ -107,26 +139,17 @@ def encode_thought_signature(signature: Optional[bytes]) -> Optional[str]:
 def sdk_thought_signature_field(signature: Optional[bytes]):
     """把内部签名字节转换成 ``types.Part.thought_signature`` 的出站值（Express/REST）。
 
-    Google 要求官方哨兵以 JSON **字面量字符串**抵达 REST 上游
-    （thought-signatures FAQ：``skip_thought_signature_validator`` /
-    ``context_engineering_is_the_way_to_go``；langchain-google#1570 实证
-    base64 形态会被 Vertex 拒绝。2026-11-17 真机 A/B：Express 端点当日对
-    base64 哨兵亦放行——属未文档化宽容，字面量仍是唯一 documented 形态）。
-    而 google-genai SDK 对一切 ``bytes`` 值做
-    base64 序列化（``BaseModel`` 的 ``ser_json_bytes='base64'`` 与出站管线
-    ``encode_unserializable_types`` 的 urlsafe 编码），直接把
-    ``b"skip_thought_signature_validator"`` 交给 ``types.Part`` 会在 wire 上
-    变成 ``"c2tpcF90aG91..."``——严格比对字面量的端点据此拒绝跳过校验。
+    Google 要求官方哨兵以 JSON **字面量字符串**抵达 REST 上游（thought-signatures
+    FAQ：``skip_thought_signature_validator`` /
+    ``context_engineering_is_the_way_to_go``）。google-genai SDK 对 ``bytes`` 做
+    base64 序列化，直接传字节会把哨兵变成 base64；严格端点据此拒绝跳过校验。
+    哨兵因此以 ``str`` 传入：pydantic 宽松验证按 base64 解码回字节，SDK 出站
+    urlsafe 重编码恰好还原字面量（哨兵本身是 32 个 urlsafe-base64 字符，可无损
+    往返）。真实签名保持 ``bytes`` 走正常 base64 路径。
 
-    因此哨兵改用 ``str`` 传入 ``types.Part``：pydantic 宽松验证把哨兵按
-    base64 解码回字节，SDK 出站序列化时 urlsafe 重编码恰好还原字面量
-    （哨兵本身被 Google 设计为 32 个 urlsafe-base64 字符，可无损往返）。
-    真实签名保持 ``bytes`` 走正常 base64 路径。
-
-    注意：**只适用于 Express/REST 出站**。Cookie batchGraphql 的
-    thoughtSignature 是 GraphQL Bytes 标量，哨兵在那里必须 base64 编码
-    （字面量会被校验层拒绝，2026-11-16 真机验证），详见 signature_store
-    的通道差异说明。
+    **只适用于 Express/REST 出站**：Cookie batchGraphql 的 thoughtSignature 是
+    GraphQL Bytes 标量，哨兵在那里必须 base64 编码，详见 signature_store 的通道
+    差异说明。
     """
     if signature in SKIP_VALIDATOR_SENTINELS:
         return signature.decode("ascii")
@@ -323,11 +346,12 @@ def _legacy_components(call_id: str) -> tuple[str, bytes | None]:
     base, marker, encoded = call_id.partition(LEGACY_THOUGHT_SEP)
     if not marker or not base or not encoded:
         return call_id, None
-    try:
-        raw = base64.b64decode(encoded, validate=True)
-    except (ValueError, binascii.Error):
+    # Legacy carriers were always emitted as canonical standard Base64.
+    canonical = standard_base64(encoded)
+    if canonical != encoded:
         return call_id, None
-    if not raw or base64.b64encode(raw).decode("ascii") != encoded:
+    raw = base64.b64decode(canonical)
+    if not raw:
         return call_id, None
     return base, raw
 
@@ -375,11 +399,100 @@ def historical_literal_id(call: dict, origin_key: bytes | None, claude_ids: bool
     return marked_literal_call_id(call)
 
 
+def origin_slot(message: Any, index: int) -> bytes | None:
+    """Private origin key bound to one call slot, or the scoped unsigned marker."""
+    slots = getattr(message, "_signature_slots", ())
+    return slots[index] if index < len(slots) else (b"" if getattr(message, "_signature_scoped", False) else None)
+
+
+def literal_tool_ids(message: Any) -> frozenset[str]:
+    """All call IDs that this message's exact origin/format context proves literal."""
+    calls = message.tool_calls or ()
+    return frozenset(
+        ident for index, call in enumerate(calls)
+        if (ident := historical_literal_id(
+            call, origin_slot(message, index), message._claude_literal_tool_ids,
+            opaque_ids=message._opaque_tool_call_ids)) is not None
+    )
+
+
+def checked_part_order(order: Any, ordinary_count: int, tool_count: int) -> Optional[list[tuple[str, int]]]:
+    """Validate an explicit ordinary/tool_call presentation order.
+
+    Every declared ordinary block and tool call must appear exactly once. The
+    returned slots preserve the requested order for callers that rebuild it.
+    """
+    if not isinstance(order, list) or len(order) != ordinary_count + tool_count:
+        return None
+    slots: list[tuple[str, int]] = []
+    seen = set()
+    for item in order:
+        if not isinstance(item, dict) or item.keys() != {"type", "index"}:
+            return None
+        kind, index = item["type"], item["index"]
+        if kind not in ("ordinary", "tool_call"):
+            return None
+        limit = ordinary_count if kind == "ordinary" else tool_count
+        if type(index) is not int or not 0 <= index < limit or (kind, index) in seen:
+            return None
+        seen.add((kind, index))
+        slots.append((kind, index))
+    return slots
+
+
+def signature_target_index(parts: Any, kind: Optional[str]) -> Optional[int]:
+    """Index of the last text/thought Part that can own an explicitly typed signature.
+
+    Accepts SDK Parts, OpenAI wire dicts, and ``(kind, text, ...)`` descriptors.
+    """
+    if kind not in ("text", "thought"):
+        return None
+    for index in range(len(parts) - 1, -1, -1):
+        part = parts[index]
+        if isinstance(part, tuple):
+            if part and part[0] == kind:
+                return index
+            continue
+        if isinstance(part, dict):
+            if "text" in part and is_thought_part(part) == (kind == "thought"):
+                return index
+            continue
+        if getattr(part, "text", None) is None:
+            continue
+        if bool(getattr(part, "thought", None)) == (kind == "thought"):
+            return index
+    return None
+
+
 def _missing_required():
     raise SchemaValidationError(
         "Required signature missing: Gemini needs the original thought signature for this tool step. "
         "Retry with the unchanged tool history on the same gateway, preserve "
         "tool_calls[].extra_content.google.thought_signature, or restart the tool turn."
+    )
+
+
+def _reject_origin(real_id: str, strict: bool) -> Tuple[str, Optional[bytes]]:
+    if strict:
+        _missing_required()
+    return real_id, None
+
+
+def _origin_record(real_id: str, origin_key: bytes | None, known, explicit_unsigned: bool):
+    """Return (record, bare_conflict); a bare alias may veto but never authorize."""
+    if origin_key is None:
+        return (signature_store.get_record(real_id) if not explicit_unsigned else None), False
+    record = known or signature_store.get_record(origin_key)
+    if record is not None:
+        return record, False
+    bare = signature_store.get_record(real_id)
+    return None, bool(bare and bare.state is not SignatureState.UNKNOWN)
+
+
+def _origin_allows(record: SignatureRecord, destination: bytes | None) -> bool:
+    return not (
+        destination == UNTRUSTED or record.destination == UNTRUSTED
+        or destination is not None and record.destination is not None and destination != record.destination
     )
 
 
@@ -393,9 +506,14 @@ def resolve_tool_call_signature(
     destination: bytes | None = None,
     origin_record=None,
     defer_recovery: bool = False,
+    source_call: Optional[dict] = None,
 ) -> Tuple[str, Optional[bytes]]:
     """Prefer genuine carried bytes, then a proven origin. Never upgrade a placeholder to proof."""
     ident = str(tool_call_id or "")
+    if source_call is not None and meow_skip_signature(source_call) is not None:
+        # The bridge's own synthetic tool call: the documented sentinel is the
+        # whole contract, never an origin lookup or a compatibility warning.
+        return (ident if literal_id else _legacy_components(ident)[0]), SKIP_VALIDATOR_SENTINEL
     known = origin_record
     if not literal_id and origin_key and LEGACY_THOUGHT_SEP in ident:
         # Also defend direct resolver callers that didn't precompute the ID set
@@ -409,36 +527,20 @@ def resolve_tool_call_signature(
 
     required = require_signature and not explicit_unsigned
     strict = required and app_config.GEMINI_STRICT_THOUGHT_SIGNATURES
-    if origin_key is not None:
-        record = known or (signature_store.get_record(origin_key) if origin_key else None)
-        if record is None:
-            # Data at another scope can veto guessing, never authorize its bytes.
-            bare = signature_store.get_record(real_id)
-            if bare and bare.state is not SignatureState.UNKNOWN:
-                if strict:
-                    _missing_required()
-                return real_id, None
-    else:
-        record = signature_store.get_record(real_id) if not explicit_unsigned else None
+    record, vetoed = _origin_record(real_id, origin_key, known, explicit_unsigned)
+    if vetoed:
+        return _reject_origin(real_id, strict)
 
     if record is not None:
-        if (destination == UNTRUSTED or record.destination == UNTRUSTED
-                or destination is not None and record.destination is not None and destination != record.destination):
+        if not _origin_allows(record, destination):
             # A local origin from another route is evidence against guessing.
             # Leave it unsigned in compatibility mode, not a new bypass.
-            if strict:
-                _missing_required()
-            return real_id, None
-        if record.state is SignatureState.SIGNED and (sig := _original_signature(record.signature)):
-            return real_id, sig
-        if record.state is SignatureState.UNSIGNED_FOLLOWER:
-            if strict:
-                _missing_required()
-            return real_id, None
-        if record.state is SignatureState.AMBIGUOUS:
-            if strict:
-                _missing_required()
-            return real_id, None
+            return _reject_origin(real_id, strict)
+        if record.state is SignatureState.SIGNED:
+            if sig := _original_signature(record.signature):
+                return real_id, sig
+        elif record.state in (SignatureState.UNSIGNED_FOLLOWER, SignatureState.AMBIGUOUS):
+            return _reject_origin(real_id, strict)
 
     if not required:
         return real_id, None

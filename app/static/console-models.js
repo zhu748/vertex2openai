@@ -888,10 +888,7 @@
         '请先选择具体模型再设置其后缀；普通无后缀名称始终不启用抗截断。下方预设工具与标签截停可在此配置全局默认。';
       $('caps-summary').innerHTML =
         '<span class="field-hint">全局默认作用域：下面的值对所有未设 ★ 专属的模型生效。切到具体模型可查看该模型的能力与专属值。</span>';
-      ['thinking_g3_level', 'image_size', 'image_aspect_ratio'].forEach((id) => {
-        const el = $(id);
-        if (el) el.disabled = false;
-      });
+      $('thinking_g3_level').disabled = false;
       $('wrap-g3level').style.opacity = '1';
       $('think-note').textContent =
         '全局默认：具体下发时仍按各模型能力自动裁剪（例如 Pro 上 minimal 会就近取 low）。';
@@ -969,8 +966,6 @@
     $('think-note').textContent = tn;
 
     const imgOn = cap.is_image;
-    $('image_size').disabled = !imgOn;
-    $('image_aspect_ratio').disabled = !imgOn;
     fillARFor(cap);
     $('image-note').textContent = imgOn
       ? '该模型支持比例：' +

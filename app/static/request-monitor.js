@@ -533,6 +533,6 @@
       detail();
     }
   });
-  // 首次 stats 已由 dashboard.js 末尾的 fetchStats() 发起（并通过
-  // window.requestMonitor.summary 回填这里），再拉一次是冗余往返。
+  // 初始化时不额外拉取统计：顶部计数由 app.js 的 fetchLive / 概览 fetchStats 经 summary() 回填，
+  // 列表数据与计数在本页可见时由本模块 refresh()（/api/requests）自行刷新。
 })();

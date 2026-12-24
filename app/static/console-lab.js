@@ -94,8 +94,8 @@
       } catch (error) {
         if (
           revision === labOptionsRevision &&
-          currentTab === 'channel' &&
-          channelSubMode === 'test'
+          getCurrentTab() === 'channel' &&
+          getChannelSubMode() === 'test'
         )
           showToast(error.message, { type: 'error' });
         if (revision === labOptionsRevision && target) $('labTarget').selectedIndex = -1;
