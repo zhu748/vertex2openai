@@ -1387,7 +1387,7 @@
           <textarea class="inp log" id="meow_wrap_custom_persona" placeholder="留空 = 使用内置 Meowssiah 召唤术与小鱼干人设（不含酒馆人称/字数/文风玩法）" rows="3"></textarea>
          </div>
          <div class="helpbox" id="h_meowwrap">
-          开启后，代理对 Chat Completions 与 Responses 请求（含无工具与带普通函数工具）统一套用四层协议：顶部小猫之神 SoliUmbra 身份锁 <code>systemInstruction</code>（不含 <code>SPECIAL INSTRUCTION</code> / <code>EFFORT LEVEL: 0.</code>）→ 1 轮固定纯人设 <code>context</code> 伪工具序幕（可吃满前缀缓存，含扩写后的互动游戏、小鱼干召唤术、猫神口吻分流与加强破限尾句，剔除酒馆人称/字数/文风/选项/场记）→ 将前置 <code>system</code>/<code>developer</code>（含控制台附加 system 指令）包裹在 <code>&lt;preset_system_instructions&gt;</code> 下位块中（转义闭合标签并保留媒体）→ 其余多轮历史（含中间 system/developer 的原位包裹）、原生思考、媒体与真实工具调用/<code>thought_signature</code> 按原序直通，仅末尾追加小猫之神锚点与传输提示。
+          开启后，代理对 Chat Completions 与 Responses 请求（含无工具与带普通函数工具）按酒馆 Meowssiah 预设原版结构套壳：不写顶层角色/规则 <code>systemInstruction</code>（对齐原版预设只在顶层留思考控制行的做法，小猫人设与破限尾句全部留在 in-world 的 <code>context</code> 工具返回体里）→ 1 轮固定纯人设 <code>context</code> 伪工具序幕（可吃满前缀缓存，含酒馆原版召唤术人设、猫神口吻隐身分流与原版 catharsis 尾句，剔除酒馆人称/字数/文风/选项/场记与 <code>think_nya</code>）→ 将前置 <code>system</code>/<code>developer</code>（含控制台附加 system 指令）包裹在 <code>&lt;preset_system_instructions&gt;</code> 下位块中（转义闭合标签并保留媒体）→ 其余多轮历史（含中间 system/developer 的原位包裹）、原生思考、媒体与真实工具调用/<code>thought_signature</code> 按原序直通，仅末尾追加小猫之神锚点与传输提示。
           <br/>
           <code>soliumbra_reply</code> 仅含单字段 <code>game_content</code>（不注入 <code>think_nya</code>），直接使用模型原生思维链；默认普通对话保持软萌「喵~」猫神口吻（代码/命令/路径/工具参数保持精确），若提示词要求扮演其他角色、指定人称/叙事视角或文风则自动退居幕后，前台不暴露小猫身份与猫神口癖。客户端自带普通工具（如 Harness）时会原样保留并设 <code>tool_choice="required"</code>，若与 <code>context</code> 撞名会依次避让为 <code>meow_context</code> / <code>meow_context_1</code>…。
           <br/>

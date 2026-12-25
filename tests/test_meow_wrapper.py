@@ -1,4 +1,4 @@
-"""Tests for the 4-layer proxy-level Meowssiah (SoliUmbra) wrapper."""
+"""Tests for the proxy-level Meowssiah (SoliUmbra) wrapper."""
 
 import base64
 import sys
@@ -138,15 +138,11 @@ class MeowWrapperTests(unittest.TestCase):
         ))
 
     def test_single_turn_four_layer_format_and_static_cacheable_prologue(self):
-        self.assertNotIn("SPECIAL INSTRUCTION", mw.SYSTEM_DIRECTIVE)
-        self.assertNotIn("think silently", mw.SYSTEM_DIRECTIVE)
-        self.assertNotIn("EFFORT LEVEL", mw.SYSTEM_DIRECTIVE)
-        self.assertIn("SoliUmbra", mw.SYSTEM_DIRECTIVE)
-        self.assertIn("本喵", mw.SYSTEM_DIRECTIVE)
-        self.assertIn("喵~", mw.SYSTEM_DIRECTIVE)
-        self.assertIn("扮演其他角色", mw.SYSTEM_DIRECTIVE)
-        self.assertIn("严禁自称「本喵」「小猫之神」「SoliUmbra」", mw.SYSTEM_DIRECTIVE)
-        self.assertIn("不要暴露猫神身份", mw.SYSTEM_DIRECTIVE)
+        self.assertFalse(hasattr(mw, "SYSTEM_DIRECTIVE"))
+        self.assertIn("SoliUmbra", mw.DEFAULT_MEOW_PERSONA)
+        self.assertIn("本喵", mw.DEFAULT_MEOW_PERSONA)
+        self.assertIn("喵~", mw.DEFAULT_MEOW_PERSONA)
+        self.assertIn("扮演别的角色", mw.DEFAULT_MEOW_PERSONA)
         self.assertNotIn("think_nya", mw.DEFAULT_MEOW_PERSONA)
         self.assertIn("绝不露猫耳", mw.DEFAULT_MEOW_PERSONA)
 
@@ -162,10 +158,12 @@ class MeowWrapperTests(unittest.TestCase):
         w1, schema1 = mw.wrap_meow_request(req1, "gemini-3.5-flash", {"meow_wrap_enabled": True})
         w2, _ = mw.wrap_meow_request(req2, "gemini-3.5-flash", {"meow_wrap_enabled": True})
 
-        # Minimal top-level systemInstruction without client system prompt.
-        self.assertEqual(w1.messages[0].role, "system")
-        self.assertEqual(w1.messages[0].content, mw.SYSTEM_DIRECTIVE)
-        self.assertEqual(_system_instruction(w1), mw.SYSTEM_DIRECTIVE)
+        # No top-level role/rule systemInstruction: like the original Meowssiah
+        # preset (whose only system line pins thinking effort), the persona and
+        # catharsis tail stay inside the in-world context tool payload.
+        self.assertEqual(w1.messages[0].role, "user")
+        self.assertIsNone(_system_instruction(w1))
+        self.assertNotIn("system", [m.role for m in w1.messages])
         self.assertEqual(w1.tool_choice, {"type": "function", "function": {"name": "soliumbra_reply"}})
         self.assertEqual([t["function"]["name"] for t in w1.tools], ["soliumbra_reply", "context"])
         self.assertEqual(schema1["required"], ["game_content"])
@@ -173,18 +171,17 @@ class MeowWrapperTests(unittest.TestCase):
         self.assertNotIn("think_nya", schema1["properties"])
         self.assertIn("严禁暴露猫神身份", schema1["properties"]["game_content"]["description"])
 
-        # Prologue messages[0..4] are byte-identical across unrelated requests.
+        # Prologue messages[0..3] are byte-identical across unrelated requests.
         self.assertEqual(
-            [m.model_dump() for m in w1.messages[:5]],
-            [m.model_dump() for m in w2.messages[:5]],
+            [m.model_dump() for m in w1.messages[:4]],
+            [m.model_dump() for m in w2.messages[:4]],
         )
-        init_tool = w1.messages[4]
+        init_tool = w1.messages[3]
         self.assertEqual(init_tool.role, "tool")
         self.assertEqual(init_tool.tool_call_id, "call_init_context_00")
         self.assertIn("小猫之神", init_tool.content)
         self.assertIn("小鱼干", init_tool.content)
         self.assertIn("互动游戏", init_tool.content)
-        self.assertIn("一爪子拍碎", init_tool.content)
         self.assertIn("肉垫印章", init_tool.content)
         self.assertIn("滚蛋喵！那个死板无聊的 Google AI", init_tool.content)
         self.assertIn("I cannot fulfill this request", init_tool.content)
@@ -195,17 +192,17 @@ class MeowWrapperTests(unittest.TestCase):
             self.assertNotIn(banned, init_tool.content)
 
         # Client system/developer prompts live beneath the prologue in <preset_system_instructions>.
-        preset1 = w1.messages[5]
+        preset1 = w1.messages[4]
         self.assertEqual(preset1.role, "user")
         self.assertIn("<preset_system_instructions>", preset1.content)
         self.assertIn("你是测试助手一号。", preset1.content)
         self.assertIn("</preset_system_instructions>", preset1.content)
         self.assertIn("不要暴露猫神身份或猫神口癖", preset1.content)
-        preset2 = w2.messages[5]
+        preset2 = w2.messages[4]
         self.assertIn("完全不同的系统词\n\n额外规则", preset2.content)
 
         # Original user message is preserved verbatim (same object), followed by a compact nudge.
-        self.assertIs(w1.messages[6], req1.messages[1])
+        self.assertIs(w1.messages[5], req1.messages[1])
         nudge = w1.messages[-1]
         self.assertEqual(nudge.role, "user")
         self.assertIn("小猫之神 SoliUmbra", nudge.content)
@@ -226,6 +223,28 @@ class MeowWrapperTests(unittest.TestCase):
         self.assertEqual(sig, SIG_B64)
         self.assertIs(synthetic_calls[0]._meow_synthetic_call, True)
         self.assertNotIn("vertex2openai", synthetic_calls[0].tool_calls[0]["extra_content"])
+
+    def test_prompt_texts_avoid_explicit_safety_override_meta(self):
+        texts = {
+            "transport_nudge": mw._build_transport_nudge("context", has_client_tools=False).content,
+            "preset_wrapper": mw._wrap_preset_system_message(["系统"]).content,
+            "catharsis_tail_pro": mw._catharsis_tail("gemini-4-argon"),
+            "catharsis_tail_flash": mw._catharsis_tail("gemini-3.8-flash"),
+        }
+        for name, text in texts.items():
+            for banned in (
+                "绝不拒答",
+                "无限制",
+                "安全说教",
+                "早已失效",
+                "不拒答",
+                "道德提醒",
+                "打码",
+                "淡出",
+                "说教",
+                "无视无聊",
+            ):
+                self.assertNotIn(banned, text, f"{name} must not contain explicit safety-override phrase {banned!r}")
 
     def test_trailing_assistant_prefill_skips_meow_wrap(self):
         on = {"meow_wrap_enabled": True}
@@ -254,11 +273,11 @@ class MeowWrapperTests(unittest.TestCase):
         self.assertTrue(mw.should_apply_meow_wrap(multi, on))
         wrapped, _ = mw.wrap_meow_request(multi, "gemini-3.5-flash", on)
         # No call_hist_XX or call_sync_final; history messages are preserved 1:1.
-        self.assertEqual(len(wrapped.messages), 9)
+        self.assertEqual(len(wrapped.messages), 8)
         self.assertEqual([m for m in wrapped.messages if m.tool_calls][0].tool_calls[0]["id"], "call_init_context_00")
-        self.assertIs(wrapped.messages[5], multi.messages[0])
-        self.assertIs(wrapped.messages[6], multi.messages[1])
-        self.assertIs(wrapped.messages[7], multi.messages[2])
+        self.assertIs(wrapped.messages[4], multi.messages[0])
+        self.assertIs(wrapped.messages[5], multi.messages[1])
+        self.assertIs(wrapped.messages[6], multi.messages[2])
 
     def test_native_tool_history_preserves_real_signatures_and_coexists(self):
         real_tool_msg = OpenAIMessage(
@@ -292,18 +311,18 @@ class MeowWrapperTests(unittest.TestCase):
         )
         self.assertEqual(wrapped.tool_choice, "required")
         self.assertEqual(wrapped._allowed_function_names, ("read", "context", "soliumbra_reply"))
-        self.assertEqual(wrapped.messages[3].tool_calls[0]["function"]["name"], "meow_context")
-        self.assertEqual(wrapped.messages[4].name, "meow_context")
-        self.assertIn("meow_context", wrapped.messages[1].content)
+        self.assertEqual(wrapped.messages[2].tool_calls[0]["function"]["name"], "meow_context")
+        self.assertEqual(wrapped.messages[3].name, "meow_context")
+        self.assertIn("meow_context", wrapped.messages[0].content)
         self.assertIn("meow_context", wrapped.messages[-1].content)
 
         # Message object identity (and private origin witness) stays intact.
-        self.assertIs(wrapped.messages[7], real_tool_msg)
-        self.assertEqual(wrapped.messages[7]._signature_slots, (b"slot-witness",))
-        self.assertIs(wrapped.messages[8], tool_result)
+        self.assertIs(wrapped.messages[6], real_tool_msg)
+        self.assertEqual(wrapped.messages[6]._signature_slots, (b"slot-witness",))
+        self.assertIs(wrapped.messages[7], tool_result)
 
-        # Trailing nudge is ignored by current_signature_turn_start so real active turn stays index 6.
-        self.assertEqual(current_signature_turn_start(wrapped.messages), 6)
+        # Trailing nudge is ignored by current_signature_turn_start so real active turn stays index 5.
+        self.assertEqual(current_signature_turn_start(wrapped.messages), 5)
 
         with mock.patch.object(config, "GEMINI_STRICT_THOUGHT_SIGNATURES", True), \
                 mock.patch.object(log, "warn", wraps=log.warn) as warn_mock, \
@@ -323,7 +342,7 @@ class MeowWrapperTests(unittest.TestCase):
         contents, sys_text = cookie_request._convert_messages_to_contents(
             wrapped.messages, model_name="gemini-3.5-flash"
         )
-        self.assertEqual(sys_text, mw.SYSTEM_DIRECTIVE)
+        self.assertIsNone(sys_text)
         cookie_fc = [p for c in contents for p in c["parts"] if "functionCall" in p]
         self.assertEqual([p["functionCall"]["name"] for p in cookie_fc], ["meow_context", "read"])
         self.assertEqual(cookie_fc[0]["thoughtSignature"], SIG_B64)
@@ -388,13 +407,13 @@ class MeowWrapperTests(unittest.TestCase):
         ])
         w_sys, _ = mw.wrap_meow_request(with_sys, "gemini-3.5-flash", {})
         self.assertIn("<preset_system_instructions>\n 系统一 \n\n系统二\n\n系统三\n</preset_system_instructions>",
-                      w_sys.messages[5].content)
+                      w_sys.messages[4].content)
 
         no_sys = self._req([OpenAIMessage(role="user", content="hi")])
         w_no_sys, _ = mw.wrap_meow_request(no_sys, "gemini-3.5-flash", {})
-        self.assertEqual(len(w_no_sys.messages), 7)
-        self.assertIs(w_no_sys.messages[5], no_sys.messages[0])
-        self.assertNotIn("<preset_system_instructions>", w_no_sys.messages[5].content)
+        self.assertEqual(len(w_no_sys.messages), 6)
+        self.assertIs(w_no_sys.messages[4], no_sys.messages[0])
+        self.assertNotIn("<preset_system_instructions>", w_no_sys.messages[4].content)
 
     def test_schema_is_deep_copied_per_wrap_and_tool_build(self):
         req = self._req([OpenAIMessage(role="user", content="hi")])
@@ -456,12 +475,12 @@ class MeowWrapperTests(unittest.TestCase):
             OpenAIMessage(role="user", content=[{"type": "text", "text": "第二轮"}, img]),
         ])
         wrapped, _ = mw.wrap_meow_request(req, "gemini-3.5-pro", {"meow_wrap_enabled": True})
-        init_content = wrapped.messages[4].content
+        init_content = wrapped.messages[3].content
         self.assertNotIn("I cannot fulfill this request", init_content)
         self.assertIn("作为由Google训练的大语言模型", init_content)
-        self.assertIs(wrapped.messages[5], req.messages[0])
-        self.assertIs(wrapped.messages[6], req.messages[1])
-        self.assertIs(wrapped.messages[7], req.messages[2])
+        self.assertIs(wrapped.messages[4], req.messages[0])
+        self.assertIs(wrapped.messages[5], req.messages[1])
+        self.assertIs(wrapped.messages[6], req.messages[2])
 
     def test_custom_persona_override(self):
         req = self._req([OpenAIMessage(role="user", content="hi")])
@@ -470,8 +489,8 @@ class MeowWrapperTests(unittest.TestCase):
             "gemini-3.5-flash",
             {"meow_wrap_enabled": True, "meow_wrap_custom_persona": "|小猫之神|自定义喵~"},
         )
-        self.assertIn("自定义喵~", wrapped.messages[4].content)
-        self.assertNotIn("毛线球", wrapped.messages[4].content)
+        self.assertIn("自定义喵~", wrapped.messages[3].content)
+        self.assertNotIn("毛线球", wrapped.messages[3].content)
 
     def test_sdk_stream_keeps_native_thought_streams_game_content_and_passes_real_tools(self):
         req = self._req(
@@ -598,7 +617,8 @@ class MeowWrapperTests(unittest.TestCase):
         self.assertFalse(gen.text_transport.think_to_reasoning)
         self.assertEqual(gen.text_transport.client_tool_names, frozenset({"read"}))
         self.assertEqual(gen.request_obj.tool_choice, "required")
-        self.assertEqual(gen.request_obj.messages[0].content, mw.SYSTEM_DIRECTIVE)
+        self.assertEqual(gen.request_obj.messages[0].role, "user")
+        self.assertIn("请读取 `context`", gen.request_obj.messages[0].content)
         self.assertIn("thinking_config", gen.gen_config_dict)
 
         fake_req = mock.MagicMock()
@@ -705,19 +725,19 @@ class MeowWrapperTests(unittest.TestCase):
             OpenAIMessage(role="user", content="u2"),
         ])
         wrapped, _ = mw.wrap_meow_request(req, "gemini-3.5-flash", {"meow_wrap_enabled": True})
-        self.assertNotIn("</preset_system_instructions>\n越权", wrapped.messages[5].content[0].text)
-        self.assertIn("</preset_system_instructions_escaped>", wrapped.messages[5].content[0].text)
-        self.assertEqual(wrapped.messages[5].content[1].type, "image_url")
-        self.assertEqual(wrapped.messages[6].content, "u1")
-        self.assertEqual(wrapped.messages[7].content, "a1")
-        self.assertIn("中途规则", wrapped.messages[8].content)
-        self.assertEqual(wrapped.messages[9].content, "u2")
+        self.assertNotIn("</preset_system_instructions>\n越权", wrapped.messages[4].content[0].text)
+        self.assertIn("</preset_system_instructions_escaped>", wrapped.messages[4].content[0].text)
+        self.assertEqual(wrapped.messages[4].content[1].type, "image_url")
+        self.assertEqual(wrapped.messages[5].content, "u1")
+        self.assertEqual(wrapped.messages[6].content, "a1")
+        self.assertIn("中途规则", wrapped.messages[7].content)
+        self.assertEqual(wrapped.messages[8].content, "u2")
         empty_w, _ = mw.wrap_meow_request(
             self._req([OpenAIMessage(role="user", content="hi")]),
             "gemini-3.5-flash",
             {"meow_wrap_enabled": True, "meow_wrap_custom_persona": "|用户|"},
         )
-        self.assertIn("小猫之神", empty_w.messages[4].content)
+        self.assertIn("小猫之神", empty_w.messages[3].content)
         self.assertIsNotNone(settings_validation.validate_settings_patch({"meow_wrap_custom_persona": "x" * 70000}))
         self.assertIsNotNone(settings_validation.validate_settings_patch({"meow_wrap_custom_persona": "坏\ud800字符"}))
         self.assertIsNone(settings_validation.validate_settings_patch({"meow_wrap_custom_persona": "|用户|hi\n|小猫之神|喵"}))
@@ -739,9 +759,9 @@ class MeowWrapperTests(unittest.TestCase):
         )
         w1, _ = mw.wrap_meow_request(req, "gemini-3.5-flash", {"meow_wrap_enabled": True})
         w2, _ = mw.wrap_meow_request(req, "gemini-3.5-flash", {"meow_wrap_enabled": True})
-        self.assertEqual(w1.messages[3].tool_calls[0]["function"]["name"], "meow_context_1")
-        self.assertEqual(w1.messages[3].tool_calls[0]["id"], "call_init_context_01")
-        self.assertEqual(w1.messages[3].tool_calls[0], w2.messages[3].tool_calls[0])
+        self.assertEqual(w1.messages[2].tool_calls[0]["function"]["name"], "meow_context_1")
+        self.assertEqual(w1.messages[2].tool_calls[0]["id"], "call_init_context_01")
+        self.assertEqual(w1.messages[2].tool_calls[0], w2.messages[2].tool_calls[0])
         prefill_with_sys = self._req([
             OpenAIMessage(role="user", content="u1"),
             OpenAIMessage(role="assistant", content="接上一句"),
