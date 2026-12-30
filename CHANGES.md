@@ -8,6 +8,7 @@
 - 大思考 5 步（`MEOW_DEEP_THINK_STEPS`）从剧情专用（伏笔 / 微表情 / 分镜 / 起承转合）改为任务自适应：任务定性与目标拆解 → 上下文与事实核对 → 方案推演与分支比较（技术题比实现路径与边界，问答题理论证链与反例，剧情题推角色心理与张力）→ 结构与呈现编排 → 成稿自查。
 - `app/anti_truncation_rules.py`：`MEOW_THEATER_THINK_PROMPT`、`MEOW_THEATER_STATUS`、深思考模板与 `_match_meow_prompt` 的状态文案同步改写；两处状态串必须逐字一致，新增 `test_deep_think_sync_signature_matches_field_alias_matcher` 用真实 `wrap_meow_request` 输出过 `prepare_meow_fields` 防漂移。破限尾句（catharsis）与「二次元幻想精灵符号」原文保留不动。
 - 测试：`tests/test_meow_wrapper.py` 更新深思考步骤断言并新增 `test_persona_and_deep_think_are_generalist_not_roleplay_only`；`tests/test_anti_truncation_alignment.py` 同步模板字面量；`docs/architecture.md` 更新描述。
+- 写代码也喵喵：人设、口吻锚点、`<preset_system_instructions>` 包裹与 `game_content` schema 说明统一改成「讲解/说明照常保持猫神口吻（写代码、改代码、讲代码也带喵~），只有代码块、命令、JSON、路径、工具参数里的字面内容保持精确不掺语气词」；新增 `test_code_tasks_keep_cat_voice_outside_code_literals`。
 
 ## 未发布：小猫套壳对齐 Meowssiah-2.1.9-3 预设（think_nya / 大思考 / 破限词）
 

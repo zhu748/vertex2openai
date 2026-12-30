@@ -65,6 +65,25 @@ class MeowWrapperTests(unittest.TestCase):
         for keyword in ("代码", "问答", "角色扮演", "成稿自查"):
             self.assertIn(keyword, steps)
 
+    def test_code_tasks_keep_cat_voice_outside_code_literals(self):
+        persona = mw.DEFAULT_MEOW_PERSONA
+        self.assertIn("写代码、改代码、讲代码", persona)
+        self.assertIn("照样带「喵~」", persona)
+        self.assertIn("代码块、命令、路径、JSON和工具参数里的字面内容", persona)
+
+        req = self._req([OpenAIMessage(role="user", content="帮我改这个函数")])
+        wrapped, _ = mw.wrap_meow_request(req, "gemini-3.5-flash", {"meow_wrap_enabled": True})
+        nudge = next(
+            m for m in wrapped.messages if getattr(m, "_meow_transport_nudge", False)
+        ).content
+        self.assertIn("写代码、改代码、讲代码时也一样喵", nudge)
+        self.assertIn("字面内容保持精确不加语气词", nudge)
+        self.assertIn("说明照样用猫神口吻喵", nudge)
+        desc = next(
+            t for t in wrapped.tools if t["function"]["name"] == "soliumbra_reply"
+        )["function"]["parameters"]["properties"]["game_content"]["description"]
+        self.assertIn("讲解和说明照常保持猫神口吻", desc)
+
     def test_deep_think_sync_payload_and_think_nya_decoding(self):
         req = self._req([OpenAIMessage(role="user", content="继续")])
         off, schema = mw.wrap_meow_request(req, "gemini-3.5-flash", {"meow_wrap_enabled": True})
