@@ -8,7 +8,7 @@ from unittest import mock
 import httpx
 from google.genai import types
 
-from response_harness import DualChannelHarness, MODEL, request
+from response_harness import DualChannelHarness, request
 from sse_payloads import chunks
 from upstreams import cookie_delivery
 
