@@ -8,6 +8,7 @@
 - 新增模型级设置 `meow_wrap_deep_think`（默认关）：开启后按预设「🧠大思考步骤（可改）」把 5 步 `deep_think_required_steps` 写入 `syncPayload`，并切换预设的深度大思考版 `modelThink` / `status`。酒馆文风/人称/字数/选项/场记等玩法模块继续不搬。
 - 原生思考：`wrap_meow_request` 给请求打上私有标记 `_meow_wrapped`，`resolve_thinking` 据此把原生思考压到该模型最低合法档并隐藏（对齐预设顶层 `EFFORT LEVEL: 0.` / 删除 `reasoning_effort`，思考交给 `think_nya`）；`native_thinking_mode=console` 仍按用户强制档位。控制台预览同步反映。
 - `app/anti_truncation.py`：`prepare_meow_wrap_transport` 改用 `soliumbra_schema + plain_reply + think_to_reasoning` 解码（`think_nya`→思考、`game_content`→正文），保留 meow_wrap 原有的直出文本 / 真实工具 / 仅思考回退；`meow_wrap` 不再启用「正文提前」字段换序。
+- 思考回传一致性（Studio/Cookie 通道）：`app/upstreams/cookie_delivery.py` 的 `strip_thoughts` 只该剥上游原生思考（batchGraphql 忽略 includeThoughts=false），此前把本地解码的 `think_nya` 一起丢了；现在 `think_nya` 与 Express 通道一样落到 OpenAI `reasoning_content`，`game_content` 落到 `content`，正文不含思维链。新增 `tests/test_meow_reasoning_delivery.py`（Cookie 流式/整取 + Express 流式三条断言）。
 - `app/config.py`、`state_settings.py`、`routes/chat_api.py`（请求指纹盐）、`templates/dashboard.html`、`scripts/verify_console_forms.cjs`：接入 `meow_wrap_deep_think`。
 - 测试：`tests/test_meow_wrapper.py` 按新消息布局与 `think_nya` 解码更新，并新增 `test_deep_think_sync_payload_and_think_nya_decoding`。
 

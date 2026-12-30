@@ -138,6 +138,17 @@ def _no_body_desc_hint(has_thought: bool, strip_thoughts: bool) -> tuple:
     )
 
 
+def _keeps_decoded_reasoning(gen: "CookieGeneration") -> bool:
+    """小猫套壳把预设的 ``think_nya`` 解码成本地思考事件。
+
+    ``strip_thoughts`` 只针对上游原生思考（batchGraphql 忽略
+    includeThoughts=false）：开启时上游思考已被抽成 hidden_thought 事件，
+    流里剩下的 ``thought`` 事件只可能来自本地解码的 think_nya，不该一起丢掉。
+    """
+    transport = getattr(gen, "text_transport", None)
+    return bool(transport is not None and getattr(transport, "think_to_reasoning", False))
+
+
 def _no_body_outcome(
     finish_raw: Optional[str], blocked_msg: Optional[str], has_thought: bool, strip_thoughts: bool
 ) -> tuple:
@@ -780,7 +791,9 @@ async def _stream_attempt_frames(
         # 思考剥离：batchGraphql 忽略 includeThoughts，这里按解析出的配置主动丢弃思考块
         if status in ("thought", "thought_image", "hidden_thought"):
             st.got_thought = True
-            if gen.strip_thoughts or status == "hidden_thought":
+            if status == "hidden_thought" or (
+                gen.strip_thoughts and not _keeps_decoded_reasoning(gen)
+            ):
                 continue  # 不建连、不输出，等真正的正文
 
         if status in ("function_call", "text", "thought", "image", "thought_image"):
@@ -1208,7 +1221,7 @@ def _build_whole_message_obj(gen: "CookieGeneration", st: _WholeBodyState) -> di
         "content": content_value if content_value else None,
     }
     if (
-        st.reasoning_text and not gen.strip_thoughts
+        st.reasoning_text and (not gen.strip_thoughts or _keeps_decoded_reasoning(gen))
     ):  # strip：batchGraphql 忽略 includeThoughts，输出侧剥离
         message_obj["reasoning_content"] = st.reasoning_text
     if st.tool_calls:
@@ -1248,7 +1261,9 @@ def _prepare_whole_success(
         require_finish_reason(st.finish_raw)
         finish_reason = map_finish_reason_to_openai(st.finish_raw, has_tool_calls=bool(st.tool_calls))
     if typed_output and not got_output:
-        has_reasoning = not gen.strip_thoughts and _has_reply_text(st.reasoning_text)
+        has_reasoning = (
+            not gen.strip_thoughts or _keeps_decoded_reasoning(gen)
+        ) and _has_reply_text(st.reasoning_text)
         if finish_reason == "tool_calls" or finish_reason == "stop" and not has_reasoning:
             raise IncompleteResponseError("上游未返回可交付的正文、思考或工具调用。")
     if st.tool_calls:
