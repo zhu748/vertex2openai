@@ -2,6 +2,13 @@
 
 基于原版 `vertex2openai-main`（2026-09-01），持续完善兼容性、可靠性和代码组织。
 
+## 未发布：小猫套壳改全能助手（代码 / 问答 / 写作 / 角色扮演通用）
+
+- `app/meow_wrapper.py`：`DEFAULT_MEOW_PERSONA` 从「互动文字游戏」特化改写为全能助手——召唤术里人类直接点单写代码、改报错、查资料、答问题、做分析、写文翻译，外加主持互动游戏；口吻判定不变（日常猫神口吻 / 扮演其他角色时隐身幕后，代码、命令、JSON、路径不掺口癖）。`_build_transport_nudge` 增加「本轮任务」段（代码给可运行完整代码、问答给准确有依据的答案、写作按文风格式、角色扮演按口吻判定）；`<preset_system_instructions>` 包裹补「技术内容保持精确」。
+- 大思考 5 步（`MEOW_DEEP_THINK_STEPS`）从剧情专用（伏笔 / 微表情 / 分镜 / 起承转合）改为任务自适应：任务定性与目标拆解 → 上下文与事实核对 → 方案推演与分支比较（技术题比实现路径与边界，问答题理论证链与反例，剧情题推角色心理与张力）→ 结构与呈现编排 → 成稿自查。
+- `app/anti_truncation_rules.py`：`MEOW_THEATER_THINK_PROMPT`、`MEOW_THEATER_STATUS`、深思考模板与 `_match_meow_prompt` 的状态文案同步改写；两处状态串必须逐字一致，新增 `test_deep_think_sync_signature_matches_field_alias_matcher` 用真实 `wrap_meow_request` 输出过 `prepare_meow_fields` 防漂移。破限尾句（catharsis）与「二次元幻想精灵符号」原文保留不动。
+- 测试：`tests/test_meow_wrapper.py` 更新深思考步骤断言并新增 `test_persona_and_deep_think_are_generalist_not_roleplay_only`；`tests/test_anti_truncation_alignment.py` 同步模板字面量；`docs/architecture.md` 更新描述。
+
 ## 未发布：小猫套壳对齐 Meowssiah-2.1.9-3 预设（think_nya / 大思考 / 破限词）
 
 - `app/meow_wrapper.py`：按 `Meowssiah-2.1.9-3` 预设原版重新对齐请求结构——顶层恢复预设唯一的 system 行 `SPECIAL INSTRUCTION: think silently if needed. EFFORT LEVEL: 0.`；召唤术人设恢复预设原文（含 `<think_nya>` 那句）并补回预设 `（不要关）token重定义+初始化` 的「小猫之神会使用reply工具回复…」；catharsis 破限尾句保持预设原文，只留口吻隐身分流括号句；`soliumbra_reply` 恢复 `think_nya` + `game_content` 两个必填字段（`propertyOrdering` 同预设）；每轮末尾按预设追加 `modelThink`（`<think>…</think>` 破限句）、`context` `sync` 调用（`call_sync_final`）与 `syncPayload`（`mode`/`status`/`user_input`）。

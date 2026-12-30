@@ -57,6 +57,14 @@ class MeowWrapperTests(unittest.TestCase):
         self.assertIsNone(settings_validation.validate_settings_patch({"meow_wrap_deep_think": True}))
         self.assertIsNotNone(settings_validation.validate_settings_patch({"meow_wrap_deep_think": "yes"}))
 
+    def test_persona_and_deep_think_are_generalist_not_roleplay_only(self):
+        persona = mw.DEFAULT_MEOW_PERSONA
+        for keyword in ("写代码", "回答问题", "查资料", "写文", "互动游戏", "扮演别的角色"):
+            self.assertIn(keyword, persona)
+        steps = "\n".join(mw.MEOW_DEEP_THINK_STEPS)
+        for keyword in ("代码", "问答", "角色扮演", "成稿自查"):
+            self.assertIn(keyword, steps)
+
     def test_deep_think_sync_payload_and_think_nya_decoding(self):
         req = self._req([OpenAIMessage(role="user", content="继续")])
         off, schema = mw.wrap_meow_request(req, "gemini-3.5-flash", {"meow_wrap_enabled": True})
@@ -73,14 +81,14 @@ class MeowWrapperTests(unittest.TestCase):
         payload = json.loads(on.messages[-1].content)
         self.assertEqual(payload["mode"], "theater")
         self.assertEqual(len(payload["deep_think_required_steps"]), 5)
-        self.assertEqual(payload["deep_think_required_steps"][0], "① 前情脉络与潜台词伏笔的细致复盘")
-        self.assertEqual(payload["deep_think_required_steps"][-1], "⑤ 台词语气拿捏与整段剧情起承转合的节奏打磨")
+        self.assertEqual(payload["deep_think_required_steps"][0], "① 任务定性与目标拆解：先判断本轮是代码/技术、问答/分析、写作/翻译还是角色扮演/互动叙事，明确用户真实意图、硬性约束、输出格式与验收标准")
+        self.assertEqual(payload["deep_think_required_steps"][-1], "⑤ 成稿自查：核对正确性、完整性、格式、术语与口吻，确认没有漏掉要求、没有暴露猫神身份、也没有把口癖塞进代码")
         self.assertIn("深度大思考模式", payload["status"])
         self.assertIn("deep_think_required_steps", payload["status"])
         think = on.messages[-3].content
         self.assertTrue(think.startswith("<think>") and think.endswith("</think>"))
         self.assertIn("深度大思考", think)
-        self.assertIn("① 前情脉络与潜台词伏笔的细致复盘", think)
+        self.assertIn("① 任务定性与目标拆解", think)
         self.assertIn("严禁漏掉或合并任何一步喵！", think)
 
         # think_nya is decoded as reasoning; game_content becomes the visible text.
@@ -92,6 +100,23 @@ class MeowWrapperTests(unittest.TestCase):
         ], buffered=True))
         dec.validate_end()
         self.assertEqual(out, [("thought", "本喵思考"), ("text", "正文"), ("finish", "STOP")])
+
+    def test_deep_think_sync_signature_matches_field_alias_matcher(self):
+        from anti_truncation_rules import prepare_meow_fields
+
+        req = self._req([OpenAIMessage(role="user", content="帮我写一个快排")])
+        wrapped, _ = mw.wrap_meow_request(
+            req, "gemini-3.5-flash", {"meow_wrap_enabled": True, "meow_wrap_deep_think": True}
+        )
+        params = next(
+            t for t in wrapped.tools if t["function"]["name"] == "soliumbra_reply"
+        )["function"]["parameters"]
+        matched = prepare_meow_fields(wrapped, params)
+        self.assertIsNotNone(matched)
+        aliased, names = matched
+        self.assertEqual(names, {"a_think_nya": "think_nya", "b_game_content": "game_content"})
+        self.assertIn("a_think_nya", aliased.messages[-3].content)
+        self.assertIn("b_game_content", aliased.messages[-3].content)
 
     def test_meow_wrap_suppresses_native_thinking(self):
         from model_capabilities import resolve_thinking

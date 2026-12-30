@@ -58,7 +58,7 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
 | `app/thought_signatures.py`、`app/signature_store.py`、`app/signature_origin.py` | 思考签名编码与回放；有界 TTL/LRU 保存来源摘要及拓扑，冲突不选择最后写入者 |
 | `app/tool_history.py`、`app/parallel_result_order.py` | 两条转译通道共用的工具历史遍历、调用 ID 关联与并行结果排序 |
 | `app/prefill.py` | 消息注入、预填充兼容、标签守卫与输出去重 |
-| `app/meow_wrapper.py` | 小猫工具协议套壳：把 Chat 与 Responses 请求（含/不含函数工具）改写为 Meowssiah 2.1.9-3 预设原版结构「预设顶层思考行 `SPECIAL INSTRUCTION: think silently if needed. EFFORT LEVEL: 0.` + 固定 1 轮纯人设 `context` 序幕（召唤术人设 / token 重定义 / catharsis 尾句）+ `<preset_system_instructions>` 下位包裹 + 原生历史/真实签名直通 + 口吻锚点 + 每轮 `modelThink` 与 `context` 同步调用及 `syncPayload`（`mode`/`status`/`user_input`，大思考时带 `deep_think_required_steps`）+ `soliumbra_reply(think_nya, game_content)`」格式；`think_nya` 解码为思考、`game_content` 为正文，按「默认猫神口吻 / 扮演其他角色时隐身幕后」分流；只允许双通道适配器、共享请求准备、控制台预览与 Claude 计数调用 |
+| `app/meow_wrapper.py` | 小猫工具协议套壳：把 Chat 与 Responses 请求（含/不含函数工具）改写为 Meowssiah 2.1.9-3 预设原版结构「预设顶层思考行 `SPECIAL INSTRUCTION: think silently if needed. EFFORT LEVEL: 0.` + 固定 1 轮纯人设 `context` 序幕（召唤术人设 / token 重定义 / catharsis 尾句）+ `<preset_system_instructions>` 下位包裹 + 原生历史/真实签名直通 + 口吻锚点 + 每轮 `modelThink` 与 `context` 同步调用及 `syncPayload`（`mode`/`status`/`user_input`，大思考时带 `deep_think_required_steps`）+ `soliumbra_reply(think_nya, game_content)`」格式；`think_nya` 解码为思考、`game_content` 为正文，按「默认猫神口吻 / 扮演其他角色时隐身幕后」分流（人设与 5 步大思考按全能助手编写：代码、问答、写作、角色扮演通用，任务类型自适应）；只允许双通道适配器、共享请求准备、控制台预览与 Claude 计数调用 |
 | `app/upstreams/express_pipeline.py` | SDK 调用与重试编排；`SDKGeneration` 管理单次请求、流式与非流式交付 |
 | `app/retry_policy.py`、`app/streaming.py` | 重试配置、可重试性、等待、断连检查和流式心跳 |
 | `app/tool_stream.py` | Express（官方 SDK）工具参数分片的有界合并；保留调用 ID、签名及 Part 顺序，完整校验后交付。Cookie 私有接口实测不返回分片，完整调用直接解析 |
