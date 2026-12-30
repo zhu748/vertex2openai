@@ -177,6 +177,8 @@ DEFAULT_SETTINGS = {
     # 小猫工具协议套壳（代理侧主动包装普通请求为 context + soliumbra_reply）
     "meow_wrap_enabled": False,
     "meow_wrap_custom_persona": "",
+    # 预设「🧠大思考步骤（可改）」：在 sync 载荷里注入 deep_think_required_steps
+    "meow_wrap_deep_think": False,
     # 思考
     "thinking_g3_level": "",              # 空=按模型各自默认(3.6-flash=medium/pro=high/flash-lite=minimal/4-neon·4-hydrogen=high)；也可强制 minimal|low|medium|high|xhigh（xhigh 仅 4 Neon/Hydrogen，其余模型就近压到 high）
     # 生图
@@ -398,6 +400,7 @@ PER_MODEL_KEYS = [
     "anti_truncation_stop_usage_wait",
     "meow_wrap_enabled",
     "meow_wrap_custom_persona",
+    "meow_wrap_deep_think",
     "native_thinking_mode",
     "thinking_g3_level",
     "image_size",

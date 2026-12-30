@@ -126,6 +126,10 @@ class OpenAIRequest(BaseModel):
     # the static prologue context tool, preventing the model from re-calling it.
     _allowed_function_names: tuple[str, ...] | None = PrivateAttr(default=None)
     _meow_context_tool_name: str = PrivateAttr(default="")
+    # Set only by meow_wrapper: the wrapped request already carries think_nya,
+    # so resolve_thinking suppresses native thinking like the preset's
+    # "EFFORT LEVEL: 0." line.
+    _meow_wrapped: bool = PrivateAttr(default=False)
     _responses_lineage: "ResponsesLineage | None" = PrivateAttr(default=None)
     _signature_output_prefix: bytes | None = PrivateAttr(default=None)
     _signature_origin_cutoff: int | None = PrivateAttr(default=None)

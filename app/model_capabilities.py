@@ -498,7 +498,15 @@ def resolve_thinking(model_name: str, request: Any, settings: Dict[str, Any],
             mode = "request"
 
     # suppress = 关闭原生思考（压到最低 + 隐藏 + 忽略前端）。预填充压制也走这条路。
-    suppress = bool(mode == "off" or (prefill_active and settings.get("prefill_suppress_thinking", True)))
+    # 小猫套壳（_meow_wrapped）：预设把思考挪进 think_nya（顶层 EFFORT LEVEL: 0、
+    # 删掉 reasoning_effort），原生思考也压到最低并隐藏，避免和 think_nya 双重思考；
+    # console 是用户显式强制的档位，仍按 console 走。
+    meow_suppress = bool(getattr(request, "_meow_wrapped", False)) and mode != "console"
+    suppress = bool(
+        mode == "off"
+        or (prefill_active and settings.get("prefill_suppress_thinking", True))
+        or meow_suppress
+    )
     ignore_client = bool(suppress or mode == "console")
 
     requested_model, _ = split_model_alias(getattr(request, "model", "") or model_name)

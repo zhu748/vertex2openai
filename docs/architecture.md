@@ -58,7 +58,7 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
 | `app/thought_signatures.py`、`app/signature_store.py`、`app/signature_origin.py` | 思考签名编码与回放；有界 TTL/LRU 保存来源摘要及拓扑，冲突不选择最后写入者 |
 | `app/tool_history.py`、`app/parallel_result_order.py` | 两条转译通道共用的工具历史遍历、调用 ID 关联与并行结果排序 |
 | `app/prefill.py` | 消息注入、预填充兼容、标签守卫与输出去重 |
-| `app/meow_wrapper.py` | 小猫工具协议套壳：把 Chat 与 Responses 请求（含/不含函数工具）改写为「固定 1 轮纯人设 `context` 序幕（对齐酒馆原版预设：不写顶层角色/规则 `systemInstruction`，人设与 catharsis 尾句都留在 in-world 工具返回体）+ `<preset_system_instructions>` 下位包裹 + 原生历史/真实签名直通 + 末尾猫神锚点与单字段 `soliumbra_reply(game_content)`」格式，直接使用原生思维链并按「默认猫神口吻 / 扮演其他角色时隐身幕后」分流；只允许双通道适配器、共享请求准备、控制台预览与 Claude 计数调用 |
+| `app/meow_wrapper.py` | 小猫工具协议套壳：把 Chat 与 Responses 请求（含/不含函数工具）改写为 Meowssiah 2.1.9-3 预设原版结构「预设顶层思考行 `SPECIAL INSTRUCTION: think silently if needed. EFFORT LEVEL: 0.` + 固定 1 轮纯人设 `context` 序幕（召唤术人设 / token 重定义 / catharsis 尾句）+ `<preset_system_instructions>` 下位包裹 + 原生历史/真实签名直通 + 口吻锚点 + 每轮 `modelThink` 与 `context` 同步调用及 `syncPayload`（`mode`/`status`/`user_input`，大思考时带 `deep_think_required_steps`）+ `soliumbra_reply(think_nya, game_content)`」格式；`think_nya` 解码为思考、`game_content` 为正文，按「默认猫神口吻 / 扮演其他角色时隐身幕后」分流；只允许双通道适配器、共享请求准备、控制台预览与 Claude 计数调用 |
 | `app/upstreams/express_pipeline.py` | SDK 调用与重试编排；`SDKGeneration` 管理单次请求、流式与非流式交付 |
 | `app/retry_policy.py`、`app/streaming.py` | 重试配置、可重试性、等待、断连检查和流式心跳 |
 | `app/tool_stream.py` | Express（官方 SDK）工具参数分片的有界合并；保留调用 ID、签名及 Part 顺序，完整校验后交付。Cookie 私有接口实测不返回分片，完整调用直接解析 |
@@ -147,7 +147,7 @@ Gemini 原生请求通过 Express REST 透传，或经 Cookie 原生桥接交付
   `tool_history` / `tool_arguments` / `tool_stream` / `tool_policy` 是两通道共用的
   响应与工具规则。
 - **抗截断与小猫套壳**：`anti_truncation` 编排可选传输与解码，`anti_truncation_rules`
-  提供常量与规则，`anti_truncation_soliumbra` 仅处理预设 `soliumbra_reply` 多字段模式与 `think_nya`（全局 `meow_wrap` 走单字段 `game_content` 直解），
+  提供常量与规则，`anti_truncation_soliumbra` 处理预设 `soliumbra_reply` 多字段模式与 `think_nya`（全局 `meow_wrap` 以 `plain_reply + think_to_reasoning` 复用同一多字段解码：`think_nya`→思考、`game_content`→正文），
   `anti_truncation_tag_stop` 处理标签截停；`meow_wrapper` 负责请求套壳与响应字段映射，
   只允许白名单调用方（见 `ADAPTER_ONLY`）。
 - **模块私有名**：模块内部名字以下划线开头；跨模块引用的顶层名不带下划线，由

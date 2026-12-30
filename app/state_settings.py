@@ -84,6 +84,8 @@ class SettingsMixin:
                     else:
                         if k == "meow_wrap_enabled" and not isinstance(v, bool):
                             continue
+                        if k == "meow_wrap_deep_think" and not isinstance(v, bool):
+                            continue
                         if k == "meow_wrap_custom_persona" and not isinstance(v, str):
                             continue
                         merged[k] = copy.deepcopy(v)

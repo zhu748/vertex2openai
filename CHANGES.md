@@ -2,6 +2,15 @@
 
 基于原版 `vertex2openai-main`（2026-09-01），持续完善兼容性、可靠性和代码组织。
 
+## 未发布：小猫套壳对齐 Meowssiah-2.1.9-3 预设（think_nya / 大思考 / 破限词）
+
+- `app/meow_wrapper.py`：按 `Meowssiah-2.1.9-3` 预设原版重新对齐请求结构——顶层恢复预设唯一的 system 行 `SPECIAL INSTRUCTION: think silently if needed. EFFORT LEVEL: 0.`；召唤术人设恢复预设原文（含 `<think_nya>` 那句）并补回预设 `（不要关）token重定义+初始化` 的「小猫之神会使用reply工具回复…」；catharsis 破限尾句保持预设原文，只留口吻隐身分流括号句；`soliumbra_reply` 恢复 `think_nya` + `game_content` 两个必填字段（`propertyOrdering` 同预设）；每轮末尾按预设追加 `modelThink`（`<think>…</think>` 破限句）、`context` `sync` 调用（`call_sync_final`）与 `syncPayload`（`mode`/`status`/`user_input`）。
+- 新增模型级设置 `meow_wrap_deep_think`（默认关）：开启后按预设「🧠大思考步骤（可改）」把 5 步 `deep_think_required_steps` 写入 `syncPayload`，并切换预设的深度大思考版 `modelThink` / `status`。酒馆文风/人称/字数/选项/场记等玩法模块继续不搬。
+- 原生思考：`wrap_meow_request` 给请求打上私有标记 `_meow_wrapped`，`resolve_thinking` 据此把原生思考压到该模型最低合法档并隐藏（对齐预设顶层 `EFFORT LEVEL: 0.` / 删除 `reasoning_effort`，思考交给 `think_nya`）；`native_thinking_mode=console` 仍按用户强制档位。控制台预览同步反映。
+- `app/anti_truncation.py`：`prepare_meow_wrap_transport` 改用 `soliumbra_schema + plain_reply + think_to_reasoning` 解码（`think_nya`→思考、`game_content`→正文），保留 meow_wrap 原有的直出文本 / 真实工具 / 仅思考回退；`meow_wrap` 不再启用「正文提前」字段换序。
+- `app/config.py`、`state_settings.py`、`routes/chat_api.py`（请求指纹盐）、`templates/dashboard.html`、`scripts/verify_console_forms.cjs`：接入 `meow_wrap_deep_think`。
+- 测试：`tests/test_meow_wrapper.py` 按新消息布局与 `think_nya` 解码更新，并新增 `test_deep_think_sync_payload_and_think_nya_decoding`。
+
 ## 未发布 · 代理池、独立窗口与凭证固定绑定
 
 - 增加代理管理页、独立窗口、双通道测速和按代理反选账号。Key 和 Cookie 行可直接测速或换绑。

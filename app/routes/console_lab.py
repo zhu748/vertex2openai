@@ -96,6 +96,7 @@ def _prepare(body):
     label = target[1] if target else "跟随当前全局路由"
     meow_active = should_apply_meow_wrap(request, settings, is_image=image, is_search=search)
     preview_messages = list(messages)
+    thinking_request = request
     if meow_active:
         inj_system = (settings.get("inject_system_instruction") or "").strip()
         if inj_system:
@@ -104,6 +105,7 @@ def _prepare(body):
             )
         wrapped_preview, _ = wrap_meow_request(request.model_copy(update={"messages": preview_messages}), model, settings)
         preview_messages = list(wrapped_preview.messages)
+        thinking_request = wrapped_preview
         prefill_active = False
     else:
         inj_messages, _ = apply_console_injection(
@@ -130,7 +132,7 @@ def _prepare(body):
     payload = {
         "model": body.model, "channel": channel, "project_id": project, "stream": body.stream,
         "message_roles": [message.role for message in preview_messages],
-        "thinking": resolve_thinking(model, request, settings, prefill_active),
+        "thinking": resolve_thinking(model, thinking_request, settings, prefill_active),
         "search": search and profile["supports_search"],
         "anti_truncation": {
             "configured": settings.get("anti_truncation_mode"),

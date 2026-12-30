@@ -434,11 +434,11 @@ def prepare_meow_wrap_transport(
 ) -> TextTransport:
     """Build a TextTransport for proxy-level Meowssiah wrapping.
 
-    Decodes single-field ``soliumbra_reply(game_content)`` directly as plain
-    assistant text so native Gemini thinking streams untouched, direct text
-    stays in-place alongside real tool calls, and optional tag-stop applies.
+    Decodes the preset's ``soliumbra_reply(think_nya, game_content)``:
+    ``think_nya`` becomes reasoning (plain mode, no ``<think_nya>`` wrapper)
+    and ``game_content`` becomes plain assistant text, while native Gemini
+    thinking, real client tool calls and optional tag-stop keep working.
     """
-    del schema  # Retained only for backward-compatible positional callers.
     incremental = bool(native_stream and request.stream and supports_argument_stream(base_model))
     tag_stop_config = _resolve_tag_stop_config(settings) if settings else None
     ignored = frozenset({context_tool_name}) if context_tool_name else frozenset()
@@ -449,6 +449,9 @@ def prepare_meow_wrap_transport(
         client_tool_names,
         preserve_exact_empty_thought=False,
         text_field="game_content",
+        soliumbra_schema=schema,
+        plain_reply=True,
+        think_to_reasoning=True,
         tag_stop_config=tag_stop_config,
         meow_wrap=True,
         ignored_tool_names=ignored,
@@ -457,7 +460,7 @@ def prepare_meow_wrap_transport(
     log.info(
         f"[小猫套壳] {base_model} | "
         f"{'真流式增量解包' if incremental else '完整函数参数还原'} | "
-        f"game_content→正文（原生思维链直通 | 客户端工具={len(client_tool_names)}）"
+        f"think_nya→思考 / game_content→正文（原生思维链直通 | 客户端工具={len(client_tool_names)}）"
     )
     return transport
 
@@ -600,9 +603,9 @@ class TextDecoder:
         if value is None:
             if key not in reply.fields or continuing:
                 raise AntiTruncationError("抗截断：上游增量函数参数的路径或类型不正确。")
-            reply.append(key, "", closed=True, allow_early_story=not self.meow_compat)
+            reply.append(key, "", closed=True, allow_early_story=not (self.meow_compat or self.meow_wrap))
         elif isinstance(value, str):
-            reply.append(key, value, closed=not continuing, allow_early_story=not self.meow_compat)
+            reply.append(key, value, closed=not continuing, allow_early_story=not (self.meow_compat or self.meow_wrap))
         else:
             raise AntiTruncationError("抗截断：上游增量函数参数的路径或类型不正确。")
 
@@ -633,6 +636,18 @@ class TextDecoder:
             return True
         return bool(self.meow_wrap and self._client_tool_names_lower is not None
                     and name.lower() in self._client_tool_names_lower)
+
+    def _partial_targets_owned_fields(self, partial) -> bool:
+        """True when a nameless partialArgs continuation writes an owned text field."""
+        props = (self.soliumbra_schema or {}).get("properties") or {}
+        for item in partial or ():
+            path = getattr(item, "json_path", "")
+            if props:
+                if any(_matches_argument_path(path, field) for field in props):
+                    return True
+            elif _matches_argument_path(path, self.text_field):
+                return True
+        return False
 
     def _note_public_call(self, call_id: str | None, will_continue) -> None:
         if will_continue is True:
@@ -822,6 +837,10 @@ class TextDecoder:
                 pending = self.pending_text
                 self.pending_text = []
                 return pending
+            # meow_wrap 允许模型直接文本/原生思考/真实客户端工具收尾（与单字段
+            # 套壳时代一致），不因未调用 soliumbra_reply 而报错。
+            if self.meow_wrap and (self.visible or self.visible_reasoning or self.real_tool):
+                return []
             raise AntiTruncationError("抗截断：上游未调用结构化正文传输函数。")
         if (
             self.soliumbra_reply is not None
@@ -954,9 +973,9 @@ class TextDecoder:
             self.last_call_owned = True
             return []
         if (allow_public_partial and not call.name and not call_id and self._active_public_ids
-                and self.seen and not self.closed and self.soliumbra_schema is None
-                and partial and not any(_matches_argument_path(getattr(item, "json_path", ""), self.text_field)
-                                        for item in partial)):
+                and self.seen and not self.closed
+                and (self.soliumbra_schema is None or self.meow_wrap)
+                and partial and not self._partial_targets_owned_fields(partial)):
             self._note_public_call(call_id, continuing)
             self.real_tool = True
             self.last_call_owned = False
@@ -977,7 +996,10 @@ class TextDecoder:
         return [types.Part(text=text)] if text else []
 
     def _sdk_text_part_out(self, part, *, ordered_fallback: bool) -> list:
-        if self.soliumbra_schema is not None:
+        # meow_wrap keeps its original direct-text fallback: stream plain text
+        # right away (cleared if a real transport call follows) instead of
+        # buffering it until STOP like the client-preset structured path.
+        if self.soliumbra_schema is not None and not self.meow_wrap:
             if self.plain_reply and not self.seen:
                 self._buffer_plain_text(part.text)
                 self.pending_text.append(part)

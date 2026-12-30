@@ -66,6 +66,7 @@ def _meow_fingerprint_salt(model_name: str) -> dict[str, Any]:
     persona = str(settings.get("meow_wrap_custom_persona") or "")
     return {
         "meow_wrap_enabled": bool(settings.get("meow_wrap_enabled", False)),
+        "meow_wrap_deep_think": bool(settings.get("meow_wrap_deep_think", False)),
         "meow_wrap_custom_persona_sha256": hashlib.sha256(persona.encode("utf-8", errors="replace")).hexdigest()
         if persona
         else "",
@@ -76,7 +77,7 @@ def _request_fingerprint(request_obj: OpenAIRequest, *, small=False) -> str:
     """Canonical JSON digest; avoid full-body serialization for large requests."""
     dumped = request_obj.model_dump(mode="json")
     salt = _meow_fingerprint_salt(request_obj.model)
-    if salt["meow_wrap_enabled"] or salt["meow_wrap_custom_persona_sha256"]:
+    if salt["meow_wrap_enabled"] or salt["meow_wrap_custom_persona_sha256"] or salt["meow_wrap_deep_think"]:
         dumped = {**dumped, "__vertex2openai_meow__": salt}
     if small:
         # Same canonical bytes, but the C encoder avoids per-field Python overhead.
