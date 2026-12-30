@@ -81,7 +81,7 @@ class MeowWrapperTests(unittest.TestCase):
         self.assertIn("说明照样用猫神口吻喵", nudge)
         desc = next(
             t for t in wrapped.tools if t["function"]["name"] == "soliumbra_reply"
-        )["function"]["parameters"]["properties"]["game_content"]["description"]
+        )["function"]["parameters"]["properties"]["b_game_content"]["description"]
         self.assertIn("讲解和说明照常保持猫神口吻", desc)
 
     def test_deep_think_sync_payload_and_think_nya_decoding(self):
@@ -91,7 +91,7 @@ class MeowWrapperTests(unittest.TestCase):
             json.loads(off.messages[-1].content),
             {"mode": "theater", "status": mw.MEOW_THEATER_STATUS, "user_input": "继续"},
         )
-        self.assertEqual(off.messages[-3].content, mw.MEOW_THEATER_THINK_PROMPT)
+        self.assertEqual(off.messages[-3].content, mw._alias_wrap_field_refs(mw.MEOW_THEATER_THINK_PROMPT))
         self.assertEqual(schema["properties"]["think_nya"]["type"], "string")
 
         on, _ = mw.wrap_meow_request(
@@ -120,22 +120,23 @@ class MeowWrapperTests(unittest.TestCase):
         dec.validate_end()
         self.assertEqual(out, [("thought", "本喵思考"), ("text", "正文"), ("finish", "STOP")])
 
-    def test_deep_think_sync_signature_matches_field_alias_matcher(self):
-        from anti_truncation_rules import prepare_meow_fields
+    def test_deep_think_sync_signature_stays_decoupled_from_preset_matcher(self):
+        from anti_truncation_rules import prepare_meow_fields_checked
 
         req = self._req([OpenAIMessage(role="user", content="帮我写一个快排")])
         wrapped, _ = mw.wrap_meow_request(
             req, "gemini-3.5-flash", {"meow_wrap_enabled": True, "meow_wrap_deep_think": True}
         )
+        self.assertEqual(wrapped.messages[-2].tool_calls[0]["id"], "call_sync_final")
+        self.assertEqual(wrapped.messages[-2].tool_calls[0]["function"]["name"], "context")
+        self.assertEqual(wrapped.messages[-1].tool_call_id, "call_sync_final")
+        self.assertEqual(wrapped.messages[-1].name, "context")
         params = next(
             t for t in wrapped.tools if t["function"]["name"] == "soliumbra_reply"
         )["function"]["parameters"]
-        matched = prepare_meow_fields(wrapped, params)
-        self.assertIsNotNone(matched)
-        aliased, names = matched
-        self.assertEqual(names, {"a_think_nya": "think_nya", "b_game_content": "game_content"})
-        self.assertIn("a_think_nya", aliased.messages[-3].content)
-        self.assertIn("b_game_content", aliased.messages[-3].content)
+        _, aliases, reason = prepare_meow_fields_checked(wrapped, params)
+        self.assertIsNone(aliases)
+        self.assertEqual(reason, "prompt-mismatch")
 
     def test_meow_wrap_suppresses_native_thinking(self):
         from model_capabilities import resolve_thinking
@@ -274,6 +275,11 @@ class MeowWrapperTests(unittest.TestCase):
         self.assertEqual(schema1["propertyOrdering"], ["think_nya", "game_content"])
         self.assertIn("think_nya", schema1["properties"])
         self.assertIn("严禁暴露猫神身份", schema1["properties"]["game_content"]["description"])
+        wire_params = w1.tools[0]["function"]["parameters"]
+        self.assertEqual(list(wire_params["properties"].keys()), ["a_think_nya", "b_game_content"])
+        self.assertEqual(wire_params["required"], ["a_think_nya", "b_game_content"])
+        self.assertEqual(wire_params["propertyOrdering"], ["a_think_nya", "b_game_content"])
+        self.assertEqual(w1._meow_wire_aliases, mw.MEOW_WRAP_WIRE_ALIASES)
 
         # Prologue messages[0..4] are byte-identical across unrelated requests.
         self.assertEqual(
@@ -324,7 +330,7 @@ class MeowWrapperTests(unittest.TestCase):
 
         model_think = w1.messages[8]
         self.assertEqual(model_think.role, "assistant")
-        self.assertEqual(model_think.content, mw.MEOW_THEATER_THINK_PROMPT)
+        self.assertEqual(model_think.content, mw._alias_wrap_field_refs(mw.MEOW_THEATER_THINK_PROMPT))
         sync_call = w1.messages[9]
         self.assertEqual(sync_call.tool_calls[0]["id"], "call_sync_final")
         self.assertEqual(sync_call.tool_calls[0]["function"]["name"], "context")
@@ -559,7 +565,7 @@ class MeowWrapperTests(unittest.TestCase):
         w2, schema2 = mw.wrap_meow_request(req, "gemini-3.5-flash", {})
         self.assertEqual(schema2["required"], ["think_nya", "game_content"])
         self.assertNotEqual(schema2["properties"]["game_content"]["description"], "mutated")
-        self.assertEqual(w2.tools[0]["function"]["parameters"]["required"], ["think_nya", "game_content"])
+        self.assertEqual(w2.tools[0]["function"]["parameters"]["required"], ["a_think_nya", "b_game_content"])
 
     def test_cross_chunk_redacted_cjk_never_leaks(self):
         schema = {
@@ -760,6 +766,7 @@ class MeowWrapperTests(unittest.TestCase):
         self.assertEqual(
             gen.text_transport.soliumbra_schema["required"], ["think_nya", "game_content"]
         )
+        self.assertEqual(gen.text_transport.meow_aliases, mw.MEOW_WRAP_WIRE_ALIASES)
         self.assertEqual(gen.text_transport.text_field, "game_content")
         self.assertTrue(gen.text_transport.think_to_reasoning)
         self.assertTrue(gen.text_transport.plain_reply)
@@ -781,6 +788,7 @@ class MeowWrapperTests(unittest.TestCase):
         self.assertEqual(
             ck_gen.text_transport.soliumbra_schema["required"], ["think_nya", "game_content"]
         )
+        self.assertEqual(ck_gen.text_transport.meow_aliases, mw.MEOW_WRAP_WIRE_ALIASES)
         self.assertEqual(ck_gen.text_transport.text_field, "game_content")
         self.assertTrue(ck_gen.text_transport.think_to_reasoning)
         self.assertEqual(ck_gen.text_transport.client_tool_names, frozenset({"read"}))
@@ -1040,6 +1048,91 @@ class MeowWrapperTests(unittest.TestCase):
         self.assertTrue(meta["meow_wrap"])
         self.assertTrue(inspection["payload"]["meow_wrap"])
         self.assertGreater(int(dict((c["k"], c["v"]) for c in inspection["cards"])["消息数"]), 1)
+
+    def test_aliased_wire_streaming_and_nameless_partial_ownership_guard(self):
+        # Tag syntax stays literal while bare JSON field references rewrite cleanly.
+        self.assertEqual(
+            mw._alias_wrap_field_refs("先在 <think_nya> 里想，再填 `think_nya` 和 game_content，最后 </think_nya>"),
+            "先在 <think_nya> 里想，再填 `a_think_nya` 和 b_game_content，最后 </think_nya>",
+        )
+        # Re-running the alias rewriter is idempotent.
+        once = mw._alias_wrap_field_refs(mw.MEOW_THEATER_THINK_PROMPT)
+        self.assertEqual(mw._alias_wrap_field_refs(once), once)
+
+        req = self._req(
+            [OpenAIMessage(role="user", content="hi")],
+            stream=True,
+            tools=[_func_tool("read")],
+        )
+        wrapped, schema = mw.wrap_meow_request(
+            req, "gemini-4-argon", {"meow_wrap_enabled": True, "meow_wrap_deep_think": True}
+        )
+        self.assertIn("a_think_nya", json.loads(wrapped.messages[-1].content)["status"])
+        transport = prepare_meow_wrap_transport(
+            wrapped,
+            "gemini-4-argon",
+            schema,
+            native_stream=True,
+            client_tool_names=frozenset({"read"}),
+            context_tool_name=wrapped._meow_context_tool_name,
+            meow_aliases=wrapped._meow_wire_aliases,
+        )
+        dec = transport.decoder()
+        # Stream a_think_nya first -> reasoning emitted immediately before b_game_content arrives.
+        r1 = dec.restore_sdk(types.GenerateContentResponse(candidates=[types.Candidate(
+            content=types.Content(role="model", parts=[
+                types.Part(function_call=types.FunctionCall(
+                    name="soliumbra_reply",
+                    partial_args=[types.PartialArg(json_path="$.a_think_nya", string_value="先想", will_continue=True)],
+                    will_continue=True,
+                )),
+                types.Part(function_call=types.FunctionCall(
+                    name="read", id="r1",
+                    partial_args=[types.PartialArg(json_path="$.path", string_value="a.", will_continue=True)],
+                    will_continue=True,
+                )),
+            ]),
+        )]), allow_public_partial=True)
+        self.assertEqual(
+            [(bool(p.thought), p.text) for p in r1.candidates[0].content.parts if p.text],
+            [(True, "先想")],
+        )
+        # Nameless continuation targeting aliased $.b_game_content must stay owned by soliumbra_reply.
+        r2 = dec.restore_sdk(types.GenerateContentResponse(candidates=[types.Candidate(
+            content=types.Content(role="model", parts=[
+                types.Part(function_call=types.FunctionCall(
+                    partial_args=[types.PartialArg(json_path="$.a_think_nya", string_value="再想", will_continue=False)],
+                    will_continue=True,
+                )),
+                types.Part(function_call=types.FunctionCall(
+                    partial_args=[types.PartialArg(json_path="$.b_game_content", string_value="正文", will_continue=False)],
+                    will_continue=False,
+                )),
+                types.Part(function_call=types.FunctionCall(
+                    partial_args=[types.PartialArg(json_path="$.path", string_value="py", will_continue=False)],
+                    will_continue=False,
+                )),
+            ]),
+            finish_reason=types.FinishReason.STOP,
+        )]), allow_public_partial=True)
+        self.assertEqual(
+            [(bool(p.thought), p.text) for p in r2.candidates[0].content.parts if p.text],
+            [(True, "再想"), (False, "正文")],
+        )
+        self.assertEqual(
+            [p.function_call.partial_args[0].json_path for p in r2.candidates[0].content.parts if p.function_call],
+            ["$.path"],
+        )
+        dec.validate_end()
+
+        # Cookie buffered aliased object decodes a_think_nya -> thought, b_game_content -> text.
+        ck_dec = transport.decoder()
+        ck_out = list(ck_dec.cookie_events([
+            ("function_call", {"name": "soliumbra_reply", "args": {"a_think_nya": "猫想", "b_game_content": "猫答"}}),
+            ("finish", "STOP"),
+        ], buffered=True))
+        ck_dec.validate_end()
+        self.assertEqual(ck_out, [("thought", "猫想"), ("text", "猫答"), ("finish", "STOP")])
 
 
 if __name__ == "__main__":

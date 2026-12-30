@@ -29,7 +29,7 @@ from anti_truncation_rules import (
     SOLIUMBRA_TOOL,
     STOP_USAGE_WAIT_MODES,
     is_single_target_tool_config,
-    prepare_meow_fields,
+    prepare_meow_fields_checked,
     request_tool_config,
     single_text_field,
     soliumbra_schema,
@@ -63,6 +63,13 @@ _BYPASS_LABELS = {
     "target-tool-missing": "本轮未声明指定的预设正文工具",
     "target-tool-schema": "预设正文工具缺少有效的单字符串必填字段或结构化栏目定义",
     "invalid-transport-tool-name": "预设正文工具名格式不合法",
+}
+_MEOW_ALIAS_MISS_LABELS = {
+    "sync-tail-missing": "未匹配到末尾 call_sync_final 同步签名",
+    "prompt-mismatch": "modelThink 模板与已支持的 Meowssiah 预设版本不一致",
+    "status-mismatch": "syncPayload.status 与预设原版文案不一致",
+    "deep-steps-mismatch": "深度大思考 mode 或 deep_think_required_steps 格式不匹配",
+    "history-incompatible": "历史 soliumbra_reply 工具参数不兼容别名改写",
 }
 
 
@@ -207,10 +214,22 @@ def _prepare_soliumbra_transport(
     meow_compat: bool, tag_stop_config: TagStopConfig | None,
 ):
     meow_aliases: dict[str, str] | None = None
+    alias_summary = ""
     if meow_compat:
-        aliased = prepare_meow_fields(request, schema)
-        if aliased is not None:
-            request, meow_aliases = aliased
+        request, meow_aliases, alias_miss = prepare_meow_fields_checked(request, schema)
+        if meow_aliases is not None:
+            alias_names = list(meow_aliases.keys())
+            alias_detail = (
+                "、".join(alias_names) if len(alias_names) <= 4 else f"{len(alias_names)} 个字段"
+            )
+            alias_summary = f" | 字段序重排=已启用（{alias_detail}）"
+        else:
+            reason_label = _MEOW_ALIAS_MISS_LABELS.get(alias_miss or "", alias_miss or "unknown")
+            alias_summary = f" | 字段序重排=未生效（{alias_miss or 'unknown'}）"
+            log.warn(
+                f"⚠️ [抗截断] 小猫兼容字段序重排未生效（{reason_label}），保留原字段名；"
+                "若模型先输出正文，将缓冲至 think_nya 出现后再按预设顺序交付。"
+            )
 
     tool_cfg = request_tool_config(request)
     explicitly_named = is_single_target_tool_config(tool_cfg, SOLIUMBRA_TOOL)
@@ -267,7 +286,7 @@ def _prepare_soliumbra_transport(
     label = "小猫兼容结构化传输" if meow_compat else "结构化预设正文传输"
     log.info(
         f"[抗截断] {base_model} | {mode} | {label} | "
-        f"{'真流式支持原生增量参数' if incremental else '完整函数参数还原'}。"
+        f"{'真流式支持原生增量参数' if incremental else '完整函数参数还原'}{alias_summary}。"
     )
     return updated_request, transport
 
@@ -430,6 +449,7 @@ def prepare_meow_wrap_transport(
     preserve_exact_empty_thought: bool = False,
     client_tool_names: frozenset[str] = frozenset(),
     context_tool_name: str = "",
+    meow_aliases: dict[str, str] | None = None,
     settings: dict | None = None,
 ) -> TextTransport:
     """Build a TextTransport for proxy-level Meowssiah wrapping.
@@ -450,6 +470,7 @@ def prepare_meow_wrap_transport(
         preserve_exact_empty_thought=False,
         text_field="game_content",
         soliumbra_schema=schema,
+        meow_aliases=meow_aliases,
         plain_reply=True,
         think_to_reasoning=True,
         tag_stop_config=tag_stop_config,
@@ -457,10 +478,18 @@ def prepare_meow_wrap_transport(
         ignored_tool_names=ignored,
     )
     del preserve_exact_empty_thought
+    if meow_aliases:
+        wire_by_logical = {logical: wire for wire, logical in meow_aliases.items()}
+        field_desc = (
+            f"{wire_by_logical.get('think_nya', 'think_nya')}→思考 / "
+            f"{wire_by_logical.get('game_content', 'game_content')}→正文"
+        )
+    else:
+        field_desc = "think_nya→思考 / game_content→正文"
     log.info(
         f"[小猫套壳] {base_model} | "
         f"{'真流式增量解包' if incremental else '完整函数参数还原'} | "
-        f"think_nya→思考 / game_content→正文（原生思维链直通 | 客户端工具={len(client_tool_names)}）"
+        f"{field_desc}（原生思维链直通 | 客户端工具={len(client_tool_names)}）"
     )
     return transport
 
@@ -640,10 +669,11 @@ class TextDecoder:
     def _partial_targets_owned_fields(self, partial) -> bool:
         """True when a nameless partialArgs continuation writes an owned text field."""
         props = (self.soliumbra_schema or {}).get("properties") or {}
+        owned = (*props, *(self.meow_aliases or ()))
         for item in partial or ():
             path = getattr(item, "json_path", "")
-            if props:
-                if any(_matches_argument_path(path, field) for field in props):
+            if owned:
+                if any(_matches_argument_path(path, field) for field in owned):
                     return True
             elif _matches_argument_path(path, self.text_field):
                 return True

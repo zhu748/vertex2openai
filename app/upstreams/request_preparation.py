@@ -140,6 +140,7 @@ def prepare_meow_request(
         log.info("ℹ️ [小猫套壳] 已启用小猫工具协议套壳，跳过控制台预填充注入。")
     request_obj, meow_schema = wrap_meow_request(request, base_model_name, settings)
     context_tool_name = getattr(request_obj, "_meow_context_tool_name", "")
+    meow_aliases = getattr(request_obj, "_meow_wire_aliases", None)
     client_tool_names = frozenset(
         name
         for name in used_tool_names(request)
@@ -153,6 +154,7 @@ def prepare_meow_request(
         preserve_exact_empty_thought=preserve_exact_empty_thought,
         client_tool_names=client_tool_names,
         context_tool_name=context_tool_name,
+        meow_aliases=meow_aliases,
         settings=settings,
     )
     return request_obj, text_transport
