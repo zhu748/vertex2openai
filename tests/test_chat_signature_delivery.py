@@ -503,7 +503,9 @@ class ChatSignatureDeliveryRoutes(SchemaRouteHarness):
     async def test_direct_absolute_timeout_only_loses_unaccepted_source_terminal(self):
         upstream = channel_dispatch.express_upstream
         real = upstream.chat_completions
-        self.settings["request_timeout_seconds"] = .20
+        # Keep enough margin for shared CI runners while preserving the
+        # request_timeout < post-pause sleep < _TERMINAL_FINALIZE_TIMEOUT order.
+        self.settings["request_timeout_seconds"] = .5
         for variant in ("clean_eof", "late_trailer", "late_done"):
             async with self.retained_case(variant=variant) as stack:
                 cache = new_cache(stack)
@@ -511,7 +513,7 @@ class ChatSignatureDeliveryRoutes(SchemaRouteHarness):
                                                           wraps=cache.register_origin_batches))
                 # Leave enough of the separate proof window to cross the
                 # generation deadline and release its post-terminal pull.
-                stack.enter_context(patch.object(channel_dispatch, "_TERMINAL_FINALIZE_TIMEOUT_SECONDS", 1))
+                stack.enter_context(patch.object(channel_dispatch, "_TERMINAL_FINALIZE_TIMEOUT_SECONDS", 2))
                 path, body = self.turn("stream")
                 paused, release, timeout_sent, closed = (asyncio.Event() for _ in range(4))
 
@@ -556,11 +558,13 @@ class ChatSignatureDeliveryRoutes(SchemaRouteHarness):
                 peer = Peer(path, payload=body, headers=[(b"x-resumable", b"false")])
                 sender = asyncio.create_task(peer.run(observe))
                 try:
-                    await asyncio.wait_for(paused.wait(), 1)
+                    # Match the 2s wait_for ceiling used elsewhere in this file
+                    # (flaky on test (3.11) run 52806962699 under shared-runner stalls).
+                    await asyncio.wait_for(paused.wait(), 2)
                     if variant == "late_done":
-                        await asyncio.wait_for(timeout_sent.wait(), 1)
+                        await asyncio.wait_for(timeout_sent.wait(), 2)
                     else:
-                        await asyncio.sleep(.21)
+                        await asyncio.sleep(.55)
                         self.assertFalse(timeout_sent.is_set())
                     self.assertFalse(closed.is_set() or sender.done())
                     self.assertEqual(commits.call_count, 0)
