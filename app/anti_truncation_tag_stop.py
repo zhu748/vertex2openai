@@ -86,6 +86,7 @@ class TagStop:
             else (self._opening, self._closing)
         )
 
+        self._longest_token = max(map(len, self._tokens))
         self._tail = ""
         self._channel: str | None = None
         self.matched = False
@@ -125,10 +126,13 @@ class TagStop:
         while idx >= 0:
             token = next((tok for tok in self._tokens if joined.startswith(tok, idx)), None)
             if token is None:
-                rem = joined[idx:]
-                if any(len(rem) < len(tok) and tok.startswith(rem) for tok in self._tokens):
-                    self._tail = rem
-                    break
+                # An incomplete token can only start near the end. Slicing the
+                # entire suffix at every unrelated HTML tag is quadratic.
+                if len(joined) - idx < self._longest_token:
+                    rem = joined[idx:]
+                    if any(tok.startswith(rem) for tok in self._tokens):
+                        self._tail = rem
+                        break
                 idx = joined.find("<", idx + 1)
                 continue
 

@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import config
-from anti_truncation import TextTransport, buffered_sse, prepare_meow_wrap_transport
+from anti_truncation import TextTransport, buffered_sse, prepare_meow_wrap_transport, strip_meow_sync_placeholder
 from meow_wrapper import should_apply_meow_wrap, used_tool_names, wrap_meow_request
 from models import OpenAIRequest, wants_json_output
 from prefill import (
@@ -54,6 +54,7 @@ def prepare_messages(
     两条通道均保护历史工具往返；已分类的通道可复用结果，避免重复扫描。
     只有消息变化时才复制请求，调用方持有的原始请求不受影响。
     """
+    request = strip_meow_sync_placeholder(request, settings)
     is_image = profile["is_image"]
     service_prefill = "" if wants_json_output(request) else settings.get("inject_prefill", "")
     if has_tools is None:

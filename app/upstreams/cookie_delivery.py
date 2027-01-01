@@ -60,7 +60,7 @@ from retry_policy import (advisory_fits, is_retryable_exception,
                           response_requests_delay, response_retry_after, retry_after_seconds)
 from runtime_state import app_state
 from schema_validation import SchemaValidationError
-from streaming import HEARTBEAT, HEARTBEAT_FRAME, MAX_ERROR_MESSAGE_CHARS, with_heartbeats
+from streaming import HEARTBEAT, HEARTBEAT_FRAME, MAX_ERROR_MESSAGE_CHARS, sse_frame, with_heartbeats
 from tool_policy import requires_tool_call
 from thought_signatures import (
     ordinary_part_metadata,
@@ -660,7 +660,7 @@ def _error_done_frames(
         code, str(message)[:MAX_ERROR_MESSAGE_CHARS], error_type, retry_after=hint,
     )
     return [
-        "data: " + json.dumps(error, ensure_ascii=False) + "\n\n",
+        sse_frame(error),
         "data: [DONE]\n\n",
     ]
 
@@ -1542,7 +1542,7 @@ async def deliver_buffered_frames(gen: "CookieGeneration") -> AsyncIterator[str]
                     ):
                         yield frame
                 else:
-                    yield "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+                    yield sse_frame(payload)
                     yield "data: [DONE]\n\n"
                 return
             select_order = gen.request_obj._select_buffered_order

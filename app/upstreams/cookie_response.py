@@ -20,6 +20,7 @@ from response_validation import (IncompleteResponseError, KNOWN_PROMPT_BLOCK_REA
                                  responses_prompt_block_reason, validate_generation_finish_reason)
 from json_stream import MAX_JSON_OBJECT_BYTES, JsonObjects as _JsonObjects
 from signature_store import signature_store
+from streaming import sse_frame
 from upstreams.cookie_candidate_metadata import native_candidate_metadata, native_prompt_feedback
 from upstreams.cookie_native_parts import UserFunctionCallPart, extend_native_metadata, extend_native_payload
 from thought_signatures import (
@@ -761,7 +762,7 @@ def make_openai_chunk(
             }
         ],
     }
-    return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+    return sse_frame(chunk)
 
 
 def iter_openai_content_chunks(

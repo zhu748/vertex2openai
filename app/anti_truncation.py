@@ -28,6 +28,7 @@ from anti_truncation_rules import (
     MEOW_CONTEXT_TOOL,
     SOLIUMBRA_TOOL,
     STOP_USAGE_WAIT_MODES,
+    has_meow_sync_placeholder,
     is_single_target_tool_config,
     prepare_meow_fields_checked,
     request_tool_config,
@@ -45,14 +46,16 @@ from models import OpenAIMessage
 from response_validation import (
     AntiTruncationError,
     FINISH_KNOWN,
+    FINISH_LENGTH,
     FINISH_TRUNCATING,
     ResponsesTextCallOwner,
     has_native_tool_payload,
     sdk_function_call,
 )
+from streaming import sse_frame
 from tool_arguments import partial_argument_path
 
-from model_capabilities import split_model_alias, supports_transport
+from model_capabilities import split_model_alias, supports_transport, translated_model_and_search
 from model_catalog import listed_suffixes
 from model_resource import model_id_for_policy
 from logger import log
@@ -309,6 +312,18 @@ def _request_bypass_label(request, base_model: str, search: bool) -> str | None:
     if any(t.get("type", "function") != "function" for t in (request.tools or [])):
         return "本轮包含内建搜索或非函数工具"
     return None
+
+
+def strip_meow_sync_placeholder(request, settings: dict):
+    """Run before prefill handling so a stale Tavern placeholder never becomes a continuation."""
+    if not settings.get("anti_truncation_meow_compat") or not has_meow_sync_placeholder(request):
+        return request
+    name, mode = split_model_alias(request.model)
+    base, search = translated_model_and_search(name)
+    if not mode or _request_bypass_label(request, base, search):
+        return request
+    log.info("[抗截断] 已忽略小猫同步消息后的三点占位符，跳过占位符预填充。")
+    return request.model_copy(update={"messages": request.messages[:-1]})
 
 
 def _meow_wrap_tool_selection(request, settings: dict) -> tuple[bool, str]:
@@ -597,8 +612,7 @@ class TextDecoder:
 
         # Used while checking Express SDK Parts, including mixed partial client calls.
         self._sdk_private_id: str | bytes | None = None
-        self._active_public_ids: set[str | bytes] = set()
-        self._active_public_nameless = False
+        self._active_public: dict[str | bytes | None, str] = {}
 
     def _unicode(self, text: str) -> str:
         # A pending high surrogate must still consume the next character.
@@ -638,16 +652,29 @@ class TextDecoder:
         else:
             raise AntiTruncationError("抗截断：上游增量函数参数的路径或类型不正确。")
 
-    def _is_active_public(self, call_id: str | None) -> bool:
-        if call_id and self._active_public_ids:
-            return _sdk_call_id_key(call_id) in self._active_public_ids
-        if self._active_public_nameless:
-            return True
-        if call_id or not self._active_public_ids:
+    def _is_active_public(self, call_id: str | None, partial) -> bool:
+        """Route an unnamed SDK fragment before validating or consuming it."""
+        if not self._active_public:
             return False
-        # An unlabelled continuation belongs to the active public call when the
-        # private transport call is not open, or when it doesn't target text_field.
-        return not (self.seen and not self.closed)
+        if call_id:
+            key = _sdk_call_id_key(call_id)
+            if key == self._sdk_private_id:
+                return False
+            if key in self._active_public:
+                return True
+            if None not in self._active_public:
+                return False
+        if not self.seen or self.closed:
+            return True
+        # A public header may lack an ID, or a continuation may omit it.
+        # Recognize the transport's logical AND aliased fields in both cases.
+        if partial:
+            return not self._partial_targets_owned_fields(partial)
+        if call_id and self._sdk_private_id is not None:
+            return True
+        if self.meow_compat or self.meow_wrap:
+            raise AntiTruncationError("抗截断：并行调用缺少标识或参数路径，无法关联分片。")
+        return None in self._active_public
 
     def _is_ignored_tool_call(self, name: str | None, call_id: str | None) -> bool:
         if not self.ignored_tool_names:
@@ -679,17 +706,24 @@ class TextDecoder:
                 return True
         return False
 
-    def _note_public_call(self, call_id: str | None, will_continue) -> None:
+    def _note_public_call(self, name: str | None, call_id: str | None, will_continue) -> None:
+        # Mirror ToolStreamAssembler: an ID can first arrive mid-call and
+        # a nameless final fragment can close the only matching active call.
+        active = self._active_public
+        key = _sdk_call_id_key(call_id) if call_id else None
+        if key is None:
+            matches = [k for k, owner in active.items() if not name or owner == name]
+            if len(matches) > 1:
+                raise AntiTruncationError("抗截断：并行工具分片缺少调用标识。")
+            if matches:
+                key = matches[0]
+        elif key not in active and None in active and (not name or active[None] == name):
+            active[key] = active.pop(None)
         if will_continue is True:
-            if call_id:
-                self._active_public_ids.add(_sdk_call_id_key(call_id))
-            else:
-                self._active_public_nameless = True
+            if name:
+                active[key] = name
         else:
-            if call_id and self._active_public_ids:
-                self._active_public_ids.discard(_sdk_call_id_key(call_id))
-            elif not call_id:
-                self._active_public_nameless = False
+            active.pop(key, None)
 
     def _call_soliumbra(self, args, partial, will_continue) -> str:
         if self.soliumbra_reply is None:
@@ -697,6 +731,7 @@ class TextDecoder:
                 self.soliumbra_schema,
                 self.tag_stop,
                 self.meow_aliases,
+                meow_compat=self.meow_compat,
                 plain_mode=self.plain_reply,
                 think_to_reasoning=self.think_to_reasoning,
             )
@@ -789,27 +824,17 @@ class TextDecoder:
         truncating: bool = False,
     ) -> str | None:
         owned_active = self.seen and not self.closed
-        public_continuation = not name and allow_public_partial and self._is_active_public(call_id)
+        public_continuation = not name and allow_public_partial and self._is_active_public(call_id, partial)
         is_owned = name == self.tool_name or (not name and owned_active and not public_continuation)
         if not is_owned:
-            if not name:
-                if public_continuation:
-                    self._note_public_call(call_id, will_continue)
-                    self.real_tool = True
-                    self.last_call_owned = False
-                    return None
-                if allow_public_partial and (self._active_public_ids or self._active_public_nameless):
-                    self._note_public_call(call_id, will_continue)
-                    self.real_tool = True
-                    self.last_call_owned = False
-                    return None
+            if not name and not public_continuation:
                 raise AntiTruncationError("抗截断：收到无法关联的增量函数调用。")
             if (partial is not None or will_continue) and not allow_public_partial:
                 raise AntiTruncationError("抗截断：收到无法关联的增量函数调用。")
-            if not self._matches_client_tool(name):
+            if name and not self._matches_client_tool(name):
                 raise AntiTruncationError("抗截断：上游返回了未声明的函数调用。")
-            if allow_public_partial and (partial is not None or will_continue is True):
-                self._note_public_call(call_id, will_continue)
+            if allow_public_partial and (self._active_public or will_continue is True):
+                self._note_public_call(name, call_id, will_continue)
             self.real_tool = True
             self.last_call_owned = False
             return None
@@ -844,19 +869,17 @@ class TextDecoder:
         return reason
 
     def _finish_soliumbra(self, reason: str) -> list:
-        if self.soliumbra_reply is not None and not self.closed and reason in FINISH_TRUNCATING:
-            if self.think_to_reasoning:
-                segments = self.soliumbra_reply.finish_segments(cut_short=True)
-                self.closed = True
-                parts_out = self._events_to_sdk_parts(self._segment_events(segments))
-                if parts_out:
-                    return parts_out
+        reply = self.soliumbra_reply
+        if reply is not None and reason in FINISH_TRUNCATING:
+            if reason in FINISH_LENGTH:
+                # The outer function can close with an inner field still open.
+                segments = reply.finish_segments(cut_short=True)
             else:
-                tail = self.soliumbra_reply.finish(cut_short=True)
-                self.closed = True
-                if tail:
-                    self.visible = True
-                    return [types.Part(text=tail)]
+                # Content filtering must not release held or incomplete fields.
+                reply.flush(True)
+                segments = reply.take_segments()
+            self.closed = True
+            return self._events_to_sdk_parts(self._segment_events(segments))
         if (
             reason == "STOP"
             and not self.stopped_by_tag
@@ -912,7 +935,7 @@ class TextDecoder:
 
     def _check_sdk_fragment(self, call: types.FunctionCall, role: str | None) -> None:
         active = self.seen  # Called only before the private call is closed.
-        public_continuation = not call.name and self._is_active_public(call.id)
+        public_continuation = not call.name and self._is_active_public(call.id, call.partial_args)
         owned = call.name == self.tool_name or (active and not call.name and not public_continuation)
         # Check the original candidate, before restore_sdk builds a model
         # Content. Some SDK chunks omit the role; that is not a contradiction.
@@ -925,15 +948,20 @@ class TextDecoder:
             matches = call.id == key if isinstance(key, str) else _sdk_call_id_key(call.id) == key
             if matches != owned:
                 raise AntiTruncationError("抗截断：正文传输调用的标识发生冲突。")
-        elif call.id and owned and (active or call.will_continue):
-            self._sdk_private_id = _sdk_call_id_key(call.id)
+        elif call.id and owned and (active or call.will_continue or self._active_public):
+            ident = _sdk_call_id_key(call.id)
+            if ident in self._active_public:
+                raise AntiTruncationError("抗截断：正文传输调用的标识与并行工具调用冲突。")
+            if active or call.will_continue:
+                self._sdk_private_id = ident
         if owned and any(_partial_has_non_string_arm(arg) for arg in call.partial_args or ()):
             # An explicit ProtoJSON nullValue is active, even when its value
             # is null. Ordinary null number/bool fields are unset.
             raise AntiTruncationError("抗截断：正文增量参数必须具有唯一的字符串值。")
 
     def _clip_sdk_pending(self, pending: list) -> list:
-        if not self.tag_stop or not pending:
+        # Structured segments were already clipped by SoliumbraReply.
+        if not self.tag_stop or not pending or self.soliumbra_reply is not None:
             return pending
         clipped = []
         for part in pending:
@@ -1002,14 +1030,6 @@ class TextDecoder:
                 self._dropping_ignored_call = False
             self.last_call_owned = True
             return []
-        if (allow_public_partial and not call.name and not call_id and self._active_public_ids
-                and self.seen and not self.closed
-                and (self.soliumbra_schema is None or self.meow_wrap)
-                and partial and not self._partial_targets_owned_fields(partial)):
-            self._note_public_call(call_id, continuing)
-            self.real_tool = True
-            self.last_call_owned = False
-            return [part]
         if (self.response_owner is None and not self.closed and isinstance(call, types.FunctionCall)
                 and (self.seen or partial or continuing or call.name == self.tool_name)):
             self._check_sdk_fragment(call, getattr(candidate.content, "role", None))
@@ -1091,7 +1111,7 @@ class TextDecoder:
         for part in parts:
             if self.finish_reason:
                 raise AntiTruncationError("抗截断：结束标记之后仍有输出。")
-            call_active = (self.seen and not self.closed) or bool(self._active_public_ids) or self._active_public_nameless
+            call_active = (self.seen and not self.closed) or bool(self._active_public)
             call = sdk_function_call(part, active=call_active)
             if self.response_owner is None and has_native_tool_payload(part):
                 # Chat cannot project this native owner. Keep the fence
@@ -1170,7 +1190,8 @@ class TextDecoder:
         return events
 
     def _clip_cookie_pending(self, pending: list) -> list:
-        if not self.tag_stop or not pending:
+        # Structured segments were already clipped by SoliumbraReply.
+        if not self.tag_stop or not pending or self.soliumbra_reply is not None:
             return pending
         clipped = []
         for kind, value in pending:
@@ -1325,7 +1346,9 @@ class TextDecoder:
             async for status, data in iterator:
                 if self.tag_stop is not None:
                     self.tag_stop.observe_cookie_event(status, data)
-                    if status == "usage":
+                    # Cookie may send usage *after* finish, even in the same
+                    # GraphQL record. Once finished it is safe to forward.
+                    if status == "usage" and not self.finish_reason:
                         continue
                 emitted = self.cookie_event(status, data)
                 if self.tag_stop is not None and status == "finish" and not self.stopped_by_tag:
@@ -1368,10 +1391,10 @@ def buffered_sse(payload: dict, include_usage: bool = False):
                 message["tool_calls"] = [dict(call, index=i) for i, call in enumerate(message["tool_calls"])]
             chunk = dict(base, choices=[{"index": choice.get("index", 0), "delta": message,
                                          "finish_reason": None}])
-            yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+            yield sse_frame(chunk)
             chunk = dict(base, choices=[{"index": choice.get("index", 0), "delta": {},
                                          "finish_reason": choice["finish_reason"]}])
-            yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+            yield sse_frame(chunk)
         if include_usage and payload.get("usage"):
             yield f"data: {json.dumps(dict(base, choices=[], usage=payload['usage']))}\n\n"
         yield "data: [DONE]\n\n"

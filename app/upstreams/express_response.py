@@ -45,6 +45,7 @@ from thought_signatures import (
     thought_signature_extra,
 )
 from logger import log
+from streaming import sse_frame
 
 
 _OBSERVED_FINISH_REASONS = frozenset(FINISH_KNOWN + FINISH_GENERATION_ERRORS)
@@ -226,7 +227,8 @@ class ToolCallIndexer:
     每次重试都要新建一个实例（重试会重发整轮，序号需要归零）。
     """
 
-    def __init__(self, keep_unsigned_parts: bool = True):
+    def __init__(self, keep_unsigned_parts: bool = True, *, compact_text_only: bool = False):
+        self.compact_text_only = compact_text_only
         self.keep_unsigned_parts = keep_unsigned_parts
         self._tool_ids = StreamToolCallIds()
         self._next: Dict[int, int] = {}
@@ -258,10 +260,15 @@ class ToolCallIndexer:
         return index
 
     def topology(self, candidate_index: int = 0) -> tuple[list, list]:
-        return (
-            list(self._ordinary_parts.get(candidate_index, [])),
-            list(self._part_order.get(candidate_index, [])),
-        )
+        parts = self._ordinary_parts.get(candidate_index, [])
+        # Meowssiah also declares context, even on a plain soliumbra_reply.
+        # Decide only at finish: a late public call or signature still needs
+        # the entire ordered history, including earlier unsigned fragments.
+        if (self.compact_text_only and not self.has_tool_calls(candidate_index)
+                and candidate_index not in self.partial_projection
+                and all(p["kind"] == "text" and not p.get("thought_signature") for p in parts)):
+            return [], []
+        return list(parts), list(self._part_order.get(candidate_index, []))
 
     def has_tool_calls(self, candidate_index: int = 0) -> bool:
         return candidate_index in self._seen_tool_calls
@@ -481,11 +488,6 @@ def build_chunk_payload(
     return chunk_data
 
 
-def sse_frame(payload: dict) -> str:
-    """OpenAI chunk 字典 → 一条 SSE 帧（本模块唯一的帧渲染点）。"""
-    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-
-
 def _large_delta_fields(choice: dict) -> tuple[str, ...]:
     delta = choice.get("delta")
     if not isinstance(delta, dict):
@@ -536,6 +538,30 @@ def iter_giant_chunk_payload(chunk_payload: dict) -> Iterator[dict]:
                 if last:
                     sub_choice.update(last_fields)
                 yield {**chunk_payload, "choices": [sub_choice]}
+
+
+def iter_meow_chat_chunks(payload: dict) -> Iterator[dict]:
+    """Keep role initialization, visible text and STOP separate for Tavern.
+
+    Called with one accepted choice. Leave real tool calls, non-STOP
+    terminals and provider metadata intact, including on the last text chunk.
+    """
+    choice = payload["choices"][0]
+    delta = choice["delta"]
+    if not delta.get("content") or delta.get("tool_calls"):
+        yield from iter_giant_chunk_payload(payload)
+        return
+    if delta.get("role") == "assistant":
+        role = {"index": choice["index"], "delta": {"role": "assistant", "content": ""}, "finish_reason": None}
+        yield {**payload, "choices": [role]}
+        choice = {**choice, "delta": {key: value for key, value in delta.items() if key != "role"}}
+    terminal = choice.get("finish_reason") == "stop"
+    if terminal:
+        choice = {**choice, "finish_reason": None}
+    yield from iter_giant_chunk_payload({**payload, "choices": [choice]})
+    if terminal:
+        stop = {"index": choice["index"], "delta": {}, "finish_reason": "stop"}
+        yield {**payload, "choices": [stop]}
 
 
 def _paced_slices(text: str, starts: range, size: int) -> Iterator[str]:

@@ -1,0 +1,6 @@
+# Optional local build. Keep the existing docker-compose.yml credentials and data volume.
+# docker compose -f docker-compose.yml -f compose.meow.yml up -d --build
+services:
+  openai-to-gemini:
+    build: .
+    image: vertex2openai:meow-fix

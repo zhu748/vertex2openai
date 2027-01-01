@@ -1,6 +1,7 @@
 """Keep quiet SSE connections alive without cancelling or restarting reads."""
 import asyncio
 import codecs
+import json
 import re
 import time
 from contextlib import suppress
@@ -219,6 +220,21 @@ MAX_ERROR_MESSAGE_CHARS = 1024
 # logical line ending, never two. Defer a trailing CR at a chunk boundary
 # until the next byte (or EOF) to preserve the exact wire bytes in the frame.
 FRAME_SEP_RE = re.compile(rb"(?:\r\n|\r(?!\n)|\n)(?:\r\n?|\n)")
+
+
+def escape_sse_json(text: str) -> str:
+    """Keep JSON intact for JavaScript SSE parsers using /data: (.*)/."""
+    if not text.isascii():
+        if "\u2028" in text:
+            text = text.replace("\u2028", r"\u2028")
+        if "\u2029" in text:
+            text = text.replace("\u2029", r"\u2029")
+    return text
+
+
+def sse_frame(payload: dict) -> str:
+    """Render a single translated JSON data event."""
+    return f"data: {escape_sse_json(json.dumps(payload, ensure_ascii=False))}\n\n"
 
 
 def is_event_stream(content_type: str | bytes) -> bool:

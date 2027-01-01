@@ -353,6 +353,24 @@ def _match_meow_prompt_checked(
     return (status, replace_refs(prefix) + block + replace_refs(suffix)), None
 
 
+def has_meow_sync_placeholder(request: Any) -> bool:
+    """Only an otherwise empty assistant placeholder after the preset's sync is disposable."""
+    messages = request.messages
+    if len(messages) < 4:
+        return False
+    tail = messages[-1]
+    if (tail.role != "assistant" or not isinstance(tail.content, str) or tail.content.strip() != "..."
+            or tail.tool_calls or tail.tool_call_id or tail.reasoning_content or tail.refusal
+            or tail.extra_content or tail.model_extra or tail.name):
+        return False
+    sync = _match_meow_sync(messages[-4:-1])
+    if not sync or not soliumbra_schema(SOLIUMBRA_TOOL, request.tools, meow_compat=True):
+        return False
+    prompt, _, data = sync
+    matched, _ = _match_meow_prompt_checked(prompt.content, data, lambda text: text)
+    return matched is not None and not transport_tool_bypass_reason(request, SOLIUMBRA_TOOL, True)
+
+
 def _rewrite_meow_history(
     messages: list[Any], wire_names: dict[str, str], original_names: dict[str, str], legacy: bool
 ) -> list[Any] | None:

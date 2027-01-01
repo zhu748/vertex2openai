@@ -81,7 +81,7 @@ from runtime_state import app_state
 from schema_validation import SchemaValidationError
 from sdk_stream import open_sdk_stream, read_sdk_response
 from tool_stream import ToolStreamAssembler
-from streaming import DONE_FRAME, HEARTBEAT_FRAME, MAX_ERROR_MESSAGE_CHARS
+from streaming import DONE_FRAME, HEARTBEAT_FRAME, MAX_ERROR_MESSAGE_CHARS, escape_sse_json, sse_frame
 from streaming import disconnected as _request_disconnected
 from upstream_errors import (
     adapt_thinking_config,
@@ -103,6 +103,7 @@ from upstreams.express_response import (  # noqa: F401
     sdk_fragment_summary,
     responses_sdk_source,
     iter_giant_chunk_payload,
+    iter_meow_chat_chunks,
 )
 from upstreams.request_preparation import buffered_delivery
 from usage import make_usage_chunk, map_usage, merge_usage_metadata, usage_snapshot_unchanged, wants_usage
@@ -1019,6 +1020,12 @@ class SDKGeneration:
         if final_usage is not None:
             meters.note_usage(final_usage)
 
+    def _is_meow_chat(self) -> bool:
+        if not (self.text_transport and self.text_transport.meow_compat):
+            return False
+        route = getattr(self.fastapi_request, "scope", {}).get("route")
+        return getattr(route, "path", None) == "/v1/chat/completions"
+
     def _new_frame_state(self) -> _AttemptFrameState:
         """Each attempt owns a fresh tool index, decoder and per-choice prefix state."""
         stream_args_on = bool(
@@ -1030,7 +1037,8 @@ class SDKGeneration:
             meters=_StreamMeters(),
             tool_indexer=ToolCallIndexer(
                 keep_unsigned_parts=self.text_transport is None
-                or len(self.request_obj.tools or []) > 1
+                or len(self.request_obj.tools or []) > 1,
+                compact_text_only=self._is_meow_chat(),
             ),
             text_decoder=self.text_transport.decoder() if self.text_transport else None,
             tool_assembler=(
@@ -1181,7 +1189,7 @@ class SDKGeneration:
         for metadata in st.pending_metadata.drain():
             yield f"data: {metadata}\n\n"
         for payload in meters.deferred_finishes:
-            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            yield sse_frame(payload)
 
         # P1-8：Express 真流式此前从不发 usage 块，客户端只能显示 0；
         # 上游没给 usage 时退三个标量（全 0）；标签截停未收到最终用量时不伪造。
@@ -1215,7 +1223,6 @@ class SDKGeneration:
         payload = self._prepare_candidate_payload(
             chunk_item_call, ci,
             tool_indexer=st.tool_indexer, prefills=st.prefills,
-            roles_sent=st.roles_sent,
         )
         if payload is None:
             return  # 正文暂存于去重器，跳过空 chunk
@@ -1225,6 +1232,11 @@ class SDKGeneration:
             elapsed = time.monotonic() - (
                 attempt_started_at() or attempt_started
             )
+            if self._is_meow_chat():
+                # No customer text in diagnostics. The stream may be followed by
+                # another proxy or a client-side continuation after this point.
+                log.info(f"[抗截断] 小猫首段正文以 <think_nya> 起始={delta['content'].startswith('<think_nya>')}，"
+                         f"存在预填充={bool(self.prefill_text)}。")
             log.info(
                 f"✍️ [首段正文] {self.request_obj.model}：第 {attempt + 1} 次尝试等待 {elapsed:.1f} 秒开始输出正文。"
             )
@@ -1243,6 +1255,11 @@ class SDKGeneration:
             or choice.get("finish_reason")
         ):
             return
+        # A name-only private call or a held field produces no event.
+        # Only claim the role once the payload has passed the empty-frame filter.
+        if not self.prefill_text and choice["index"] not in st.roles_sent:
+            choice["delta"] = {"role": "assistant", **delta}
+            st.roles_sent.add(choice["index"])
         if choice.get("finish_reason") and not (
             st.meters.has_any_output() or (st.prefills and st.prefills.received_text(choice["index"]))
         ):
@@ -1256,7 +1273,7 @@ class SDKGeneration:
             # （>1MiB delta.content，生图/未来直出路径）先拆
             # 成 256KiB 增量帧再落缓冲，避免单帧三份全量拷贝。
             for _sub in iter_giant_chunk_payload(payload):
-                frame_text = json.dumps(_sub, ensure_ascii=False)
+                frame_text = escape_sse_json(json.dumps(_sub, ensure_ascii=False))
                 st.pending_metadata.add(frame_text, serialized_utf8_size(frame_text))
             return
         for metadata in st.pending_metadata.drain():
@@ -1271,8 +1288,9 @@ class SDKGeneration:
         st.has_yielded = True
         # 巨帧拆分（同上）：单帧 json.dumps + f-string + ASGI
         # encode 瞬间三份全量拷贝，512MB 容器叠加即 OOMKill。
-        for _sub in iter_giant_chunk_payload(payload):
-            yield f"data: {json.dumps(_sub, ensure_ascii=False)}\n\n"
+        split = iter_meow_chat_chunks if self._is_meow_chat() else iter_giant_chunk_payload
+        for _sub in split(payload):
+            yield sse_frame(_sub)
         if st.tool_assembler:
             if st.prefills is None:
                 _remember_yielded_model_text(st.model_text_choices, choice, candidate)
@@ -1284,9 +1302,9 @@ class SDKGeneration:
 
 
     def _prepare_candidate_payload(
-        self, chunk_item_call: Any, ci: int, *, tool_indexer: ToolCallIndexer, prefills: Optional[ChoicePrefills], roles_sent: set
+        self, chunk_item_call: Any, ci: int, *, tool_indexer: ToolCallIndexer, prefills: Optional[ChoicePrefills]
     ):
-        """单候选帧的载荷准备（QUA-P1-1 拆分）：构建 → 去重 → role 注入。
+        """单候选帧的载荷准备（QUA-P1-1 拆分）：构建 → 去重 → 签名记录。
 
         返回 payload；None 表示去重器暂存正文或空 chunk，调用方跳过。
         （空响应先行的结束帧延迟逻辑在调用方：需要结合整轮计量判定。）
@@ -1306,14 +1324,6 @@ class SDKGeneration:
         choice = (chunk_payload.get("choices") or [{}])[0]
         if self.request_obj._signature_output_prefix and not self.prefill_text:
             observe_stream_origin(tool_indexer.signature_origins, self.request_obj._signature_output_prefix, choice)
-        delta = choice.get("delta") or {}
-        # 首帧补 role（预填充先行帧已自带，不重复注入）。
-        if (
-            not self.prefill_text
-            and choice.get("index") not in roles_sent
-        ):
-            choice["delta"] = {"role": "assistant", **delta}
-            roles_sent.add(choice.get("index"))
         return chunk_payload
 
     async def collect_response(self) -> Response:
